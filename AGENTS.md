@@ -196,7 +196,10 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   tells: 1, 2, or 0 for a key. The first leaves the keyboard in the tree; the others give it to the editor.
 - Onto a name that must be free: `file_ops::rename_new`, never `fs::rename`, which replaces files on Windows too. For an id of the tree
   `explorer::entry(&ws, id)` gives the real path, inside the folder and with a link itself not followed. `workspace::valid_name` for one name.
-- When a job ends its pump calls `follow.waited_since(began)` before anything else, or what the user did just before it has run out of its 3 s.
+- When a job ends its pump calls `follow.waited_since(began)` before anything else, or what the user did just before it, or meanwhile, has run out of its
+  3 s. A file written after an entry renewed that way still counts as an agent's.
+- A `TextEdit` keeps `focused` when its document leaves the front, and an editor that mounts with it takes the keyboard, from a tree row too.
+  `Ide::unfocus_docs()` before a document comes to the front without the keyboard.
 - `tx.trash_paths` hands the path of a link to Windows' shell as it is; what that does with the target is not known, so the tree refuses links.
 
 ## Terminal
@@ -248,7 +251,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
   open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write
   (`Ide::write` does), `follow.own(path)` for a rename or deletion. Else it shows as an agent's change.
-- It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane`, the tab in front is unsaved, or an overlay is open.
+- It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane` or `explorer/tree` (both only with a tab open), the tab in front is
+  unsaved, or an overlay is open.
 - A change that no input caused (made in `poll`) mounts and unmounts **at once**, whatever its `.transition(..)`: call `tx.animated()` there.
 - `poll` does not run in an idle window. For a deadline: `tx.wake_after_key(WakeKey::new(n), duration)`, which replaces the one before it.
 - Diffs of large texts off the UI thread: `PreparedDiff::new(vec![FileDiff::from_texts(..)])` is `Send`; `DiffState::from_prepared(..)` takes it.

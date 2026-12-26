@@ -110,9 +110,18 @@ pub struct Follow {
     last_shown: Option<Instant>,
     /// More changed than `session` holds.
     cut: bool,
-    /// What the app itself renamed, deleted or replaced, and when. With `text_hash` of what it
-    /// wrote, if it says: another text is another's work then.
-    own: HashMap<PathBuf, (Instant, Option<u64>)>,
+    /// What the app itself renamed, deleted or replaced.
+    own: HashMap<PathBuf, Own>,
+}
+
+struct Own {
+    at: Instant,
+    /// The same time, to compare with that of a file.
+    clock: SystemTime,
+    /// Until when the news of it may come.
+    until: Instant,
+    /// `text_hash` of what the app wrote, if it says: another text is another's work then.
+    hash: Option<u64>,
 }
 
 impl Follow {
@@ -332,17 +341,22 @@ impl Follow {
     /// The app itself wrote the text with this `text_hash`. `learn` is not enough for many files,
     /// as it forgets the oldest.
     pub fn own_text(&mut self, path: &Path, hash: Option<u64>) {
-        let now = Instant::now();
-        self.own.retain(|_, (at, _)| now < *at + OWN);
-        self.own.insert(path.to_owned(), (now, hash));
+        let at = Instant::now();
+        let own = Own {
+            at,
+            clock: SystemTime::now(),
+            until: at + OWN,
+            hash,
+        };
+        self.own.insert(path.to_owned(), own);
     }
 
     /// A job that held back the watcher's news since `began` has ended. News of what the app did
-    /// before that comes only now.
+    /// shortly before that or meanwhile comes only now.
     pub fn waited_since(&mut self, began: Instant) {
-        let waited = began.elapsed();
-        for (at, _) in self.own.values_mut().filter(|(at, _)| *at <= began) {
-            *at += waited;
+        let now = Instant::now();
+        for own in self.own.values_mut().filter(|own| own.until > began) {
+            own.until = now + OWN;
         }
     }
 
@@ -376,13 +390,12 @@ impl Follow {
         self.baselines.retain(|b| !b.path.starts_with(path));
     }
 
-    /// Whether the app did something to this, and the hash of the text it wrote, if it told.
-    fn is_own(&self, path: &Path, now: Instant) -> Option<Option<u64>> {
+    /// What the app did to this or to a folder above it, if that may be the news.
+    fn is_own(&self, path: &Path, now: Instant) -> Option<&Own> {
         // By key: a job may have written thousands of files.
         let above = path.ancestors().filter_map(|p| self.own.get(p));
         // The latest counts: a folder may be deleted right after a file in it was written.
-        let fresh = above.filter(|(at, _)| now < *at + OWN);
-        fresh.max_by_key(|(at, _)| *at).map(|(_, hash)| *hash)
+        above.filter(|own| now < own.until).max_by_key(|own| own.at)
     }
 }
 
@@ -465,6 +478,8 @@ struct Look {
     existed: Option<bool>,
     /// False for what is only to be learned: no agent runs, or the app did it itself.
     record: bool,
+    /// If the app did it, but news of it had to wait: a file written after this is another's work.
+    own_until: Option<SystemTime>,
     /// The hash of what the app just wrote there. That text is no news.
     wrote: Option<u64>,
 }
@@ -527,10 +542,13 @@ pub struct Following {
     terminal_agent: bool,
     was_running: bool,
     was_active: bool,
+    /// The keyboard is in the file tree.
+    in_tree: bool,
     /// Turned off by hand, until an agent works or it is turned on.
     off: bool,
-    /// Why nothing comes up now: the keyboard is in the editor, or the tab in front is unsaved.
-    paused: (bool, bool),
+    /// Why nothing comes up now: the keyboard is in the editor or in the file tree, or the tab in
+    /// front is unsaved.
+    paused: (bool, bool, bool),
     /// When an agent was last seen at work.
     last_agent: Option<Instant>,
     /// Texts that documents had before they were read again, until the watcher tells of the change.
@@ -695,6 +713,10 @@ fn work(job: Job) -> Done {
 /// What the files hold now, oldest change first. Leaves out what git ignores and what the editor
 /// does not open.
 fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
+    for look in &mut looks {
+        let written = || fs::metadata(&look.path).and_then(|m| m.modified()).ok();
+        look.record |= look.own_until.is_some_and(|own| written() > Some(own));
+    }
     // The user's own, which a job may write by the thousand, must not use up the limit.
     looks.sort_by_key(|l| !l.record);
     let mut batch = Batch::default();
@@ -869,6 +891,8 @@ impl Ide {
             paths.extend(self.follow.baselines.iter().map(|b| b.path.clone()));
         }
         let now = Instant::now();
+        // Only here: the news waits for a job, and so do these.
+        self.follow.own.retain(|_, own| now < own.until);
         let looks: Vec<_> = paths
             .into_iter()
             .filter_map(|path| {
@@ -878,7 +902,10 @@ impl Ide {
                 if !active && own.is_none() && !known {
                     return None;
                 }
-                let wrote = own.flatten();
+                let wrote = own.and_then(|own| own.hash);
+                // After a job it is long ago, and an agent may have been there since.
+                let waited = |own: &&Own| own.hash.is_none() && own.until > own.at + OWN;
+                let own_until = own.filter(waited).filter(|_| active).map(|own| own.clock);
                 let doc = self.docs.iter().find(|d| d.path == path);
                 let held = self.following.held.get(&path);
                 let open = held
@@ -890,6 +917,7 @@ impl Ide {
                     known,
                     existed: self.file_list.has(&id),
                     record: active && (own.is_none() || wrote.is_some()),
+                    own_until,
                     wrote,
                     path,
                 })
@@ -944,8 +972,10 @@ impl Ide {
         }
         let off = self.follow.forced == Some(false) || self.following.off;
         let in_editor = in_editor && self.active.is_some();
-        let pause = (in_editor, self.active_doc().is_some_and(Doc::dirty));
-        let paused = pause.0 || pause.1;
+        let in_tree = self.following.in_tree && self.active.is_some();
+        let unsaved = self.active_doc().is_some_and(Doc::dirty);
+        let pause = (in_editor, in_tree, unsaved);
+        let paused = in_editor || in_tree || unsaved;
         if pause != self.following.paused {
             if !paused {
                 self.follow.keep_newest();
@@ -1026,7 +1056,7 @@ impl Ide {
 
     /// Not under a dialog or menu, which may be about the tab in front, nor while paused.
     fn follow_may_show(&self) -> bool {
-        self.following.paused == (false, false)
+        self.following.paused == (false, false, false)
             && matches!(self.overlay, Overlay::None)
             && self.menu.is_none()
     }
@@ -1124,10 +1154,7 @@ impl Ide {
         if front.as_ref() != Some(&change.path) {
             self.agent.include_selection = None;
         }
-        // An editor that mounts with this set would take the keyboard.
-        for doc in &mut self.docs {
-            doc.text.focused = false;
-        }
+        self.unfocus_docs();
         self.active = Some(i);
         self.following.shown += 1;
         self.following.diff.adopt_prepared(diff);
@@ -1261,8 +1288,9 @@ impl Ide {
     fn follow_pause(&self) -> Option<String> {
         let why = match self.following.paused {
             _ if !self.follow_active() && self.follow.queue.is_empty() => return None,
-            (true, _) => "the editor has the keyboard".to_owned(),
-            (_, true) => format!("{} is unsaved", name(&self.active_doc()?.path)),
+            (true, ..) => "the editor has the keyboard".to_owned(),
+            (_, true, _) => "the file tree has the keyboard".to_owned(),
+            (.., true) => format!("{} is unsaved", name(&self.active_doc()?.path)),
             _ => return None,
         };
         Some(format!("Follow: paused while {why}"))
@@ -1292,6 +1320,7 @@ pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
     let stage = |s: &Ide| s.following.stage.as_ref().map(|x| x.number);
     let before = stage(s);
+    s.following.in_tree = tx.focus_within("explorer/tree");
     let hit = s.follow_step(now, tx.focus_within(s.editor_key("editor/pane")));
     if stage(s) != before {
         // Else Rune shows at once what no input caused.
@@ -1542,7 +1571,10 @@ mod tests {
         /// As if the app had done this long ago.
         pub(crate) fn own_since(&mut self, path: &Path, ago: Duration) {
             self.own(path);
-            self.own.get_mut(path).unwrap().0 -= ago;
+            let own = self.own.get_mut(path).unwrap();
+            own.at -= ago;
+            own.until -= ago;
+            own.clock -= ago;
         }
 
         pub(crate) fn unlist(&mut self, path: &Path) {
@@ -1673,12 +1705,13 @@ mod tests {
         let mut f = Follow::default();
         f.own_text(&at("dir/a"), Some(1));
         let now = Instant::now();
-        assert_eq!(f.is_own(&at("dir/a"), now), Some(Some(1)));
-        assert_eq!(f.is_own(&at("dir/b"), now), None);
+        let is_own = |f: &Follow, p, now| f.is_own(&at(p), now).map(|own| own.hash);
+        assert_eq!(is_own(&f, "dir/a", now), Some(Some(1)));
+        assert_eq!(is_own(&f, "dir/b", now), None);
         std::thread::sleep(Duration::from_millis(2));
         f.own(&at("dir"));
-        assert_eq!(f.is_own(&at("dir/a"), now), Some(None));
-        assert_eq!(f.is_own(&at("dir/a"), Instant::now() + OWN), None);
+        assert_eq!(is_own(&f, "dir/a", now), Some(None));
+        assert_eq!(is_own(&f, "dir/a", Instant::now() + OWN), None);
     }
 
     #[test]
@@ -2324,6 +2357,89 @@ mod tests {
         step(&mut f, None);
         step(&mut f, Some("new\n"));
         assert_ne!(f.ide.follow.change(&path).unwrap().before, "one\n");
+    }
+
+    #[test]
+    fn nothing_comes_up_while_the_keyboard_is_in_the_file_tree() {
+        use crate::testing::{click, window};
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        f.ide.open_for_user(&f.root.join("a.txt"));
+        let c = f.root.join("c.txt");
+        let mut rt = window(std::mem::replace(&mut f.ide, Ide::new("none".into())));
+        // Polls as the window does.
+        let run = |rt: &mut rune::Runtime<Ide>, done: &dyn Fn(&Ide) -> bool, limit| {
+            let start = Instant::now();
+            while !done(&rt.state) && start.elapsed() < limit {
+                rt.update(|s, tx| {
+                    crate::app::poll(s);
+                    poll(s, tx);
+                    s.run_effects(tx);
+                });
+                rt.frame(0.5);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (long, short) = (Duration::from_secs(10), Duration::from_millis(700));
+        run(&mut rt, &|_| false, Duration::from_millis(50));
+        fs::write(&c, "agent\n").unwrap();
+        run(&mut rt, &|s| s.follow.change(&c).is_some(), long);
+        assert_eq!(rt.state.docs.len(), 1);
+        click(&mut rt, "b.txt");
+        run(&mut rt, &|_| false, short);
+        assert_eq!(name(&rt.state.active_doc().unwrap().path), "b.txt");
+        assert!(rt.state.follow.change(&c).is_some());
+        let why = rt.state.follow_pause().unwrap();
+        assert!(why.contains("the file tree has the keyboard"), "{why}");
+
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        run(&mut rt, &|s| s.following.covers(&c), long);
+        assert_eq!(name(&rt.state.active_doc().unwrap().path), "c.txt");
+    }
+
+    #[test]
+    fn what_a_job_held_back_is_told_apart() {
+        let now = Instant::now();
+        let ago = Duration::from_secs;
+        let own = |f: &mut Follow, p| f.is_own(&at(p), Instant::now()).is_some();
+        let mut f = Follow::default();
+        f.own_since(&at("expired"), ago(14));
+        f.own_since(&at("before"), ago(12));
+        // Told during the job, as when the recycle bin answers.
+        f.own_since(&at("during"), ago(5));
+        f.waited_since(now - ago(10));
+        assert!(own(&mut f, "before") && own(&mut f, "during") && !own(&mut f, "expired"));
+    }
+
+    /// What was moved right before a long paste holds what an agent wrote there meanwhile.
+    #[test]
+    fn an_agents_change_during_a_job_is_not_the_users_move() {
+        for folder in [true, false] {
+            for agent in [true, false] {
+                let mut f = Fixture::new(&["a.txt"]);
+                fs::create_dir(f.root.join("src")).unwrap();
+                f.ide.watch = None;
+                let path = f.root.join("src/a.txt");
+                fs::rename(f.root.join("a.txt"), &path).unwrap();
+                f.ide.follow.learn(&path, "one\ntwo\n", Eol::Lf, true);
+                let moved = f.root.join(if folder { "src" } else { "src/a.txt" });
+                let old = SystemTime::now() - Duration::from_secs(if agent { 6 } else { 60 });
+                f.write("src/a.txt", "agent\n");
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(old).unwrap();
+                drop(file);
+                f.ide.follow.own_since(&moved, Duration::from_secs(11));
+                f.ide
+                    .follow
+                    .waited_since(Instant::now() - Duration::from_secs(10));
+                f.batch(&["src/a.txt".to_owned()]);
+                assert_eq!(!f.listed().is_empty(), agent, "folder: {folder}");
+                if agent {
+                    f.revert("src/a.txt");
+                    f.confirm();
+                    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+                }
+            }
+        }
     }
 
     #[test]

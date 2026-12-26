@@ -53,7 +53,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
 - Only the folder that was open last gets its tabs back, at most 100, and only if OpenIDE was closed properly: after a crash it starts without tabs. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.
-- Follow mode shows nothing while the editor has the keyboard or the tab in front has unsaved changes.
+- Follow mode shows nothing while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes.
 - A paste of several lines into WSL always asks first.
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
 - Saving writes over the file in place. If that breaks off halfway, for example in a power cut, the file can be damaged.

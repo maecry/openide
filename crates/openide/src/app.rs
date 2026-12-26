@@ -441,6 +441,14 @@ impl Ide {
         self.following.leave();
     }
 
+    /// For a document that comes to the front and is not to have the keyboard: an editor that mounts
+    /// with this still set, from when its document was in front before, would take it.
+    pub fn unfocus_docs(&mut self) {
+        for doc in &mut self.docs {
+            doc.text.focused = false;
+        }
+    }
+
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let active = self.active_doc().map(|d| d.path.clone());
         let doc = self.docs.remove(from);

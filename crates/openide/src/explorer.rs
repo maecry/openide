@@ -521,6 +521,12 @@ impl Ide {
     pub fn trashed(&mut self, path: &PathBuf) {
         self.follow.own(path);
         self.follow.forget(path);
+        // The next tab does not take the keyboard if the one in front goes. If it stays, the user may
+        // be typing in it.
+        let front = self.active_doc();
+        if front.is_some_and(|d| d.path.starts_with(path) && !d.dirty()) {
+            self.unfocus_docs();
+        }
         for i in (0..self.docs.len()).rev() {
             if self.docs[i].path.starts_with(path) && !self.docs[i].dirty() {
                 self.remove_tab(i);
@@ -582,6 +588,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
         // One click leaves the keyboard in the tree, for its keys. The second of a double click
         // comes here again, and Enter without any.
         if tx.press_clicks() == 1 {
+            s.unfocus_docs();
             s.open_file(&path);
             if let (None, Some(i)) = (&s.notice, s.active) {
                 s.following.keep(&s.docs[i].path);
@@ -1208,5 +1215,46 @@ mod tests {
             };
             assert_eq!(place.get(), Some(want), "{clicks} {enter}");
         }
+    }
+
+    #[test]
+    fn a_click_keeps_the_keyboard_though_the_file_had_it_before() {
+        use crate::commands::Place;
+        use crate::testing::{click, place, window};
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.open_for_user(&f.path("a.txt"));
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        assert_eq!(place(&mut rt), Place::Editor);
+        // Another document takes the place of the one the caret is in.
+        rt.update(|s, tx| run_command(s, "workbench.action.files.newUntitledFile", tx));
+        assert_eq!(place(&mut rt), Place::Editor);
+        click(&mut rt, "a.txt");
+        assert_eq!(rt.state.active, Some(0));
+        assert_eq!(place(&mut rt), Place::Explorer);
+    }
+
+    #[test]
+    fn a_deleted_files_tab_does_not_leave_the_keyboard_to_the_next() {
+        use crate::commands::Place;
+        use crate::testing::{place, window};
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("b.txt");
+        f.ide.open_for_user(&f.path("a.txt"));
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        assert_eq!(place(&mut rt), Place::Editor);
+        // `a.txt` goes from the front while the caret is in it.
+        rt.update(|s, _| s.show_tab(0));
+        rt.frame(0.4);
+        rt.update(|_, tx| tx.focus("explorer/tree", false));
+        assert_eq!(place(&mut rt), Place::Explorer);
+        rt.update(|s, _| {
+            let gone = s.docs[0].path.clone();
+            fs::remove_file(&gone).unwrap();
+            s.trashed(&gone);
+        });
+        assert_eq!(rt.state.docs.len(), 1);
+        assert_eq!(place(&mut rt), Place::Explorer);
     }
 }

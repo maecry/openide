@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::app::{Ide, Overlay, name, poll};
-use crate::commands::Commands;
+use crate::commands::{Commands, Place};
 
 /// The app with the folder `work` open, and its settings beside that folder.
 pub(crate) struct Fixture {
@@ -60,6 +60,29 @@ impl Fixture {
     pub(crate) fn names(&self) -> Vec<String> {
         self.ide.docs.iter().map(|d| name(&d.path)).collect()
     }
+}
+
+/// The window, without a screen.
+pub(crate) fn window(ide: Ide) -> rune::Runtime<Ide> {
+    let env = rune::Env::new(true, 1.0);
+    let mut rt = rune::Runtime::new(ide, crate::app::view, (1200.0, 760.0), env);
+    rt.frame(0.0);
+    rt
+}
+
+pub(crate) fn click(rt: &mut rune::Runtime<Ide>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.05);
+}
+
+/// Where the keyboard is.
+pub(crate) fn place(rt: &mut rune::Runtime<Ide>) -> Place {
+    rt.frame(0.3);
+    let place = std::cell::Cell::new(Place::Elsewhere);
+    rt.update(|s, tx| place.set(s.place(|key| tx.focus_within(key))));
+    place.get()
 }
 
 /// Polls as the window does, until `done` or five seconds have passed.
