@@ -103,14 +103,21 @@ impl Matcher {
             })
     }
 
+    #[cfg(test)]
     pub fn hits(&self, text: &str) -> Vec<Hit> {
         self.scan(text).map(|(_, _, hit)| hit).collect()
     }
 
-    /// The hits as offsets in `text`.
-    pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
-        let ranges = self.scan(text);
-        ranges.map(|(at, _, h)| at + h.start..at + h.end).collect()
+    /// The hits, each with where it is in `text`.
+    pub fn places(&self, text: &str) -> Vec<(Range<usize>, Hit)> {
+        let hits = self.scan(text);
+        hits.map(|(at, _, h)| (at + h.start..at + h.end, h))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+        self.places(text).into_iter().map(|(at, _)| at).collect()
     }
 
     /// What goes in place of `hit`, or `None` if `line` no longer has that match. `line` is the

@@ -435,6 +435,11 @@ mod tests {
         );
         // From the find field too.
         assert!(applies("editor.action.nextMatchFindAction", Elsewhere));
+        // Ctrl+H is a backspace to a shell.
+        let commands = Commands::default_set();
+        let replace = commands.for_keys("mod+h").unwrap();
+        assert_eq!(replace, "editor.action.startFindReplaceAction");
+        assert!(!applies(replace, Terminal) && applies(replace, Elsewhere));
         assert!(applies(TOGGLE_TERMINAL, Terminal));
         assert!(applies(COPY, Terminal) && !applies(COPY, Editor));
         for id in ["renameFile", "deleteFile"] {

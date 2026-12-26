@@ -16,7 +16,6 @@ mod inline_edit;
 mod keys;
 mod procs;
 mod quick_open;
-#[allow(dead_code)] // Task 5 uses the rest
 mod search;
 mod search_view;
 mod settings;

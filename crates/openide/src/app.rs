@@ -130,6 +130,8 @@ pub enum Effect {
     Focus(&'static str),
     /// Take the keyboard from whatever has it, or would get it back as an overlay closes.
     Blur,
+    /// Give the keyboard to the editor if it is in the side bar, which closes.
+    LeaveSide,
     /// Scroll the explorer to the row with this id.
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
@@ -372,15 +374,23 @@ impl Ide {
     }
 
     pub fn toggle_side_bar(&mut self) {
-        if self.sidebar.is_open() && self.drop_typed_name() {
-            self.focus_editor();
+        if self.sidebar.is_open() {
+            if self.drop_typed_name() {
+                self.focus_editor();
+            } else {
+                self.effects.push(Effect::LeaveSide);
+            }
         }
         self.sidebar.toggle();
     }
 
-    /// Shows a view of the side bar and gives it the keyboard.
+    /// Shows a view of the side bar and gives it the keyboard. Without a folder the views have
+    /// nothing that could take it, and it must not stay in a terminal.
     pub fn go_to_side(&mut self, side: Side) {
         self.show_side(side);
+        if self.folder.is_none() {
+            return self.effects.push(Effect::Blur);
+        }
         self.effects.push(Effect::Focus(match side {
             Side::Explorer => "explorer/tree",
             Side::Search => "search/query",
@@ -606,8 +616,25 @@ impl Ide {
                     self.shut_down();
                     tx.close_window()
                 }
-                Effect::Focus(key) => tx.focus(self.editor_key(key), false),
+                Effect::Focus(key) => {
+                    tx.focus(self.editor_key(key), false);
+                    if key == find::QUERY {
+                        // Rune leaves the keyboard where it was if the field has no room, and what
+                        // is typed for it must not get into the file. Known only after the frame.
+                        tx.after_presented(|_: &mut Ide, _, tx| {
+                            if !tx.focus_within(find::QUERY) {
+                                tx.blur();
+                            }
+                        });
+                    }
+                }
                 Effect::Blur => tx.blur(),
+                Effect::LeaveSide => {
+                    if tx.focus_within("side/explorer") || tx.focus_within("side/Search") {
+                        self.focus_editor();
+                        self.run_effects(tx);
+                    }
+                }
                 Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
                 Effect::ShowMatch => tx.scroll_center_unless_visible_in(
                     self.editor_key("editor/body"),
@@ -1425,13 +1452,25 @@ mod tests {
                 assert!(f.path("a.txt").exists() && !f.path("half").exists());
             }
         }
-        // Without a name to drop, the keyboard stays where it is.
+        // Without a name to drop, only a keyboard in the side bar moves.
         f.ide.sidebar.set_open(false);
         f.ide.effects.clear();
         f.run("workbench.action.toggleSidebarVisibility");
         assert!(f.ide.sidebar.is_open());
-        f.run("workbench.action.toggleSidebarVisibility");
         assert!(f.ide.effects.is_empty());
+        f.run("workbench.action.toggleSidebarVisibility");
+        assert_eq!(f.ide.effects, [Effect::LeaveSide]);
+    }
+
+    #[test]
+    fn without_a_folder_a_view_of_the_side_bar_takes_the_keyboard_from_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        for side in [Side::Search, Side::Explorer] {
+            ide.effects.clear();
+            ide.press_side(side);
+            assert_eq!(ide.effects, [Effect::Blur]);
+        }
     }
 
     #[test]

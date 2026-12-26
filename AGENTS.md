@@ -84,6 +84,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - `App::keymap(Keymap::new().bind("mod+k mod+o", id))` with `El::on_action_id(id, |s, tx| true)` also handles two-step chords, but
   **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
 - When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.
+- `tx.focus` on an element without room (or not shown) does nothing: the keyboard stays where it was, so typing can go into the file. To notice, look at
+  `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost.
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
 
 ## Components (`.build(k)` returns an `El`; `.key(..)` as noted)
@@ -111,7 +113,8 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
 // .text_highlights([k.find_highlight(range, current).key("editor/match")]): tx.scroll_center_unless_visible_in("editor/body", "editor/match")
 // scrolls to one without the focus. .reveal_caret_on_focus(true) scrolls to the caret; off by default.
 // FindBar draws the query field, count and buttons, `.option(el)` adds toggles. Matches come from `search::Matcher`, as in the Search view.
-// It does not wrap: without room its field shrinks to nothing, cannot take the focus, and typing goes on into the editor (`find::NARROW`).
+// It does not wrap: without room its field shrinks to nothing, cannot take the focus (`find::NARROW`, `find::MIN_WIDTH`).
+// `TextEdit::content_revision` starts over with each `TextEdit`: it does not tell two texts of one file apart.
 // Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
 // In OpenIDE start with `app::new_diff(get, get_mut)`, never `DiffView::new`: a debug build stops in Rune (`cache_commit.rs:273`) if a

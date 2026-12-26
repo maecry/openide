@@ -545,6 +545,21 @@ impl Following {
         self.stage = None;
     }
 
+    #[cfg(test)]
+    pub fn cover(&mut self, path: &Path) {
+        self.stage = Some(Stage {
+            path: path.to_owned(),
+            until: Instant::now() + SETTLE,
+            line: 0,
+            number: 1,
+        });
+    }
+
+    #[cfg(test)]
+    pub fn covers(&self, path: &Path) -> bool {
+        self.stage_for(path).is_some()
+    }
+
     fn stage_for(&self, path: &Path) -> Option<&Stage> {
         self.stage.as_ref().filter(|s| s.path == path)
     }

@@ -1,28 +1,35 @@
 //! Find in the open document. The match the user is at is the document's selection, so there is
 //! nothing to keep in step when the text or the tab changes.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
-use rune::{El, Key, KeyEvent, Mods, TextEdit, TextHighlight, Tx, col, row, text};
+use rune::{El, Key, KeyEvent, Label, Mods, TextEdit, TextHighlight, Tx, col, row, text};
 use rune_kit::{Button, ControlSize, FindBar, FindBarAppearance, Kit, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, run_command};
 use crate::bulk::{self, FileEdit, Left};
-use crate::search::{Matcher, Query};
+use crate::search::{Hit, Matcher, Query};
 use crate::search_view::option_toggles;
 use crate::text_pos::{Change, Spot, Unit};
 
 /// The highlight that `Effect::ShowMatch` scrolls to.
 pub const CURRENT: &str = "editor/match";
 
+pub const QUERY: &str = "find/query";
+
 /// How many matches are drawn on each side of the current one.
 const DRAWN: usize = 1000;
 
-/// With less width than this the buttons go below the fields: a field without room for text loses
-/// the keyboard to the editor.
-const NARROW: f32 = 380.0;
+/// With less width than this the count and the buttons go below the fields: a field without room
+/// for text cannot have the keyboard. Enough for a count of two long numbers beside the field.
+const NARROW: f32 = 440.0;
+
+/// Leaves the query some 40 points. In a pane with less, the close button is cut instead.
+const MIN_WIDTH: f32 = 160.0;
 
 const OPTIONS: [(&str, &str); 3] = [
     ("find/case", "toggleFindCaseSensitive"),
@@ -39,14 +46,45 @@ pub struct Find {
     pub replace: Option<TextEdit>,
     /// What is wrong with the expression.
     pub error: Option<String>,
+    cache: RefCell<Option<Cache>>,
+}
+
+/// The matches in a text, as offsets and by line.
+type Places = Rc<[(Range<usize>, Hit)]>;
+
+struct Cache {
+    query: Query,
+    matcher: Result<Matcher, String>,
+    /// The text that was searched. A copy, since a revision of `TextEdit` starts over with each
+    /// document that is opened; comparing costs nothing beside a search.
+    found: Option<(String, Places)>,
 }
 
 impl Find {
-    fn matcher(&self) -> Result<Matcher, String> {
-        Matcher::new(&Query {
+    /// The matches in `text`, searched for only if it or the query is another than the last time.
+    fn look(&self, text: &str) -> Result<(Matcher, Places), String> {
+        let query = Query {
             text: self.query.text.clone(),
             ..self.options.clone()
-        })
+        };
+        let mut cache = self.cache.borrow_mut();
+        let cache = match &mut *cache {
+            Some(cache) if cache.query == query => cache,
+            cache => cache.insert(Cache {
+                matcher: Matcher::new(&query),
+                query,
+                found: None,
+            }),
+        };
+        let matcher = cache.matcher.clone()?;
+        if let Some((old, places)) = &cache.found
+            && old == text
+        {
+            return Ok((matcher, places.clone()));
+        }
+        let places: Places = matcher.places(text).into();
+        cache.found = Some((text.to_owned(), places.clone()));
+        Ok((matcher, places))
     }
 }
 
@@ -57,7 +95,7 @@ impl Ide {
         }
         let query = &mut self.find.get_or_insert_default().query;
         query.set_selection(0, query.text.len());
-        self.effects.push(Effect::Focus("find/query"));
+        self.effects.push(Effect::Focus(QUERY));
     }
 
     /// The bar with the replace field. The keyboard goes to the query, as with `open_find`.
@@ -73,15 +111,18 @@ impl Ide {
         self.effects.push(Effect::Focus("editor/code"));
     }
 
-    // shortcut: builds the expression and searches the whole text on each redraw while the bar is
-    // open; keep both if that shows in files near the size limit.
+    // shortcut: searches the whole text again after each change while the bar is open; search on a
+    // thread if that shows in files near the size limit.
+    fn find_places(&self) -> Option<(Matcher, Places)> {
+        let (find, doc) = (self.find.as_ref()?, self.active_doc()?);
+        find.look(&doc.text.text).ok()
+    }
+
+    #[cfg(test)]
     pub fn find_matches(&self) -> Vec<Range<usize>> {
-        match (&self.find, self.active_doc()) {
-            (Some(find), Some(doc)) => find
-                .matcher()
-                .map_or(Vec::new(), |m| m.ranges(&doc.text.text)),
-            _ => Vec::new(),
-        }
+        let places = self.find_places().map(|(_, places)| places);
+        let places = places.iter().flat_map(|p| p.iter());
+        places.map(|(at, _)| at.clone()).collect()
     }
 
     pub fn set_find_option(&mut self, set: fn(&mut Query)) {
@@ -94,29 +135,35 @@ impl Ide {
     /// For when what is searched for changed: goes to the first match at or after the selection's
     /// start.
     pub fn find_first(&mut self) {
+        let text = self.active_doc().map_or("", |d| &d.text.text);
+        let error = self.find.as_ref().and_then(|f| f.look(text).err());
         if let Some(find) = &mut self.find {
-            find.error = find.matcher().err();
+            find.error = error;
         }
-        self.find_go(|at, m| m.iter().find(|m| m.start >= at.start).or(m.first()));
+        self.find_go(|at, m| m.iter().find(|m| m.0.start >= at.start).or(m.first()));
     }
 
     pub fn find_step(&mut self, forward: bool) {
         self.find_go(|at, m| {
             if forward {
-                let next = |m: &&Range<usize>| m.start >= at.end && **m != at;
+                let next = |(m, _): &&(Range<usize>, Hit)| m.start >= at.end && *m != at;
                 m.iter().find(next).or(m.first())
             } else {
-                let previous = |m: &&Range<usize>| m.end <= at.start && **m != at;
+                let previous = |(m, _): &&(Range<usize>, Hit)| m.end <= at.start && *m != at;
                 m.iter().rev().find(previous).or(m.last())
             }
         });
     }
 
-    fn find_go(&mut self, pick: impl Fn(Range<usize>, &[Range<usize>]) -> Option<&Range<usize>>) {
-        let matches = self.find_matches();
-        let Some(i) = self.active else { return };
+    fn find_go(
+        &mut self,
+        pick: impl Fn(Range<usize>, &[(Range<usize>, Hit)]) -> Option<&(Range<usize>, Hit)>,
+    ) {
+        let (Some((_, places)), Some(i)) = (self.find_places(), self.active) else {
+            return;
+        };
         let edit = &mut self.docs[i].text;
-        if let Some(to) = pick(selection(edit), &matches) {
+        if let Some((to, _)) = pick(selection(edit), &places) {
             edit.set_selection(to.start, to.end);
             self.effects.push(Effect::ShowMatch);
         }
@@ -137,10 +184,10 @@ impl Ide {
     }
 
     fn replace_matches(&mut self, wanted: impl Fn(&Range<usize>) -> bool) {
-        let (Some(find), Some(i)) = (&self.find, self.active) else {
+        let (Some((matcher, places)), Some(i)) = (self.find_places(), self.active) else {
             return;
         };
-        let (Some(with), Ok(matcher)) = (&find.replace, find.matcher()) else {
+        let Some(with) = self.find.as_ref().and_then(|f| f.replace.as_ref()) else {
             return;
         };
         let doc = &self.docs[i];
@@ -148,7 +195,7 @@ impl Ide {
         let end = selection(&doc.text).end;
         let mut before = 0;
         let mut changes = Vec::new();
-        for (range, hit) in matcher.ranges(text).iter().zip(matcher.hits(text)) {
+        for (range, hit) in places.iter() {
             if wanted(range) {
                 before += usize::from(range.end <= end);
                 let at = |col| Spot {
@@ -195,9 +242,10 @@ fn selection(edit: &TextEdit) -> Range<usize> {
 /// The bar, if find is open, and the matches to draw in the editor. `width` is what the bar has.
 pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlight>)> {
     let (find, doc) = (s.find.as_ref()?, s.active_doc()?);
-    let matches = s.find_matches();
+    let places = s.find_places().map(|(_, places)| places);
+    let matches = places.as_deref().unwrap_or_default();
     let at = selection(&doc.text);
-    let current = matches.iter().position(|m| *m == at);
+    let current = matches.iter().position(|(m, _)| *m == at);
     // shortcut: only the matches around the current one are drawn; a text with more shows the
     // others as one steps through.
     let marks = matches
@@ -205,7 +253,7 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
         .enumerate()
         .skip(current.unwrap_or(0).saturating_sub(DRAWN))
         .take(2 * DRAWN)
-        .map(|(i, m)| {
+        .map(|(i, (m, _))| {
             let mark = k.find_highlight(m.clone(), Some(i) == current);
             if Some(i) == current {
                 mark.key(CURRENT)
@@ -217,15 +265,21 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
     let narrow = width.is_some_and(|w| w < NARROW);
     let options = option_toggles(&find.options, OPTIONS, k);
     let (options, below) = if narrow {
-        (None, Some(row().px(8.0).py(4.0).gap(4.0).children(options)))
+        let status = (!find.query.text.is_empty()).then(|| status(current, matches.len(), k));
+        let below = row().px(8.0).py(4.0).gap(4.0).center_y().flex_wrap();
+        (None, Some(below.children(options).children(status)))
     } else {
         (Some(options), None)
     };
-    let bar = FindBar::new(&find.query)
+    let mut bar = FindBar::new(&find.query);
+    if narrow {
+        bar = bar.show_search_icon(false).status_text("");
+    }
+    let bar = bar
         .appearance(FindBarAppearance::Inline)
         .matches(current, matches.len())
         .key("find/bar")
-        .input_key("find/query")
+        .input_key(QUERY)
         .status_key("find/status")
         .previous_key("find/previous")
         .next_key("find/next")
@@ -246,7 +300,8 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
             run_command(s, id, tx);
         })
         .on_close(|s: &mut Ide, tx: &mut Tx| run_command(s, "closeFindWidget", tx))
-        .build(k);
+        .build(k)
+        .min_w(MIN_WIDTH);
     let error = find.error.as_ref().map(|e| {
         text(visible(e))
             .key("find/error")
@@ -263,10 +318,27 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
         .map(|with| replace_row(with, narrow, k));
     let all = col().w_full().fill(k.c.layer_01).child(bar);
     let all = all.children(below).children(error).children(replace);
-    Some((all, marks))
+    Some((all.on_key(close_on_escape), marks))
 }
 
-/// For the replace field and what stands beside it.
+/// The count, as `FindBar` shows it.
+fn status(current: Option<usize>, total: usize, k: &Kit) -> El {
+    let (label, color) = match total {
+        0 => (Label::NoMatches, k.c.danger.fg),
+        _ => {
+            let at = current.map_or(0, |i| i + 1);
+            (Label::MatchCount(at, total), k.c.text_muted)
+        }
+    };
+    let label = rune::labels::label(label);
+    row()
+        .key("find/status")
+        .role("status")
+        .label(label.clone())
+        .child(text(label).font(k.ty.small).color(color).a11y_hidden())
+}
+
+/// For the replace field and the buttons outside the bar.
 fn close_on_escape(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let with = s.find.as_ref().and_then(|f| f.replace.as_ref());
     let composing = with.is_some_and(|w| w.preedit().is_some());
@@ -309,6 +381,7 @@ fn replace_row(with: &TextEdit, narrow: bool, k: &Kit) -> El {
     };
     let buttons = row()
         .gap(6.0)
+        .flex_wrap()
         .child(button(
             "find/replace-one",
             "Replace",
@@ -325,7 +398,6 @@ fn replace_row(with: &TextEdit, narrow: bool, k: &Kit) -> El {
         .py(4.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-        .on_key(close_on_escape)
         .child(field)
         .child(buttons)
 }
@@ -383,6 +455,26 @@ mod tests {
         f.run("toggleFindWholeWord");
         f.run("toggleFindCaseSensitive");
         assert_eq!(f.ide.find_matches().len(), 3);
+    }
+
+    #[test]
+    fn find_searches_again_only_for_another_query_or_text() {
+        let mut f = fixture("ab ab", "ab", "x");
+        let places = |f: &Fixture| f.ide.find_places().unwrap().1;
+        let first = places(&f);
+        f.run(NEXT);
+        assert!(Rc::ptr_eq(&first, &places(&f)));
+        f.ide.docs[0].text.insert("ab ab ");
+        let second = places(&f);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert_eq!(f.ide.find_matches(), [0..2, 3..5, 6..8]);
+        f.run("toggleFindWholeWord");
+        assert!(!Rc::ptr_eq(&second, &places(&f)));
+        // The same file with another text, opened again: its revision is that of the first.
+        f.ide.docs.clear();
+        std::fs::write(f.path("a.txt"), "xx ab").unwrap();
+        f.open("a.txt");
+        assert_eq!(f.ide.find_matches().first(), Some(&(3..5)));
     }
 
     #[test]
@@ -537,6 +629,43 @@ mod tests {
         let mut f = fixture("\u{feff}ab ab", "ab", "x");
         f.run(ONE);
         assert_eq!((text(&f), selected(&f)), ("\u{feff}x ab", 5..7));
+    }
+
+    #[test]
+    fn replace_one_with_an_anchor() {
+        // What follows the first match is at the start of the line once that is gone.
+        let mut f = regex("aa\naa", "^a", "");
+        f.run(ONE);
+        assert_eq!((text(&f), selected(&f)), ("a\naa", 0..1));
+        let mut f = regex("aa\naa", "^a", "x");
+        f.run(ONE);
+        assert_eq!((text(&f), selected(&f)), ("xa\naa", 3..4));
+        f.run(ONE);
+        assert_eq!(text(&f), "xa\nxa");
+    }
+
+    #[test]
+    fn undo_of_replace_all_puts_the_selection_back() {
+        let mut f = fixture("ab ab ab", "ab", "long");
+        f.run(NEXT);
+        assert_eq!(selected(&f), 3..5);
+        f.run(ALL);
+        undo(&mut f);
+        assert_eq!((text(&f), selected(&f)), ("ab ab ab", 3..5));
+    }
+
+    #[test]
+    fn replace_takes_away_a_diff_that_covers_the_text() {
+        for id in [ONE, ALL] {
+            let mut f = fixture("ab ab", "ab", "x");
+            f.ide.following.cover(&f.ide.docs[0].path);
+            // A replace that changes nothing leaves it.
+            f.ide.docs[0].text.set_caret(1);
+            f.run(ONE);
+            assert!(f.ide.following.covers(&f.ide.docs[0].path));
+            f.run(id);
+            assert!(!f.ide.following.covers(&f.ide.docs[0].path), "{id}");
+        }
     }
 
     #[test]

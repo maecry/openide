@@ -97,6 +97,7 @@ impl Ide {
         }
     }
 
+    /// Without a document nothing gets the keyboard.
     pub fn focus_editor(&mut self) {
         self.effects.push(match self.active {
             Some(_) => Effect::Focus("editor/code"),
