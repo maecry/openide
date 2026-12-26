@@ -87,6 +87,26 @@ impl Commands {
         add("openide.side.explorer", "", |s| {
             s.press_side(Side::Explorer)
         });
+        add("openide.side.search", "", |s| s.press_side(Side::Search));
+        add(
+            "workbench.action.findInFiles",
+            "Find in Files",
+            Ide::find_in_files,
+        );
+        add("openide.search.run", "", Ide::run_search);
+        add("search.action.cancel", "Stop Search", |s| s.search.stop());
+        add("toggleSearchCaseSensitive", "", |s| {
+            s.search.options.case ^= true;
+            s.run_search();
+        });
+        add("toggleSearchWholeWord", "", |s| {
+            s.search.options.word ^= true;
+            s.run_search();
+        });
+        add("toggleSearchRegex", "", |s| {
+            s.search.options.regex ^= true;
+            s.run_search();
+        });
         add(
             "workbench.action.toggleAuxiliaryBar",
             "Toggle Agent Panel",
@@ -215,6 +235,7 @@ impl Commands {
         c.bind("mod+shift+w", "workbench.action.closeWindow");
         c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
         c.bind("mod+shift+e", "workbench.view.explorer");
+        c.bind("mod+shift+f", "workbench.action.findInFiles");
         c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
         c.bind("mod+p", "workbench.action.quickOpen");
         c.bind("mod+shift+p", "workbench.action.showCommands");
@@ -269,7 +290,7 @@ impl Commands {
         true
     }
 
-    #[allow(dead_code)] // only tests use it now
+    #[cfg(test)]
     pub fn for_keys(&self, keys: &str) -> Option<&'static str> {
         self.keys
             .iter()
@@ -395,6 +416,21 @@ mod tests {
                     .all(|p| !applies(id, *p))
             );
         }
+    }
+
+    #[test]
+    fn a_key_runs_the_command_of_the_place() {
+        let mut commands = Commands::default();
+        commands.bind("f2", "renameFile");
+        commands.bind("f2", COPY);
+        let f2 = KeyEvent {
+            key: rune::Key::Function(2),
+            mods: rune::Mods::NONE,
+        };
+        let at = |place| commands.for_event(&f2, &Tx::default(), place);
+        assert_eq!(at(Place::Explorer), Some("renameFile"));
+        assert_eq!(at(Place::Terminal), Some(COPY));
+        assert_eq!(at(Place::Elsewhere), None);
     }
 
     #[test]

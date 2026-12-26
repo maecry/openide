@@ -6,7 +6,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, run_command};
-use crate::{find, follow};
+use crate::{find, follow, search_view};
 
 /// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
@@ -32,6 +32,9 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
             let path = doc.path.clone();
             let (bars, first) = follow::editor_marks(s, doc, k);
             marks.extend(first);
+            if s.reveal {
+                marks.push(search_view::reveal_mark(&doc.text));
+            }
             // Keyed by file, so that one file's scroll position is not used for another.
             col()
                 .key(format!("editor/doc/{}", s.tab_id(&doc.path)))
@@ -54,6 +57,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                                 .find(|d| d.path == path)
                                 .map(|d| &mut d.text)
                         })
+                        .on_change(|s: &mut Ide, _: &mut Tx| s.reveal = false)
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))

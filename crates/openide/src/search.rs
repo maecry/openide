@@ -30,6 +30,7 @@ pub struct Query {
 }
 
 /// A query made ready. The flag: whether it is a regular expression.
+#[derive(Clone)]
 pub struct Matcher(Regex, bool);
 
 /// A match: its line from 0, and its bytes within that line.

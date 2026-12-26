@@ -1,0 +1,720 @@
+//! Search across the open folder: the view in the side bar, and what it found.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use rune::{El, TextEdit, TextHighlight, Tx, col, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, TextInput, Tree, TreeItem, TreeModel, file_icon,
+};
+
+use crate::app::{Effect, Ide, Overlay, Side, run_command};
+use crate::search::{self, FileHits, Found, Hit, Job, Matcher, Query};
+use crate::text_pos::{Lines, Spot, Unit};
+
+/// The most files taken in by one poll, so that the window stays quick.
+const BATCH: usize = 200;
+
+/// A row: a file, or a match by its place in `Search::files`. A file's row has the file's id, a
+/// match's `<file id>:<line>:<start>`.
+pub enum Node {
+    File { id: String, count: usize },
+    Hit { file: usize, hit: usize },
+}
+
+impl Node {
+    fn label(&self) -> &str {
+        match self {
+            Node::File { id, .. } => id,
+            Node::Hit { .. } => "",
+        }
+    }
+}
+
+pub struct Search {
+    pub query: TextEdit,
+    #[allow(dead_code)] // Task 4 uses it
+    pub replace: TextEdit,
+    pub include: TextEdit,
+    pub exclude: TextEdit,
+    /// Its text is not used: a run takes that from `query`.
+    pub options: Query,
+    #[allow(dead_code)] // Task 4 uses it
+    pub show_replace: bool,
+    pub files: Vec<FileHits>,
+    pub tree: TreeModel<Node>,
+    /// What `files` are for.
+    pub ran: Option<Query>,
+    pub skipped: usize,
+    pub cut: bool,
+    pub error: Option<String>,
+    running: Option<(Receiver<Found>, Arc<AtomicBool>)>,
+    /// Of the last run.
+    matcher: Option<Matcher>,
+}
+
+fn new_tree() -> TreeModel<Node> {
+    TreeModel::new().key("search/tree")
+}
+
+impl Default for Search {
+    fn default() -> Search {
+        Search {
+            query: TextEdit::default(),
+            replace: TextEdit::default(),
+            include: TextEdit::default(),
+            exclude: TextEdit::default(),
+            options: Query::default(),
+            show_replace: false,
+            files: Vec::new(),
+            tree: new_tree(),
+            ran: None,
+            skipped: 0,
+            cut: false,
+            error: None,
+            running: None,
+            matcher: None,
+        }
+    }
+}
+
+impl Search {
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Keeps what was found so far.
+    pub fn stop(&mut self) {
+        if let Some((_, cancel)) = self.running.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends the search and forgets what it found. The fields stay.
+    pub fn clear(&mut self) {
+        self.stop();
+        self.files.clear();
+        self.tree = new_tree();
+        self.ran = None;
+        self.skipped = 0;
+        self.cut = false;
+        self.error = None;
+        self.matcher = None;
+    }
+
+    #[allow(dead_code)] // Task 4 uses it
+    pub fn drop_file(&mut self, file: usize) {
+        self.files.remove(file);
+        self.rebuild_tree();
+    }
+
+    /// Makes the rows again after `files` changed. Closed files stay closed.
+    pub fn rebuild_tree(&mut self) {
+        // A `TreeModel` cannot drop a row, so this builds another.
+        let old = std::mem::replace(&mut self.tree, new_tree());
+        for i in 0..self.files.len() {
+            self.add_rows(i);
+            let id = &self.files[i].id;
+            if old.contains(id) {
+                self.tree.set_expanded(id, old.is_expanded(id));
+            }
+        }
+        if let Some(id) = old.selected().next() {
+            self.tree.select(id);
+        }
+    }
+
+    fn add_rows(&mut self, file: usize) {
+        let FileHits { id, hits, .. } = &self.files[file];
+        let node = Node::File {
+            id: id.clone(),
+            count: hits.len(),
+        };
+        self.tree.insert_branch(None, id.clone(), node);
+        for (hit, h) in hits.iter().enumerate() {
+            let row = format!("{id}:{}:{}", h.line, h.start);
+            self.tree.insert(Some(id), row, Node::Hit { file, hit });
+        }
+        self.tree.set_expanded(id, true);
+    }
+
+    fn status(&self) -> Option<String> {
+        self.ran.as_ref()?;
+        if self.running() && self.files.is_empty() {
+            return Some("Searching".to_owned());
+        }
+        let many = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let results = self.files.iter().map(|f| f.hits.len()).sum();
+        let mut out = format!(
+            "{} in {}",
+            many(results, "result"),
+            many(self.files.len(), "file")
+        );
+        if self.cut {
+            out.push_str(", more than 10 000: narrow the search");
+        }
+        if self.skipped > 0 {
+            let skipped = many(self.skipped, "file");
+            out.push_str(&format!(", {skipped} skipped (binary or over 5 MB)"));
+        }
+        Some(out)
+    }
+}
+
+impl Ide {
+    /// Goes to the search field, with the editor's selection in it if that is within one line.
+    pub fn find_in_files(&mut self) {
+        self.show_side(Side::Search);
+        let selected = self.active_doc().and_then(|d| {
+            let (a, b) = (d.text.anchor, d.text.focus);
+            let selected = &d.text.text[a.min(b)..a.max(b)];
+            (!selected.is_empty() && !selected.contains('\n')).then(|| selected.to_owned())
+        });
+        if let Some(selected) = selected {
+            self.search.query = TextEdit::new(selected);
+        }
+        let query = &mut self.search.query;
+        query.set_selection(0, query.text.len());
+        self.effects.push(Effect::Focus("search/query"));
+    }
+
+    /// Searches for what the fields say, in place of the search before.
+    pub fn run_search(&mut self) {
+        self.search.clear();
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        let search = &mut self.search;
+        let query = Query {
+            text: search.query.text.clone(),
+            ..search.options.clone()
+        };
+        if query.text.is_empty() {
+            return;
+        }
+        let (include, exclude) = (search.include.text.clone(), search.exclude.text.clone());
+        search.error = search::glob_error(&include, &exclude);
+        if search.error.is_some() {
+            return;
+        }
+        let matcher = match Matcher::new(&query) {
+            Ok(matcher) => matcher,
+            Err(e) => return search.error = Some(e),
+        };
+        search.matcher = Some(matcher.clone());
+        search.ran = Some(query);
+        // A document's path is the real one below the real root, as the walk gives it.
+        let dirty = self.docs.iter().filter(|d| d.dirty());
+        let unsaved: HashMap<_, _> = dirty
+            .map(|d| (d.path.clone(), d.text.text.clone()))
+            .collect();
+        let job = Job {
+            root,
+            matcher,
+            include,
+            exclude,
+            unsaved,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let found = search::start(job, cancel.clone(), self.wake_handle());
+        self.search.running = Some((found, cancel));
+    }
+
+    pub fn pump_search(&mut self) -> bool {
+        let search = &mut self.search;
+        for taken in 0..BATCH {
+            let Some((found, _)) = &search.running else {
+                return taken > 0;
+            };
+            match found.try_recv() {
+                Ok(Found::File(file)) => {
+                    search.files.push(file);
+                    search.add_rows(search.files.len() - 1);
+                }
+                Ok(Found::Done { skipped, cut }) => {
+                    (search.skipped, search.cut) = (skipped, cut);
+                    search.running = None;
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return taken > 0,
+                Err(TryRecvError::Disconnected) => {
+                    search.running = None;
+                    return true;
+                }
+            }
+        }
+        // The rest needs another poll, and an idle window has none.
+        self.wake_handle()();
+        true
+    }
+
+    /// Opens the match with this row id and selects it. If the text there is another by now, only
+    /// puts the caret there.
+    pub fn open_hit(&mut self, id: &str) {
+        let Some(&Node::Hit { file, hit }) = self.search.tree.get(id) else {
+            return;
+        };
+        let Some(file) = self.search.files.get(file) else {
+            return;
+        };
+        let (path, hit) = (file.path.clone(), file.hits[hit].clone());
+        self.open_for_user(&path);
+        let (None, Some(doc)) = (&self.notice, self.active_doc()) else {
+            return;
+        };
+        let line = doc.text.text.split('\n').nth(hit.line).unwrap_or_default();
+        let matcher = self.search.matcher.as_ref();
+        let there = matcher.is_some_and(|m| m.replacement(line, &hit, "").is_some());
+        let at = |col| Spot {
+            line: hit.line,
+            col,
+        };
+        let end = if there { hit.end } else { hit.start };
+        self.select_spots(at(hit.start), at(end), Unit::Bytes);
+    }
+
+    /// Selects a range of the document in front and brings it into view.
+    pub fn select_spots(&mut self, start: Spot, end: Spot, unit: Unit) {
+        let Some(i) = self.active else { return };
+        let edit = &mut self.docs[i].text;
+        let lines = Lines::new(&edit.text);
+        let (start, end) = (lines.offset(start, unit), lines.offset(end, unit));
+        edit.set_selection(start, end);
+        self.reveal = true;
+        if matches!(self.overlay, Overlay::None) {
+            self.effects.push(Effect::Focus("editor/code"));
+        }
+        self.effects.push(Effect::ShowMatch);
+    }
+}
+
+/// A match's line without its indent, and where the match is in it. No place if the kept start of
+/// the line ends before the match does.
+fn shown<'a>(line: &'a str, hit: &Hit) -> (&'a str, Option<Range<usize>>) {
+    let indent = line.len() - line.trim_start().len();
+    // The match may be in the indent.
+    let from = indent.min(hit.start);
+    let place = (hit.end <= line.len()).then(|| hit.start - from..hit.end - from);
+    (&line[from..], place)
+}
+
+pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
+    let title = text("Search")
+        .font(k.ty.small_medium)
+        .color(k.c.text_muted)
+        .padding(10.0);
+    let pane = col().w_full().h_full().child(title);
+    if s.folder.is_none() {
+        let none = text("No folder open").font(k.ty.ui).color(k.c.text_muted);
+        return pane.child(none.px(10.0));
+    }
+    let search = &s.search;
+    let field = |key: &'static str, label: &'static str, edit: fn(&mut Ide) -> &mut TextEdit| {
+        move |now: &TextEdit| {
+            TextInput::new(now)
+                .label(label)
+                .placeholder(label)
+                .width(None)
+                .on_edit(edit)
+                .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.search.run", tx))
+                .build(k)
+                .key(key)
+        }
+    };
+    let toggle = |key, sign: &'static str, label: &'static str, on, id: &'static str| {
+        Button::new(sign)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .pressed(on)
+            .help(label)
+            .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+            .build(k)
+            .preserve_focus_on_press(true)
+            .label(label)
+            .key(key)
+    };
+    let (key, label, id) = if search.running() {
+        ("search/stop", "Stop", "search.action.cancel")
+    } else {
+        ("search/run", "Search", "openide.search.run")
+    };
+    let run = Button::new(label)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+        .build(k)
+        .preserve_focus_on_press(true)
+        .key(key);
+    let options = &search.options;
+    let toggles = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(toggle(
+            "search/case",
+            "Aa",
+            "Match Case",
+            options.case,
+            "toggleSearchCaseSensitive",
+        ))
+        .child(toggle(
+            "search/word",
+            "ab",
+            "Whole Word",
+            options.word,
+            "toggleSearchWholeWord",
+        ))
+        .child(toggle(
+            "search/regex",
+            ".*",
+            "Regular Expression",
+            options.regex,
+            "toggleSearchRegex",
+        ))
+        .child(row().grow(1.0))
+        .child(run);
+    let query = field("search/query", "Search", |s| &mut s.search.query);
+    let include = field("search/include", "Files to include", |s| {
+        &mut s.search.include
+    });
+    let exclude = field("search/exclude", "Files to exclude", |s| {
+        &mut s.search.exclude
+    });
+    let line = |key, t: String, color| {
+        text(t)
+            .key(key)
+            .font(k.ty.small)
+            .color(color)
+            .wrap_anywhere()
+            .w_full()
+    };
+    let error = search.error.clone();
+    let form = col()
+        .w_full()
+        .px(10.0)
+        .pb(8.0)
+        .gap(6.0)
+        .child(query(&search.query))
+        .child(toggles)
+        .child(include(&search.include))
+        .child(exclude(&search.exclude))
+        .children(error.map(|e| line("search/error", e, k.c.danger.fg)))
+        .children(
+            search
+                .status()
+                .map(|t| line("search/status", t, k.c.text_muted)),
+        );
+    // Rune's own check stops a debug build that opens a dialog over a tree without rows.
+    if search.files.is_empty() {
+        return pane.child(form);
+    }
+    let tree = Tree::new(
+        |s: &Ide| &s.search.tree,
+        |s: &mut Ide| &mut s.search.tree,
+        Node::label,
+    )
+    .name("Search results")
+    .row(|node, _| match node {
+        Node::File { id, count } => {
+            let (dir, name) = id.rsplit_once('/').unwrap_or(("", id));
+            TreeItem::new(format!("{name}  {dir}").trim_end())
+                .icon(file_icon(name))
+                .badge(count.to_string())
+        }
+        Node::Hit { .. } => TreeItem::new(""),
+    })
+    // The line comes from the state, which `row` does not get.
+    .row_el(move |s: &Ide, node, _, el| match *node {
+        Node::Hit { file, hit } => match s.search.files.get(file) {
+            Some(file) => {
+                let (line, place) = shown(&file.lines[hit], &file.hits[hit]);
+                el.label(line).child(hit_line(line, place, k))
+            }
+            None => el,
+        },
+        Node::File { .. } => el,
+    })
+    .scroll_bar(true)
+    .open_on_click(true)
+    .on_open(|s: &mut Ide, id, tx| {
+        s.open_hit(id);
+        s.run_effects(tx);
+    })
+    .build(s, k)
+    .grow(1.0)
+    .min_h(0.0);
+    pane.child(form).child(tree)
+}
+
+fn hit_line(line: &str, place: Option<Range<usize>>, k: &Kit) -> El {
+    let label = text(line.to_owned())
+        .key("line")
+        .font(k.ty.ui)
+        .color(k.c.text_base)
+        // Leaves nothing to the row's own label, which is empty but grows too.
+        .grow(10_000.0)
+        .shrink()
+        .min_w(0.0)
+        .truncate();
+    match place {
+        Some(place) => label.text_highlight(k.find_highlight(place, false)),
+        None => label,
+    }
+}
+
+/// Where `Effect::ShowMatch` scrolls to after `Ide::select_spots`: the selection, unseen.
+pub fn reveal_mark(edit: &TextEdit) -> TextHighlight {
+    let (start, end) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+    let mark = if start == end {
+        TextHighlight::caret(start, rune::Color::TRANSPARENT)
+    } else {
+        TextHighlight::new(start..end, rune::Color::TRANSPARENT)
+    };
+    mark.key(crate::find::CURRENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fixture, poll_until};
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::channel;
+
+    fn fixture() -> Fixture {
+        let f = Fixture::new(&["a.txt", "b.txt"]);
+        fs::write(f.path("a.txt"), "one needle\n").unwrap();
+        fs::write(f.path("b.txt"), "needle needle\n").unwrap();
+        f
+    }
+
+    fn search(f: &mut Fixture, query: &str) {
+        f.ide.search.query = TextEdit::new(query);
+        f.run("openide.search.run");
+        poll_until(&mut f.ide, |s| !s.search.running());
+    }
+
+    fn rows(f: &Fixture, id: Option<&str>) -> Vec<String> {
+        f.ide.search.tree.children(id).map(str::to_owned).collect()
+    }
+
+    fn selection(f: &Fixture) -> (usize, usize) {
+        let edit = &f.ide.active_doc().unwrap().text;
+        (edit.anchor, edit.focus)
+    }
+
+    #[test]
+    fn results_come_in_groups() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        assert_eq!(rows(&f, None), ["a.txt", "b.txt"]);
+        assert_eq!(rows(&f, Some("b.txt")), ["b.txt:0:0", "b.txt:0:7"]);
+        assert_eq!(f.ide.search.status().unwrap(), "3 results in 2 files");
+        // A search for nothing takes the results away.
+        search(&mut f, "");
+        assert!(rows(&f, None).is_empty() && f.ide.search.status().is_none());
+    }
+
+    #[test]
+    fn opening_a_match_selects_it() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        f.ide.effects.clear();
+        f.ide.open_hit("a.txt:0:4");
+        assert_eq!(selection(&f), (4, 10));
+        assert!(f.ide.effects.contains(&Effect::Focus("editor/code")));
+        assert!(f.ide.effects.contains(&Effect::ShowMatch) && f.ide.reveal);
+        f.open("b.txt");
+        assert!(!f.ide.reveal);
+        // The row of a file opens nothing.
+        f.ide.open_hit("a.txt");
+        assert_eq!(f.ide.active, Some(1));
+    }
+
+    #[test]
+    fn a_match_that_moved_opens_the_line() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        fs::write(f.path("a.txt"), "\n").unwrap();
+        f.ide.open_hit("a.txt:0:4");
+        assert_eq!(selection(&f), (0, 0));
+        fs::write(f.path("b.txt"), "ไ").unwrap();
+        f.ide.open_hit("b.txt:0:7");
+        assert_eq!(selection(&f), (3, 3));
+        // A file that is gone is said, and the keyboard stays.
+        search(&mut f, "one");
+        f.ide.remove_tab(0);
+        fs::write(f.path("a.txt"), "one").unwrap();
+        search(&mut f, "one");
+        fs::remove_file(f.path("a.txt")).unwrap();
+        f.ide.effects.clear();
+        f.ide.open_hit("a.txt:0:0");
+        assert!(f.ide.notice.is_some() && f.ide.effects.is_empty());
+    }
+
+    #[test]
+    fn opening_a_match_keeps_unsaved_text() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        f.open("a.txt");
+        f.edit();
+        f.ide.open_hit("a.txt:0:4");
+        assert_eq!(f.ide.docs[0].text.text, "new one needle\n");
+        assert_eq!(selection(&f), (4, 4));
+    }
+
+    #[test]
+    fn unsaved_text_is_what_is_searched() {
+        let mut f = fixture();
+        // Windows finds the file by another case of its name.
+        let name = if cfg!(windows) { "A.TXT" } else { "a.txt" };
+        f.open(name);
+        f.edit();
+        search(&mut f, "new one");
+        assert_eq!(rows(&f, Some("a.txt")), ["a.txt:0:0"]);
+        assert!(f.ide.search.files[0].text.is_some());
+    }
+
+    #[test]
+    fn a_bad_expression_is_said_and_runs_nothing() {
+        let mut f = fixture();
+        search(&mut f, "(");
+        f.run("toggleSearchRegex");
+        assert!(f.ide.search.error.is_some() && !f.ide.search.running());
+        f.run("toggleSearchRegex");
+        assert!(f.ide.search.error.is_none() && f.ide.search.running());
+        f.ide.search.exclude = TextEdit::new("a{, b.txt");
+        f.run("openide.search.run");
+        assert!(f.ide.search.error.is_some() && !f.ide.search.running());
+    }
+
+    fn hits(id: String) -> FileHits {
+        FileHits {
+            path: id.clone().into(),
+            id,
+            stamp: (None, 0),
+            hits: vec![Hit {
+                line: 0,
+                start: 0,
+                end: 1,
+            }],
+            lines: vec!["x".to_owned()],
+            text: None,
+        }
+    }
+
+    #[test]
+    fn more_than_one_poll_takes_wakes_again() {
+        // Without a folder nothing else wakes.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = woken.clone();
+        ide.set_waker(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let (tx, rx) = channel();
+        for i in 0..450 {
+            tx.send(Found::File(hits(format!("f{i}")))).ok();
+        }
+        drop(tx);
+        ide.search.running = Some((rx, Arc::default()));
+        assert!(ide.pump_search());
+        assert_eq!(ide.search.files.len(), 200);
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
+        assert!(ide.pump_search() && ide.pump_search());
+        assert_eq!(ide.search.files.len(), 450);
+        // The channel closed without a `Done`.
+        assert!(!ide.search.running());
+    }
+
+    #[test]
+    fn another_folder_ends_the_search() {
+        let mut f = fixture();
+        f.ide.search.query = TextEdit::new("needle");
+        f.run("openide.search.run");
+        let (_, cancel) = f.ide.search.running.as_ref().unwrap();
+        let cancel = cancel.clone();
+        fs::create_dir(f.dir.path().join("other")).unwrap();
+        f.ide.open_folder(f.dir.path().join("other"));
+        crate::app::poll(&mut f.ide);
+        assert!(f.ide.search.files.is_empty() && !f.ide.search.running());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(f.ide.search.query.text, "needle");
+    }
+
+    #[test]
+    fn stopping_and_starting_again_leaves_nothing_of_the_search_before() {
+        let mut f = fixture();
+        f.ide.search.query = TextEdit::new("one");
+        f.run("openide.search.run");
+        search(&mut f, "needle needle");
+        assert_eq!(rows(&f, None), ["b.txt"]);
+        f.run("openide.search.run");
+        f.run("search.action.cancel");
+        assert!(!f.ide.search.running());
+    }
+
+    #[test]
+    fn find_in_files_takes_a_selection_within_a_line() {
+        let mut f = fixture();
+        f.open("a.txt");
+        f.ide.docs[0].text.set_selection(10, 4);
+        f.run("workbench.action.findInFiles");
+        assert_eq!(f.ide.search.query.text, "needle");
+        assert_eq!(f.ide.side, Side::Search);
+        assert_eq!(f.ide.effects, [Effect::Focus("search/query")]);
+        f.ide.docs[0].text.set_selection(4, 11);
+        f.run("workbench.action.findInFiles");
+        assert_eq!(f.ide.search.query.text, "needle");
+    }
+
+    #[test]
+    fn dropping_a_file_keeps_the_others_as_they_were() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        f.ide.search.tree.set_expanded("b.txt", false);
+        f.ide.search.tree.select("b.txt");
+        f.ide.search.drop_file(0);
+        assert_eq!(rows(&f, None), ["b.txt"]);
+        assert!(!f.ide.search.tree.is_expanded("b.txt"));
+        assert!(f.ide.search.tree.is_selected("b.txt"));
+        f.ide.open_hit("b.txt:0:7");
+        assert_eq!(selection(&f), (7, 13));
+    }
+
+    #[test]
+    fn a_match_is_marked_only_if_it_is_shown() {
+        let hit = |start, end| Hit {
+            line: 0,
+            start,
+            end,
+        };
+        assert_eq!(shown("  ab", &hit(2, 4)), ("ab", Some(0..2)));
+        assert_eq!(shown("\t ab", &hit(1, 3)), (" ab", Some(0..2)));
+        assert_eq!(shown("  ab", &hit(3, 9)), ("ab", None));
+        assert_eq!(shown("  ab", &hit(400, 409)), ("ab", None));
+    }
+
+    #[test]
+    fn the_status_says_what_is_missing() {
+        let mut s = Search {
+            ran: Some(Query::default()),
+            files: vec![hits("a".to_owned())],
+            cut: true,
+            skipped: 2,
+            ..Search::default()
+        };
+        assert_eq!(
+            s.status().unwrap(),
+            "1 result in 1 file, more than 10 000: narrow the search, 2 files skipped (binary or \
+             over 5 MB)"
+        );
+        s.files.clear();
+        s.cut = false;
+        s.skipped = 0;
+        assert_eq!(s.status().unwrap(), "0 results in 0 files");
+    }
+}

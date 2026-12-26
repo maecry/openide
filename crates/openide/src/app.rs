@@ -23,6 +23,7 @@ use crate::find;
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
+use crate::search_view::{self, Search};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
 use crate::terminal::Terminal;
@@ -59,6 +60,9 @@ pub struct Ide {
     pub menu: Option<PointerPress>,
     /// The text searched for, while the find bar is open.
     pub find: Option<TextEdit>,
+    pub search: Search,
+    /// Whether `Effect::ShowMatch` scrolls to the selection, also without the find bar.
+    pub reveal: bool,
     pub file_list: FileList,
     pub watch: Option<Watch>,
     /// Folders to read again in the explorer: ids, and "" for the root.
@@ -89,7 +93,6 @@ pub struct Ide {
 pub enum Side {
     #[default]
     Explorer,
-    #[allow(dead_code)] // Task 3 uses it
     Search,
     #[allow(dead_code)] // Task 13 uses it
     Scm,
@@ -175,6 +178,8 @@ impl Ide {
             tab_drag: TabDragState::new(),
             menu: None,
             find: None,
+            search: Search::default(),
+            reveal: false,
             file_list: FileList::default(),
             watch: None,
             stale_folders: HashSet::new(),
@@ -254,6 +259,7 @@ impl Ide {
         self.agent.new_chat();
         self.follow = self.follow.restarted();
         self.following = std::mem::take(&mut self.following).restarted();
+        self.search.clear();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
@@ -321,6 +327,7 @@ impl Ide {
 
     pub fn show_tab(&mut self, i: usize) {
         self.active = Some(i);
+        self.reveal = false;
         self.notice = None;
         self.following.leave();
     }
@@ -352,6 +359,13 @@ impl Ide {
 
     /// Opens the side bar if need be.
     pub fn show_side(&mut self, side: Side) {
+        // A name being typed would stay open unseen: its field does not lose the keyboard in a way
+        // that ends it. Drops it, as Escape does.
+        if side != Side::Explorer
+            && let Some(id) = self.files.cancel_edit()
+        {
+            self.rename(&id, "");
+        }
         self.side = side;
         self.sidebar.set_open(true);
     }
@@ -527,6 +541,7 @@ impl Ide {
 
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
     fn shut_down(&mut self) {
+        self.search.stop();
         self.agent.shut_down();
         // Killing takes a moment each. The scope waits for all of them.
         std::thread::scope(|scope| {
@@ -623,6 +638,7 @@ pub fn poll(ide: &mut Ide) -> bool {
         | ide.pump_agent()
         | ide.pump_inline_edit()
         | ide.pump_terminals()
+        | ide.pump_search()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -695,11 +711,31 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
     .on_change(|s: &mut Ide, share| s.panel_split = share)
     .build(k);
-    let (side_label, side) = match s.side {
-        Side::Explorer => ("Explorer", explorer::view(s, k, &mut layer)),
-        Side::Search => ("Search", col()),
-        Side::Scm => ("Source Control", col()),
+    let (side_label, other) = match s.side {
+        Side::Explorer => ("Explorer", None),
+        Side::Search => ("Search", Some(search_view::view(s, k, &mut layer))),
+        Side::Scm => ("Source Control", Some(col())),
     };
+    // There also behind another view: its tree would lose its place if it left. It keeps some height
+    // of its own then: Rune warns of a list without any.
+    let files = explorer::view(s, k, &mut layer)
+        .grow(1.0)
+        .min_h(if other.is_some() { 100.0 } else { 0.0 });
+    let files = col().key("side/explorer").w_full().child(files);
+    let files = if other.is_some() {
+        files.h(0.0).clip_y().inert().a11y_hidden()
+    } else {
+        files.grow(1.0).min_h(0.0)
+    };
+    let other = other.map(|view| {
+        col()
+            .key(format!("side/{side_label}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(view)
+    });
+    let side = col().w_full().h_full().child(files).children(other);
     let panes = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side)
         .inspector(
@@ -768,6 +804,13 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             "activity/explorer",
             "openide.side.explorer",
             "workbench.view.explorer",
+        ))
+        .child(button(
+            &icons::MAGNIFYING_GLASS,
+            s.sidebar.is_open() && s.side == Side::Search,
+            "activity/search",
+            "openide.side.search",
+            "workbench.action.findInFiles",
         ))
         .child(button(
             &icons::SPEECH_BUBBLE,
@@ -1274,6 +1317,24 @@ mod tests {
         assert!(!f.ide.sidebar.is_open());
         f.ide.show_side(Side::Search);
         assert!(f.ide.sidebar.is_open());
+    }
+
+    #[test]
+    fn a_name_half_typed_is_dropped_when_another_view_shows() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for id in ["explorer.newFile", "renameFile"] {
+            f.ide.files.select("a.txt");
+            f.run(id);
+            f.ide.files.editor_mut().unwrap().insert("half");
+            f.ide.show_side(Side::Explorer);
+            assert!(f.ide.files.editing().is_some(), "{id}");
+            f.run("workbench.action.findInFiles");
+            assert!(f.ide.files.editing().is_none(), "{id}");
+            let rows: Vec<_> = f.ide.files.children(None).collect();
+            assert_eq!(rows, ["a.txt"], "{id}");
+            assert!(f.path("a.txt").exists() && !f.path("half").exists());
+            assert!(f.ide.notice.is_none());
+        }
     }
 
     #[test]

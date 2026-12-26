@@ -182,6 +182,17 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Text for an editor the app draws itself: typing comes as `Key::Text` in `on_key`, composed text only through `App::on_ime` and `.ime_cursor()`.
 - `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.
 
+## Side bar and search
+- `search.rs` is the engine, `search_view.rs` the view and `Ide::search`. `Ide::select_spots` selects a range of the document in front and scrolls to it:
+  `Ide::reveal` puts an unseen highlight keyed `find::CURRENT` at the selection (`TextHighlight::caret` if it is empty: an empty range is skipped).
+- Whoever cancels a search drops its receiver; a channel that closes is its end too, `Done` may never come.
+- `Tree::row` gets no state, only `Tree::row_el(|s, node, row, el| ..)` does: a row whose text is in the state gets an empty `TreeItem` and a child that
+  grows by 10 000, against the 1 of the row's own label.
+- **Do not build a `Tree` without rows** where a dialog can open over it: with a file open, debug builds then stop with `clean span own mismatch` (`keep_scan.rs`).
+- A name being typed in a tree stays in edit, uncommitted, if a command takes the keyboard and the tree leaves: `show_side` cancels it.
+- To keep a hidden pane and its scroll position: `.h(0.0).clip_y().inert().a11y_hidden()` on a wrapper, and `.min_h(100.0)` on the pane in it, or Rune
+  warns of a list that is 0 pt tall. In a script a row of the search view has the key `<file>:<line>:<start>`.
+
 ## Follow mode
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
   open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write
