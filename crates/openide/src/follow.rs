@@ -1074,6 +1074,7 @@ impl Ide {
                 continue;
             }
             let emptied = self.follow.emptied(&look.path);
+            let empty = after.0.is_empty();
             let git = || git.clone();
             let open = look.open.as_ref().map(|(text, eol)| (text.as_str(), *eol));
             if self.follow.on_disk_change(&look.path, open, &git, after) {
@@ -1085,12 +1086,16 @@ impl Ide {
             } else if gone {
                 // Else what comes back would count as a change of an empty file.
                 self.follow.baselines.retain(|b| b.path != look.path);
+            } else if empty {
+                // As before it was deleted, so that is no change, but the file is there again.
+                self.follow.note(&look.path, false, false);
             }
         }
     }
 
     /// Brings the file to the front under its diff. The keyboard stays where it is.
     fn show_change(&mut self, diff: PreparedDiff, change: &Change, now: Instant) {
+        let front = self.active_doc().map(|d| d.path.clone());
         let i = match self.docs.iter().position(|d| d.path == change.path) {
             // The text in it is the user's.
             Some(i) if self.docs[i].dirty() => return,
@@ -1110,6 +1115,10 @@ impl Ide {
                 }
             }
         };
+        // A choice made for the tab that was in front.
+        if front.as_ref() != Some(&change.path) {
+            self.agent.include_selection = None;
+        }
         // An editor that mounts with this set would take the keyboard.
         for doc in &mut self.docs {
             doc.text.focused = false;
@@ -2246,6 +2255,50 @@ mod tests {
             f.confirm();
             assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n", "{open}");
         }
+    }
+
+    #[test]
+    fn emptied_deleted_and_made_again_empty_a_file_is_there() {
+        for open in [true, false] {
+            let mut f = Fixture::new(&["a.txt"]);
+            let path = f.root.join("a.txt");
+            f.ide.follow.learn(&path, "one\ntwo\n", Eol::Lf, true);
+            if open {
+                f.ide.open_file(&path);
+            }
+            for there in [true, false, true] {
+                match there {
+                    true => f.write("a.txt", ""),
+                    false => fs::remove_file(&path).unwrap(),
+                }
+                f.batch(&["a.txt".to_owned()]);
+                f.ide.reload_clean_docs();
+                f.ide.following.held.clear();
+                let change = f.ide.follow.change(&path).unwrap();
+                let got = (&*change.before, change.origin, change.gone);
+                assert_eq!(got, ("one\ntwo\n", Origin::Known, !there), "{open}");
+            }
+            f.revert("a.txt");
+            f.confirm();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n", "{open}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_comes_up_takes_the_tick_off_the_selection() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.ide.toggle_selection();
+        assert!(f.ide.agent.include_selection.is_some());
+        f.write("b.txt", "x\n");
+        f.until(false, showing("b.txt"));
+        assert_eq!(f.ide.agent.include_selection, None);
+        // One for the tab in front leaves it.
+        f.ide.toggle_selection();
+        let first = f.ide.following.shown;
+        f.write("b.txt", "y\n");
+        f.until(false, |s| s.following.shown > first);
+        assert!(f.ide.agent.include_selection.is_some());
     }
 
     #[test]
