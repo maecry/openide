@@ -94,6 +94,21 @@ pub fn folders(files: &Files) -> Vec<String> {
     found
 }
 
+/// Whether `to` is the entry `from` itself, under another case of its name on a disk that does not
+/// tell cases apart. Links are not followed: a link and what it leads to are two entries.
+fn same_entry(from: &Path, to: &Path) -> bool {
+    let another_case =
+        from.parent() == to.parent() && name(from).to_lowercase() == name(to).to_lowercase();
+    // Where case counts, the folder lists `to` as an entry of its own.
+    another_case
+        && to
+            .parent()
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .is_some_and(|mut all| {
+                all.all(|e| e.is_ok_and(|e| Some(&*e.file_name()) != to.file_name()))
+            })
+}
+
 /// Reads the loaded folders for which `stale` holds (by id, "" for the root) again. Open folders
 /// stay open and the selected row stays selected.
 pub fn refresh(files: &mut Files, root: &Path, stale: impl Fn(&str) -> bool) {
@@ -225,10 +240,8 @@ impl Ide {
     /// Renames on disk, and open documents with it.
     fn move_entry(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (entry_path(from)?, entry_path(to)?);
-        // The system would replace the other file without a word. Another case of the same name
-        // is no other file.
-        let same = matches!((from.canonicalize(), to.canonicalize()), (Ok(a), Ok(b)) if a == b);
-        if to.symlink_metadata().is_ok() && !same {
+        // The system would replace the other file without a word.
+        if to.symlink_metadata().is_ok() && !same_entry(&from, &to) {
             return Err(io::Error::other("that name exists already"));
         }
         // A file that was deleted may still be open.
@@ -420,5 +433,65 @@ mod tests {
         assert_eq!(names(&files, Some("src")), ["src/c.rs"]);
         assert!(!files.is_expanded("shut") && !files.has_children("shut"));
         assert_eq!(files.selected().count(), 0);
+    }
+
+    #[test]
+    fn only_another_case_of_a_name_is_the_same_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        fs::write(at("a.txt"), "").unwrap();
+        fs::write(at("b.txt"), "").unwrap();
+        assert!(same_entry(&at("a.txt"), &at("A.txt")));
+        assert!(!same_entry(&at("a.txt"), &at("b.txt")));
+        // An entry with exactly the new name: a neighbour where case counts, such as on Linux.
+        assert!(!same_entry(&at("A.txt"), &at("a.txt")));
+        assert!(!same_entry(&at("x/a.txt"), &at("A.txt")));
+    }
+
+    fn ide_on(dir: &Path) -> Ide {
+        let mut ide = Ide::new(dir.join("cfg/config.json"));
+        ide.open_folder(dir.join("work"));
+        ide
+    }
+
+    #[test]
+    fn renaming_a_link_to_its_target_leaves_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("AGENTS.md"), "rules").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("AGENTS.md", work.join("CLAUDE.md"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("AGENTS.md", work.join("CLAUDE.md"));
+        if let Err(e) = made {
+            println!("skipped, no link could be made: {e}");
+            return;
+        }
+        let mut ide = ide_on(dir.path());
+        ide.rename("CLAUDE.md", "AGENTS.md");
+        assert!(ide.notice.unwrap().contains("exists"));
+        let target = work.join("AGENTS.md");
+        assert!(target.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(target).unwrap(), "rules");
+        assert!(work.join("CLAUDE.md").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn unsaved_text_in_a_deleted_folder_can_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("work/dir/a.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "text").unwrap();
+        let mut ide = ide_on(dir.path());
+        ide.open_file(&file);
+        ide.docs[0].text.insert("new ");
+        let gone = entry_path(file.parent().unwrap()).unwrap();
+        fs::remove_dir_all(&gone).unwrap(); // stands in for the recycle bin
+        ide.trashed(&gone);
+        assert_eq!(ide.docs.len(), 1);
+        ide.save_active();
+        assert!(ide.notice.is_none() && !ide.docs[0].dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new text");
     }
 }

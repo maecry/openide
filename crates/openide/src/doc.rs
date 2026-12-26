@@ -72,7 +72,11 @@ impl Doc {
             .is_ok_and(|m| (m.modified().ok(), m.len()) != (self.disk_mtime, self.disk_len))
     }
 
+    /// Makes the file's folder again if it is gone, so that unsaved text always has a place.
     pub fn save(&mut self) -> io::Result<()> {
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder)?;
+        }
         fs::write(&self.path, denormalise(&self.text.text, self.eol))?;
         self.saved = self.text.text.clone();
         let meta = fs::metadata(&self.path)?;
@@ -251,5 +255,34 @@ mod tests {
         let other = path.with_file_name("notes.txt");
         fs::write(&other, "").unwrap();
         assert_eq!(open(&other).language(), "text");
+    }
+
+    #[test]
+    fn save_puts_back_a_deleted_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/c.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "one").unwrap();
+        let mut doc = open(&path);
+        doc.text.insert("x");
+        fs::remove_dir_all(dir.path().join("a")).unwrap();
+        doc.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xone");
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+    }
+
+    #[test]
+    fn failed_save_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("a");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("c.txt"), "one").unwrap();
+        let mut doc = open(&folder.join("c.txt"));
+        doc.text.insert("x");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::write(&folder, "").unwrap(); // a file where the folder was
+        assert!(doc.save().is_err());
+        assert!(doc.dirty());
+        assert_eq!(doc.text.text, "xone");
     }
 }
