@@ -165,10 +165,17 @@ impl Accumulator {
                 Some(sent) => {
                     let mut at = self.moved.get(&sent).copied().unwrap_or(sent);
                     let taken = |c: &ToolCall| !c.id.is_empty() && !id.is_empty() && c.id != id;
-                    // Some providers give every call the same `index`: another id is another call.
                     if self.calls.get(&at).is_some_and(taken) {
-                        let known = self.calls.iter().find(|(_, c)| c.id == id);
-                        at = known.map_or_else(|| last.map_or(0, |(&i, _)| i + 1), |(&i, _)| i);
+                        let named = call["function"]["name"]
+                            .as_str()
+                            .is_some_and(|n| !n.is_empty());
+                        if let Some((&known, _)) = self.calls.iter().find(|(_, c)| c.id == id) {
+                            at = known;
+                        } else if named {
+                            // Some providers give every call the same `index`. Others give every
+                            // piece of one call another id, but only the first piece has the name.
+                            at = last.map_or(0, |(&i, _)| i + 1);
+                        }
                         self.moved.insert(sent, at);
                     }
                     at
@@ -607,6 +614,24 @@ mod tests {
                 ("c", "find", "{}")
             ]
         );
+    }
+
+    #[test]
+    fn a_new_id_without_a_name_is_more_of_the_same_call() {
+        let deltas = [
+            call_delta(json!({"index":0,"id":"r1","function":{"name":"read","arguments":""}})),
+            call_delta(json!({"index":0,"id":"r2","function":{"arguments":"{\"p\""}})),
+            call_delta(json!({"index":0,"id":"r3","function":{"name":"","arguments":":1}"}})),
+            call_delta(json!({"index":1,"id":"r4","function":{"name":"list","arguments":"{"}})),
+            call_delta(json!({"index":1,"id":"r5","function":{"name":null,"arguments":"}"}})),
+        ];
+        let (msg, _) = push_all(&deltas.iter().map(String::as_str).collect::<Vec<_>>());
+        let got: Vec<_> = msg
+            .tool_calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(got, [("read", "{\"p\":1}"), ("list", "{}")]);
     }
 
     #[test]

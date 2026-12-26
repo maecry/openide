@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+use ignore::gitignore::Gitignore;
 use openide_agent::tools::in_git_repo;
 use rune::{El, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
@@ -24,12 +25,18 @@ pub fn open(root: &Path) -> Result<Files, ignore::Error> {
     load(&mut files, root, None).map(|()| files)
 }
 
-/// Visits what the app shows of a folder: everything but `.git` and what git ignores.
-pub fn walker(dir: &Path) -> WalkBuilder {
+/// Visits what the app shows of the opened folder: everything but `.git` and what git ignores.
+pub fn walker(root: &Path) -> WalkBuilder {
+    walk(root, in_git_repo(root))
+}
+
+/// `git`: whether the opened folder is in a repository.
+fn walk(dir: &Path, git: bool) -> WalkBuilder {
     let mut walk = WalkBuilder::new(dir);
     walk.hidden(false)
         .ignore(false)
-        .require_git(in_git_repo(dir))
+        .require_git(git)
+        .parents(git)
         .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
     walk
 }
@@ -42,11 +49,24 @@ pub fn id_of(path: &Path) -> String {
 /// Adds the entries of folder `id` (`None` for the root), without `.git` and what git ignores.
 pub fn load(files: &mut Files, root: &Path, id: Option<&str>) -> Result<(), ignore::Error> {
     let dir = id.map_or(root.to_owned(), |id| root.join(id));
-    let walk = walker(&dir).max_depth(Some(1)).build();
+    let git = in_git_repo(root);
+    // Without git the walk knows no rules from above `dir`, so those up to the root are applied here,
+    // the nearest first. Those of `dir` itself come first of all: they can take back one from above.
+    let rules: Vec<_> = dir
+        .ancestors()
+        .take_while(|above| !git && above.starts_with(root))
+        .map(|above| Gitignore::new(above.join(".gitignore")).0)
+        .collect();
+    let hidden = |path: &Path, is_dir| {
+        let mut found = rules.iter().map(|r| r.matched(path, is_dir));
+        found.find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
+    };
+    let walk = walk(&dir, git).max_depth(Some(1)).build();
     let mut nodes = Vec::new();
     for entry in walk {
         let entry = entry?;
-        if entry.depth() == 0 {
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        if entry.depth() == 0 || hidden(entry.path(), is_dir) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -394,6 +414,72 @@ mod tests {
         let mut files = open(dir.path()).unwrap();
         load(&mut files, dir.path(), Some("src")).unwrap();
         assert_eq!(names(&files, Some("src")), ["src/x.rs"]);
+    }
+
+    /// The tree reads folder by folder, the rest walks from the root: both must show the same.
+    #[test]
+    fn without_git_the_rules_start_at_the_opened_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for d in ["src/deep", "repo/.git", "repo/sub"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (f, text) in [
+            ("../.gitignore", "*\n"),
+            (".gitignore", "*.log\n/src/deep/top\n"),
+            ("src/.gitignore", "!keep.log\n"),
+            ("src/keep.log", ""),
+            ("src/x.log", ""),
+            ("src/deep/keep.log", ""),
+            ("src/deep/top", ""),
+            ("src/deep/a.rs", ""),
+            ("repo/x.log", ""),
+            ("repo/.gitignore", "own\n"),
+            ("repo/own", ""),
+            ("repo/sub/own", ""),
+            ("repo/sub/b.rs", ""),
+        ] {
+            fs::write(root.join(f), text).unwrap();
+        }
+        let mut files = open(&root).unwrap();
+        let mut shown = Vec::new();
+        let mut at = 0;
+        let mut folders = vec![None];
+        while at < folders.len() {
+            let id: Option<String> = folders[at].clone();
+            if let Some(id) = &id {
+                load(&mut files, &root, Some(id)).unwrap();
+            }
+            for child in names(&files, id.as_deref()) {
+                if files.is_branch(&child) {
+                    folders.push(Some(child));
+                } else {
+                    shown.push(child);
+                }
+            }
+            at += 1;
+        }
+        shown.sort();
+        let mut walked: Vec<_> = walker(&root)
+            .build()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| id_of(e.path().strip_prefix(&root).unwrap()))
+            .collect();
+        walked.sort();
+        assert_eq!(shown, walked);
+        assert_eq!(
+            shown,
+            [
+                ".gitignore",
+                "repo/.gitignore",
+                "repo/sub/b.rs",
+                "src/.gitignore",
+                "src/deep/a.rs",
+                "src/deep/keep.log",
+                "src/keep.log",
+            ]
+        );
     }
 
     #[test]

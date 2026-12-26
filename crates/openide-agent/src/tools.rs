@@ -140,8 +140,9 @@ fn is_git(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 
-/// Whether git looks after this folder. Outside a repository a `.gitignore` still says what not to
-/// show; inside one, git's own rule holds that those above the repository do not count.
+/// Whether git looks after this folder. If so, git's own rules hold, up to the repository's root. If
+/// not, a `.gitignore` still says what not to show, but only from the opened folder down: a walk then
+/// needs `require_git(false)` and `parents(false)`.
 pub fn in_git_repo(folder: &Path) -> bool {
     folder.ancestors().any(|a| a.join(".git").exists())
 }
@@ -150,9 +151,11 @@ pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String
     if query.is_empty() {
         return Err("query must not be empty".into());
     }
+    let git = in_git_repo(ws.root());
     let walk = ignore::WalkBuilder::new(ws.root())
         .hidden(false)
-        .require_git(in_git_repo(ws.root()))
+        .require_git(git)
+        .parents(git)
         .filter_entry(|e| !is_git(e.file_name()))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
@@ -669,6 +672,15 @@ mod tests {
         put(&w, "src/a.txt", "needle\n");
         put(&w, "ignored/b.txt", "needle\n");
         assert_eq!(search(&w, "needle").unwrap(), "src/a.txt:1: needle");
+    }
+
+    #[test]
+    fn search_outside_a_repository_ignores_rules_from_above() {
+        let (_d, w) = ws();
+        put(&w, ".gitignore", "*\n");
+        put(&w, "plain/a.txt", "needle\n");
+        let plain = Workspace::new(&w.root().join("plain")).unwrap();
+        assert_eq!(search(&plain, "needle").unwrap(), "a.txt:1: needle");
     }
 
     #[test]
