@@ -5,9 +5,9 @@ use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStr
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon};
 use rune_theme_opencode::icons;
 
-use crate::app::{Ide, run_command};
+use crate::app::{Effect, Ide, run_command};
 
-/// `strip_width` and `height` are what `editor/tabs` and `editor/body` measured last frame.
+/// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
     let mut pane = col()
         .key("editor/pane")
@@ -25,22 +25,25 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         Some(doc) => {
             let path = doc.path.clone();
             // Keyed by file, so that one file's scroll position is not used for another.
-            col().key(s.tab_id(&doc.path)).w_full().child(
-                CodeEditor::new(&doc.text)
-                    .key("editor/code")
-                    .label("Editor")
-                    .plain()
-                    .language(doc.language())
-                    .scroll_bar(true)
-                    .height(height.unwrap_or(400.0))
-                    .on_edit_opt(move |s: &mut Ide| {
-                        s.docs
-                            .iter_mut()
-                            .find(|d| d.path == path)
-                            .map(|d| &mut d.text)
-                    })
-                    .build(k),
-            )
+            col()
+                .key(format!("editor/doc/{}", s.tab_id(&doc.path)))
+                .w_full()
+                .child(
+                    CodeEditor::new(&doc.text)
+                        .key("editor/code")
+                        .label("Editor")
+                        .plain()
+                        .language(doc.language())
+                        .scroll_bar(true)
+                        .height(height.unwrap_or(400.0))
+                        .on_edit_opt(move |s: &mut Ide| {
+                            s.docs
+                                .iter_mut()
+                                .find(|d| d.path == path)
+                                .map(|d| &mut d.text)
+                        })
+                        .build(k),
+                )
         }
         None if s.folder.is_none() => {
             let id = "workbench.action.files.openFolder";
@@ -97,6 +100,7 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .on_select(|s: &mut Ide, id, tx| {
             if let Some(i) = s.tab_index(id) {
                 s.show_tab(i);
+                s.effects.push(Effect::Focus("editor/code"));
                 s.run_effects(tx);
             }
         })

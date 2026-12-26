@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use rune::{El, col, text};
 use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeModel, natural_cmp};
 
-use crate::app::Ide;
+use crate::app::{Effect, Ide};
 
 /// Node ids are paths from the root, with `/` between names.
 pub type Files = TreeModel<FileNode<()>>;
@@ -82,6 +82,7 @@ pub fn view(s: &Ide, k: &Kit) -> El {
     .on_open(|s: &mut Ide, id, tx| {
         if let Some(folder) = &s.folder {
             s.open_file(&folder.join(id));
+            s.effects.push(Effect::Focus("editor/code"));
             s.run_effects(tx);
         }
     })

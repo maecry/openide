@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use openide_agent::config::Config;
+use openide_agent::workspace::Workspace;
 use rune::{CloseResponse, Cx, El, FileDialogOptions, KeyEvent, Tx, col, row, text};
 use rune_kit::shell::{PaneState, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
@@ -76,13 +77,17 @@ impl Ide {
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
     pub fn open_start(&mut self, arg: Option<&Path>) {
         match arg {
-            Some(path) => match canonical(path) {
-                Ok(path) if path.is_dir() => self.open_folder(path),
+            Some(path) if path.is_dir() => self.open_folder(path.to_owned()),
+            Some(path) => match canonical_file(path) {
                 Ok(path) => {
                     if let Some(parent) = path.parent() {
                         self.open_folder(parent.to_owned());
                     }
                     self.open_file(&path);
+                    // No `Tx` yet for an effect; a field that starts focused takes the keyboard.
+                    if let Some(i) = self.active {
+                        self.docs[i].text.focused = true;
+                    }
                 }
                 Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
             },
@@ -97,11 +102,11 @@ impl Ide {
 
     /// Open documents stay open: they may hold unsaved text.
     pub fn open_folder(&mut self, path: PathBuf) {
-        let opened = canonical(&path)
+        let opened = Workspace::new(&path)
             .map_err(|e| e.to_string())
-            .and_then(|root| {
-                explorer::open(&root)
-                    .map(|files| (root, files))
+            .and_then(|ws| {
+                explorer::open(ws.root())
+                    .map(|files| (ws.root().to_owned(), files))
                     .map_err(|e| e.to_string())
             });
         let (root, files) = match opened {
@@ -115,15 +120,21 @@ impl Ide {
         self.folder = Some(root.clone());
         self.cfg.last_folder = Some(root);
         self.notice = None;
+        self.save_cfg();
+    }
+
+    /// Writes `cfg`; on failure `notice` says why.
+    pub fn save_cfg(&mut self) {
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.notice = Some(format!("Could not save the settings: {e}"));
         }
     }
 
-    /// Shows the file's tab, opening it first if need be.
+    /// Shows the file's tab, opening it first if need be. Leaves the keyboard where it is; a caller
+    /// acting for the user pushes `Effect::Focus`.
     pub fn open_file(&mut self, path: &Path) {
         // If this fails, so does opening, which says why.
-        let path = canonical(path).unwrap_or_else(|_| path.to_owned());
+        let path = canonical_file(path).unwrap_or_else(|_| path.to_owned());
         if let Some(i) = self.docs.iter().position(|d| d.path == path) {
             return self.show_tab(i);
         }
@@ -143,7 +154,6 @@ impl Ide {
     pub fn show_tab(&mut self, i: usize) {
         self.active = Some(i);
         self.notice = None;
-        self.effects.push(Effect::Focus("editor/code"));
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -223,7 +233,6 @@ impl Ide {
             Some(a) if a == i => self.docs.len().checked_sub(1).map(|last| i.min(last)),
             other => other,
         };
-        self.effects.push(Effect::Focus("editor/code"));
     }
 
     /// Closes the window, or asks once about all unsaved documents.
@@ -331,18 +340,13 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
-// same path form as openide_agent::workspace::Workspace::root
-fn canonical(path: &Path) -> io::Result<PathBuf> {
-    let path = path.canonicalize()?;
-    #[cfg(windows)]
-    if let Some(short) = path
-        .to_str()
-        .and_then(|p| p.strip_prefix(r"\\?\"))
-        .filter(|p| !p.starts_with(r"UNC\"))
-    {
-        return Ok(short.into());
+/// The real path of a file, in the form of `Workspace::root`: one file is one tab, however it was named.
+fn canonical_file(path: &Path) -> io::Result<PathBuf> {
+    let real = path.canonicalize()?;
+    match (real.parent(), real.file_name()) {
+        (Some(dir), Some(name)) => Ok(Workspace::new(dir)?.root().join(name)),
+        _ => Ok(real),
     }
-    Ok(path)
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -590,6 +594,25 @@ mod tests {
     }
 
     #[test]
+    fn opening_and_closing_tabs_leaves_the_keyboard_alone() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.open("b.txt");
+        f.open("a.txt");
+        f.ide.close_tab(0);
+        assert!(f.ide.effects.is_empty());
+    }
+
+    #[test]
+    fn unsavable_settings_are_a_notice() {
+        let mut f = Fixture::new(&["a.txt"]);
+        // A file where the settings folder should be.
+        f.ide.cfg_path = f.path("a.txt").join("config.json");
+        f.ide.save_cfg();
+        assert!(f.ide.notice.unwrap().contains("settings"));
+    }
+
+    #[test]
     fn failed_save_keeps_dirty() {
         let mut f = Fixture::new(&["a.txt"]);
         f.open("a.txt");
@@ -658,7 +681,6 @@ mod tests {
         f.edit();
         f.open("b.txt");
         f.edit();
-        f.ide.effects.clear();
         f.run("workbench.action.closeWindow");
         assert!(f.asks() && f.ide.effects.is_empty());
         // One file conflicts: the window stays, showing that question.
