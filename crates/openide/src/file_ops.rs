@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use openide_agent::workspace::Workspace;
+use openide_agent::workspace::{Workspace, valid_name};
 
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, entry_path, name};
@@ -24,6 +24,9 @@ const BLOCK: usize = 1024 * 1024;
 /// A copy that runs. What it makes has another name until all of it is there.
 pub struct CopyJob {
     pub to: Vec<PathBuf>,
+    /// What the user is told of entries that were refused before it began.
+    refused: Vec<String>,
+    began: Instant,
     done: Receiver<Report>,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -31,13 +34,17 @@ pub struct CopyJob {
 
 #[derive(Default)]
 struct Report {
+    /// The entries that are in their place.
+    made: Vec<PathBuf>,
     /// Links inside copied folders.
     links: usize,
-    /// Where it was to go, and what the user is told of it.
-    failed: Vec<(PathBuf, String)>,
+    /// Left out of copied folders, as the system would take the name for something else.
+    odd: Vec<String>,
+    /// What the user is told of entries that were not copied.
+    failed: Vec<String>,
     /// The limits were reached. Nothing was copied.
     too_much: bool,
-    /// Cancelled. Nothing was copied, or not all.
+    /// Cancelled. Only `made` was copied.
     stopped: bool,
     /// Unfinished entries that could not be removed.
     left: Vec<String>,
@@ -55,10 +62,54 @@ impl From<io::Error> for Stop {
     }
 }
 
-/// "a copy.txt" for "a.txt", or the first of "a copy 2.txt" and so on that is not taken.
-pub fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+/// Renames, but never onto an entry that is there, not even one made this very moment. Both are
+/// real paths, as `entry_path` gives them.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "that name exists already");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        }
+        let wide = |path: &Path| -> Vec<u16> {
+            // For paths over 260 characters. What starts with `\\` has it already.
+            let long = if path.to_string_lossy().starts_with(r"\\") {
+                ""
+            } else {
+                r"\\?\"
+            };
+            let units = long.encode_utf16().chain(path.as_os_str().encode_wide());
+            units.chain([0]).collect()
+        };
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: both end with a zero and outlive the call. `fs::rename` passes the flag that
+        // replaces; without it the system refuses.
+        match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+            0 => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::AlreadyExists => Err(taken()),
+                e => Err(e),
+            },
+            _ => Ok(()),
+        }
+    }
+    // shortcut: a file made between the two is replaced; use `renameat2` and `renamex_np` when
+    // these systems are supported.
+    #[cfg(not(windows))]
+    {
+        if to.symlink_metadata().is_ok() {
+            return Err(taken());
+        }
+        fs::rename(from, to)
+    }
+}
+
+/// "a copy.txt" for "a.txt", or the first of "a copy 2.txt" and so on that is not taken. The name of
+/// a folder has no ending.
+pub fn copy_name(name: &str, folder: bool, taken: impl Fn(&str) -> bool) -> String {
     // The dot that starts ".env" is part of the name.
-    let dot = name.char_indices().skip(1).find(|(_, c)| *c == '.');
+    let mut ends = name.char_indices().skip(1);
+    let dot = ends.find(|(_, c)| *c == '.' && !folder);
     let (stem, end) = name.split_at(dot.map_or(name.len(), |(i, _)| i));
     let mut new = format!("{stem} copy{end}");
     let mut n = 2;
@@ -74,6 +125,9 @@ struct Copier<'a> {
     entries: usize,
     bytes: u64,
     links: usize,
+    odd: Vec<String>,
+    /// For `new_temp`.
+    next: usize,
     cancelled: &'a dyn Fn() -> bool,
     block: Vec<u8>,
 }
@@ -104,7 +158,7 @@ impl Copier<'_> {
         if kind.is_symlink() {
             Err(io::Error::other("it is a link").into())
         } else if kind.is_file() {
-            let (path, file) = new_temp(dir, |p| File::create_new(p))?;
+            let (path, file) = new_temp(dir, &mut self.next, |p| File::create_new(p))?;
             *temp = Some(path);
             self.file(&from, file)
         } else if !kind.is_dir() {
@@ -112,7 +166,7 @@ impl Copier<'_> {
         } else if dir.ancestors().any(|above| same_file(above, &from)) {
             Err(io::Error::other("a folder cannot be copied into itself").into())
         } else {
-            let (path, ()) = new_temp(dir, |p| fs::create_dir(p))?;
+            let (path, ()) = new_temp(dir, &mut self.next, |p| fs::create_dir(p))?;
             *temp = Some(path.clone());
             self.folder(from, path)
         }
@@ -148,6 +202,10 @@ impl Copier<'_> {
             for entry in fs::read_dir(&from)? {
                 let entry = entry?;
                 self.count()?;
+                if !valid_name(&entry.file_name()) {
+                    self.odd.push(visible(&name(&entry.path())));
+                    continue;
+                }
                 let kind = entry.file_type()?;
                 let to = to.join(entry.file_name());
                 if kind.is_dir() {
@@ -184,10 +242,7 @@ fn put(temp: &Path, to: &Path) -> io::Result<()> {
         if !entry_path(to).is_ok_and(|real| real == to) {
             return Err(io::Error::other("its folder is no longer there"));
         }
-        if to.symlink_metadata().is_ok() {
-            return Err(io::Error::other("that name exists already"));
-        }
-        fs::rename(temp, to)
+        rename_new(temp, to)
     })
 }
 
@@ -202,15 +257,49 @@ impl Report {
         }
     }
 
-    fn fail(&mut self, from: &Path, to: &Path, e: io::Error) {
-        let why = format!("{} ({})", visible(&name(from)), visible(&e.to_string()));
-        self.failed.push((to.to_owned(), why));
+    fn fail(&mut self, from: &Path, e: io::Error) {
+        self.failed.push(not_copied(from, &e.to_string()));
+    }
+
+    fn told(&self) -> String {
+        let mut told = match &self.made[..] {
+            [] => "Nothing was copied.".to_owned(),
+            [one] => format!("Copied {}.", visible(&name(one))),
+            more => format!("Copied {}.", count(more.len(), "item")),
+        };
+        if self.stopped {
+            told += " Copying was stopped.";
+        }
+        if self.too_much {
+            told += " It is more than 10,000 files and folders, or more than 2 GB.";
+        }
+        if self.links > 0 && !self.made.is_empty() {
+            let were = if self.links == 1 { "was" } else { "were" };
+            told += &format!(" {} {were} left out.", count(self.links, "link"));
+        }
+        if !self.odd.is_empty() && !self.made.is_empty() {
+            let names = list(&self.odd);
+            told += &format!(" Left out, as Windows does not take the name: {names}.");
+        }
+        if !self.failed.is_empty() {
+            let items = count(self.failed.len(), "item");
+            told += &format!(" {items} could not be copied: {}.", list(&self.failed));
+        }
+        if !self.left.is_empty() {
+            let names = list(&self.left);
+            told += &format!(" Left over in the folder, and can be deleted: {names}.");
+        }
+        told
     }
 }
 
+fn not_copied(from: &Path, why: &str) -> String {
+    format!("{} ({})", visible(&name(from)), visible(why))
+}
+
 /// Copies each `from` to its `to`, a free name in `dir`. An entry is copied as a whole or not at
-/// all. None gets its name before all are there, so there is nothing to take back but the copies
-/// nobody has seen.
+/// all. None gets its name before all are there; what is in its place by then stays, also if the rest
+/// is cancelled.
 fn run(
     dir: &Path,
     pairs: &[(PathBuf, PathBuf)],
@@ -222,6 +311,8 @@ fn run(
         entries: limits.0,
         bytes: limits.1,
         links: 0,
+        odd: Vec::new(),
+        next: 0,
         cancelled,
         block: Vec::new(),
     };
@@ -238,7 +329,7 @@ fn run(
                 }
                 match why {
                     Stop::Failed(e) => {
-                        report.fail(from, to, e);
+                        report.fail(from, e);
                         continue;
                     }
                     Stop::Cancelled => report.stopped = true,
@@ -254,10 +345,13 @@ fn run(
             report.remove(&temp);
         } else if let Err(e) = put(&temp, to) {
             report.remove(&temp);
-            report.fail(from, to, e);
+            report.fail(from, e);
+        } else {
+            report.made.push(to.clone());
         }
     }
     report.links = copier.links;
+    report.odd = copier.odd;
     report
 }
 
@@ -289,7 +383,7 @@ impl Ide {
         }
         let folder = self.selected_folder();
         let id = folder.as_deref().unwrap_or("");
-        let (dir, pairs) = match self.plan_copy(&root, id, from) {
+        let (dir, pairs, refused) = match self.plan_copy(&root, id, from) {
             Ok(plan) => plan,
             Err(e) => {
                 self.notice = Some(format!("Could not copy: {}.", visible(&e)));
@@ -311,6 +405,8 @@ impl Ide {
         });
         self.copying = Some(CopyJob {
             to,
+            refused,
+            began: Instant::now(),
             done,
             cancel,
             thread,
@@ -318,25 +414,26 @@ impl Ide {
         self.notice = Some("Copying...".to_owned());
     }
 
-    /// The real path of folder `id`, and a free name in it for each entry.
+    /// The real path of folder `id`, a free name in it for each entry, and why some get none.
     #[allow(clippy::type_complexity)] // taken apart as soon as it is returned
     fn plan_copy(
         &self,
         root: &Path,
         id: &str,
         from: Vec<PathBuf>,
-    ) -> Result<(PathBuf, Vec<(PathBuf, PathBuf)>), String> {
+    ) -> Result<(PathBuf, Vec<(PathBuf, PathBuf)>, Vec<String>), String> {
         if from.len() > LIMITS.0 {
             return Err("these are more than 10,000 files and folders".to_owned());
         }
         let ws = Workspace::new(root).map_err(|e| e.to_string())?;
         let dir = ws.resolve(id)?;
         let mut names = HashSet::new();
-        let mut pairs = Vec::new();
+        let (mut pairs, mut refused) = (Vec::new(), Vec::new());
         for from in from {
             let shown = name(&from);
             let Some(file_name) = from.file_name() else {
-                return Err(format!("{shown} is neither a file nor a folder"));
+                refused.push(not_copied(&from, "it is neither a file nor a folder"));
+                continue;
             };
             let taken = |to: &Path| {
                 to.symlink_metadata().is_ok()
@@ -346,13 +443,16 @@ impl Ide {
             };
             let mut to = dir.join(file_name);
             if taken(&to) {
-                to = dir.join(copy_name(&shown, |n| taken(&dir.join(n))));
+                to = dir.join(copy_name(&shown, from.is_dir(), |n| taken(&dir.join(n))));
             }
-            ws.resolve_new(&to.to_string_lossy())?;
+            if !valid_name(to.file_name().unwrap_or_default()) {
+                refused.push(not_copied(&from, "invalid file name"));
+                continue;
+            }
             names.insert(name(&to).to_lowercase());
             pairs.push((from, to));
         }
-        Ok((dir, pairs))
+        Ok((dir, pairs, refused))
     }
 
     pub fn pump_copy(&mut self) -> bool {
@@ -367,53 +467,34 @@ impl Ide {
             got => got.ok(),
         };
         job.thread.join().ok();
-        let Some(report) = report else {
+        self.follow.waited_since(job.began);
+        let Some(mut report) = report else {
             self.notice = Some("An error in OpenIDE ended the copying.".to_owned());
             return true;
         };
-        let failed: HashSet<_> = report.failed.iter().map(|(to, _)| to).collect();
-        let mut copied = job.to;
-        copied.retain(|to| !report.too_much && !report.stopped && !failed.contains(to));
-        for to in &copied {
+        report.failed.splice(..0, job.refused);
+        for to in &report.made {
             self.follow.own(to);
             self.mark_stale(to);
         }
         self.list_files_again();
-        let mut notice = match &copied[..] {
-            [] => "Nothing was copied.".to_owned(),
-            [one] => format!("Copied {}.", visible(&name(one))),
-            more => format!("Copied {}.", count(more.len(), "item")),
-        };
-        if report.too_much {
-            notice += " It is more than 10,000 files and folders, or more than 2 GB.";
-        }
-        if report.links > 0 && !copied.is_empty() {
-            let were = if report.links == 1 { "was" } else { "were" };
-            notice += &format!(" {} {were} left out.", count(report.links, "link"));
-        }
-        if !report.failed.is_empty() {
-            let why: Vec<_> = report.failed.into_iter().map(|(_, why)| why).collect();
-            let items = count(why.len(), "item");
-            notice += &format!(" {items} could not be copied: {}.", list(&why));
-        }
-        if !report.left.is_empty() {
-            notice += &format!(
-                " Left over in the folder, and can be deleted: {}.",
-                list(&report.left)
-            );
-        }
-        self.notice = Some(notice);
+        self.notice = Some(report.told());
         true
     }
 
-    /// Ends a copy, which removes what it began, and waits for that. False if none ran.
-    pub fn stop_copy(&mut self) -> bool {
-        let Some(job) = self.copying.take() else {
-            return false;
-        };
+    /// Ends a copy, which removes what it began, and waits for that. What to tell the user, if one
+    /// ran: it may have been done already.
+    pub fn stop_copy(&mut self) -> Option<String> {
+        let job = self.copying.take()?;
         job.cancel.store(true, Ordering::Relaxed);
         job.thread.join().ok();
-        true
+        let report = job.done.try_recv();
+        Some(
+            report.map_or("Copying was stopped.".to_owned(), |mut report| {
+                report.failed.splice(..0, job.refused);
+                report.told()
+            }),
+        )
     }
 }
 
@@ -475,11 +556,17 @@ mod tests {
             ("Makefile", "Makefile copy"),
             ("\u{e01}.txt", "\u{e01} copy.txt"),
         ] {
-            assert_eq!(copy_name(from, |_| false), want);
+            assert_eq!(copy_name(from, false, |_| false), want);
         }
-        assert_eq!(copy_name("a.txt", |n| n == "a copy.txt"), "a copy 2.txt");
+        assert_eq!(
+            copy_name("a.txt", false, |n| n == "a copy.txt"),
+            "a copy 2.txt"
+        );
         let two = ["a copy.txt", "a copy 2.txt"];
-        assert_eq!(copy_name("a.txt", |n| two.contains(&n)), "a copy 3.txt");
+        assert_eq!(
+            copy_name("a.txt", false, |n| two.contains(&n)),
+            "a copy 3.txt"
+        );
     }
 
     #[test]
@@ -586,7 +673,7 @@ mod tests {
         assert_eq!(notice(&f), "There are no files on the clipboard.");
         let drive = f.dir.path().ancestors().last().unwrap().to_owned();
         paste_paths(&mut f, vec![drive], "");
-        assert!(notice(&f).contains("Could not copy"));
+        assert!(notice(&f).contains("neither a file nor a folder"));
         assert_eq!(all(&f), ["out.txt"]);
     }
 
@@ -662,7 +749,7 @@ mod tests {
         let pairs = [pair(&f, "a.txt", "b.txt"), pair(&f, "a.txt", "d.txt")];
         let report = run(&root, &pairs, LIMITS, &|| false);
         assert_eq!(report.failed.len(), 1);
-        assert!(report.failed[0].1.contains("exists"));
+        assert!(report.failed[0].contains("exists"));
         assert_eq!(read(&f, "b.txt"), b"other");
         assert_eq!(all(&f), ["a.txt", "b.txt", "c.txt", "d.txt"]);
     }
@@ -759,6 +846,140 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_onto_what_just_came_up_is_refused() {
+        let f = Fixture::new(&["a.txt", "b.txt", "dir/x"]);
+        let root = f.ide.folder.clone().unwrap();
+        fs::write(f.path("b.txt"), "other").unwrap();
+        fs::create_dir(f.path("empty")).unwrap();
+        let before = all(&f);
+        for from in ["a.txt", "dir"] {
+            for to in ["b.txt", "empty"] {
+                let e = rename_new(&root.join(from), &root.join(to)).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{from} {to}");
+                assert_eq!(all(&f), before);
+            }
+        }
+        assert_eq!(
+            (read(&f, "a.txt"), read(&f, "b.txt")),
+            (b"text\n".into(), b"other".into())
+        );
+        // Also a path that is too long for Windows' older functions.
+        let deep = root.join("d".repeat(200)).join("e".repeat(200));
+        fs::create_dir_all(&deep).unwrap();
+        rename_new(&root.join("a.txt"), &deep.join("a.txt")).unwrap();
+        rename_new(&deep, &root.join("deep")).unwrap();
+        assert_eq!(read(&f, "deep/a.txt"), b"text\n");
+    }
+
+    /// If each entry tried the names of those before it, this would take two million tries.
+    #[test]
+    fn thousands_of_entries_do_not_wait_for_each_other() {
+        let tries = Cell::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut next = 0;
+        for _ in 0..50 {
+            let make = |p: &Path| {
+                tries.set(tries.get() + 1);
+                fs::create_dir(p)
+            };
+            new_temp(dir.path(), &mut next, make).unwrap();
+        }
+        assert_eq!(tries.get(), 50);
+
+        let mut f = Fixture::new(&["to/x"]);
+        fs::create_dir(f.path("from")).unwrap();
+        let from: Vec<_> = (0..2000).map(|i| f.path(&format!("from/{i}"))).collect();
+        for path in &from {
+            fs::write(path, "x").unwrap();
+        }
+        paste_paths(&mut f, from, "to"); // waits ten seconds at most
+        assert_eq!(notice(&f), "Copied 2000 items.");
+    }
+
+    #[test]
+    fn a_folders_name_has_no_ending() {
+        assert_eq!(copy_name("v1.2", true, |_| false), "v1.2 copy");
+        let mut f = Fixture::new(&["v1.2/a.txt"]);
+        paste(&mut f, &["v1.2"], "");
+        paste(&mut f, &["v1.2"], "");
+        assert!(f.path("v1.2 copy/a.txt").exists() && f.path("v1.2 copy 2/a.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_reads_as_others_are_left_out() {
+        let mut f = Fixture::new(&["dir/a.txt", "to/x"]);
+        // As a program that knows no such rules makes them.
+        let dir = format!(r"\\?\{}\dir", f.ide.folder.as_ref().unwrap().display());
+        let odd = |name| PathBuf::from(format!(r"{dir}\{name}"));
+        fs::write(odd("nul"), "x").unwrap();
+        fs::create_dir(odd("x.")).unwrap();
+        paste(&mut f, &["dir"], "to");
+        assert_eq!(
+            notice(&f),
+            "Copied dir. Left out, as Windows does not take the name: nul, x.."
+        );
+        assert_eq!(fs::read_dir(f.path("to/dir")).unwrap().count(), 1);
+        // One that was chosen itself does not keep the others from being copied.
+        let from = vec![odd("nul"), f.path("dir/a.txt")];
+        paste_paths(&mut f, from, "to");
+        assert_eq!(
+            notice(&f),
+            "Copied a.txt. 1 item could not be copied: nul (invalid file name)."
+        );
+        fs::remove_file(odd("nul")).unwrap();
+        fs::remove_dir(odd("x.")).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_in_the_last_step_keeps_what_is_in_place() {
+        let f = Fixture::new(&["a.txt", "b.txt"]);
+        let root = f.ide.folder.clone().unwrap();
+        let pairs = [pair(&f, "a.txt", "1"), pair(&f, "b.txt", "2")];
+        let first = root.join("1");
+        let report = run(&root, &pairs, LIMITS, &|| first.exists());
+        assert_eq!(report.told(), "Copied 1. Copying was stopped.");
+        assert_eq!(all(&f), ["1", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_copy_that_was_done_already_is_not_called_stopped() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let other = f.dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        f.ide.paste_entries(vec![f.path("a.txt")]);
+        let start = Instant::now();
+        while !f.ide.copying.as_ref().unwrap().thread.is_finished() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        }
+        f.ide.open_folder(other);
+        assert_eq!(notice(&f), "Copied a copy.txt.");
+    }
+
+    /// The watcher's news of the deletion comes only after the job.
+    #[test]
+    fn what_the_user_did_before_a_long_copy_stays_the_users() {
+        for own in [true, false] {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            f.ide.follow.forced = Some(true);
+            until(&mut f.ide, false, |s| s.file_list.has("").is_some());
+            let path = f.ide.folder.as_ref().unwrap().join("a.txt");
+            let eol = crate::doc::Eol::Lf;
+            f.ide.follow.learn(&path, "text\n", eol, true);
+            // One second before the job began, or so long that it is no longer about this.
+            let ago = Duration::from_secs(if own { 11 } else { 14 });
+            f.ide.follow.own_since(&path, ago);
+            f.ide.paste_entries(vec![f.path("b.txt")]);
+            f.ide.copying.as_mut().unwrap().began -= Duration::from_secs(10);
+            fs::remove_file(&path).unwrap();
+            finish(&mut f);
+            sync(&mut f.ide, false);
+            assert_eq!(f.ide.follow.session().is_empty(), own);
+        }
+    }
+
+    #[test]
     fn copying_puts_the_selected_path_on_the_clipboard() {
         let mut f = Fixture::new(&["dir/a.txt"]);
         f.run("filesExplorer.copy");
@@ -783,6 +1004,8 @@ mod tests {
         });
         f.ide.copying = Some(CopyJob {
             to: Vec::new(),
+            refused: Vec::new(),
+            began: Instant::now(),
             done,
             cancel,
             thread,

@@ -1,5 +1,6 @@
 //! The folder the user opened, and the one place that decides whether a path is inside it.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,18 +76,18 @@ impl Workspace {
         path.extend(tail);
 
         let inside = path.strip_prefix(&self.root).map_err(|_| outside())?;
-        // Windows drops trailing dots and spaces, reads ':' as a stream name and takes some names
-        // for devices, so such a name would open something other than what was checked.
-        if cfg!(windows)
-            && inside.components().any(|c| {
-                let name = c.as_os_str().to_string_lossy();
-                name.ends_with(['.', ' ']) || name.contains(':') || is_device(&name)
-            })
-        {
+        if inside.iter().any(|name| !valid_name(name)) {
             return Err(format!("{shown}: invalid file name"));
         }
         Ok(path)
     }
+}
+
+/// False for a name that would open something else than its file: Windows drops trailing dots and
+/// spaces, reads ':' as a stream name and takes some names for devices.
+pub fn valid_name(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    !cfg!(windows) || !(name.ends_with(['.', ' ']) || name.contains(':') || is_device(&name))
 }
 
 /// Whether Windows takes this for a device, whatever the folder: "NUL", and on some versions also

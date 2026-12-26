@@ -188,7 +188,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   that is not in the list counts as an agent's new one, and undoing its change deletes it.
 - `Ide::open_below(path)` finds a tab whose file is there or was: its name is taken although nothing is on disk.
 - A scripted `drag` with `key` and `to` starts a payload drag. To see it halfway leave out `--settle` and end inside its `dur`.
-- A click on a file gives the keyboard to the editor. For F2, Delete, Ctrl+C and Ctrl+V in a script: `{"focus_key":"explorer/tree"}` after it.
+- `Tree::on_open` is called for a click (with `open_on_click`), again for the second click of a double click, and for Enter and Space. `tx.press_clicks()`
+  tells: 1, 2, or 0 for a key. The first leaves the keyboard in the tree; the others give it to the editor.
+- Onto a name that must be free: `file_ops::rename_new`, never `fs::rename`, which replaces files on Windows too. For an id of the tree
+  `explorer::entry(&ws, id)` gives the real path, inside the folder and with a link itself not followed. `workspace::valid_name` for one name.
+- When a job ends its pump calls `follow.waited_since(began)` before anything else, or what the user did just before it has run out of its 3 s.
+- `tx.trash_paths` hands the path of a link to Windows' shell as it is; what that does with the target is not known, so the tree refuses links.
 
 ## Terminal
 - `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user

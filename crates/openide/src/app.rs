@@ -294,7 +294,7 @@ impl Ide {
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
         self.cfg.last_folder = Some(root.clone());
-        self.notice = stopped.then(|| "Copying was stopped.".to_owned());
+        self.notice = stopped;
         self.save_cfg();
         self.watch = Watch::new(&root, self.wake_handle())
             .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))

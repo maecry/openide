@@ -260,6 +260,12 @@ impl Follow {
         }
     }
 
+    /// Whether this is what the file held when last seen.
+    fn is_old_news(&self, path: &Path, text: &(String, Eol)) -> bool {
+        let same = |b: &Baseline| b.path == path && b.text == text.0 && b.eol == text.1;
+        self.baselines.iter().any(same)
+    }
+
     pub fn knows(&self, path: &Path) -> bool {
         self.baselines.iter().any(|b| b.path == path)
     }
@@ -331,12 +337,30 @@ impl Follow {
         self.own.insert(path.to_owned(), (now, hash));
     }
 
+    /// A job that held back the watcher's news since `began` has ended. News of what the app did
+    /// before that comes only now.
+    pub fn waited_since(&mut self, began: Instant) {
+        let waited = began.elapsed();
+        for (at, _) in self.own.values_mut().filter(|(at, _)| *at <= began) {
+            *at += waited;
+        }
+    }
+
     /// The app itself moved a file or folder. What it holds is as well known as before.
     pub fn moved(&mut self, from: &Path, to: &Path) {
         self.own(from);
         self.own(to);
-        self.session.retain(|c| !c.path.starts_with(from));
-        self.queue.retain(|c| !c.path.starts_with(from));
+        for changes in [&mut self.session, &mut self.queue] {
+            let moved = |c: &Change| moved_path(&c.path, from, to);
+            // One change per path: that of the file that is there now.
+            let new: Vec<_> = changes.iter().filter_map(moved).collect();
+            changes.retain(|c| !new.contains(&c.path));
+            for c in changes {
+                if let Some(path) = moved_path(&c.path, from, to) {
+                    c.path = path;
+                }
+            }
+        }
         self.baselines.retain(|b| !b.path.starts_with(to));
         for b in &mut self.baselines {
             if let Some(path) = moved_path(&b.path, from, to) {
@@ -1039,7 +1063,8 @@ impl Ide {
             if !look.record {
                 if gone {
                     self.follow.forget(&look.path);
-                } else {
+                } else if !self.follow.is_old_news(&look.path, &after) {
+                    // Else, as after a move, it is still an agent's text if it was one.
                     self.follow.learn(&look.path, &after.0, after.1, true);
                 }
                 continue;
@@ -1500,6 +1525,12 @@ mod tests {
 
     impl Follow {
         /// Takes a file out of the list only: it still waits to be shown.
+        /// As if the app had done this long ago.
+        pub(crate) fn own_since(&mut self, path: &Path, ago: Duration) {
+            self.own(path);
+            self.own.get_mut(path).unwrap().0 -= ago;
+        }
+
         pub(crate) fn unlist(&mut self, path: &Path) {
             self.session.retain(|c| c.path != path);
         }
@@ -1732,6 +1763,12 @@ mod tests {
             assert!(self.ide.following.asked.is_some());
             self.run("openide.follow.confirmRevert");
             assert!(matches!(self.ide.overlay, Overlay::Changes));
+        }
+
+        fn confirm_move(&mut self) {
+            assert!(self.ide.moving.is_some(), "{:?}", self.ide.notice);
+            self.ide.overlay = Overlay::None;
+            self.run("openide.move.confirm");
         }
 
         fn refused(&mut self, why: &str) {
@@ -2229,6 +2266,42 @@ mod tests {
         step(&mut f, None);
         step(&mut f, Some("new\n"));
         assert_ne!(f.ide.follow.change(&path).unwrap().before, "one\n");
+    }
+
+    #[test]
+    fn an_agents_changes_move_with_the_file() {
+        let mut f = Fixture::new(&["a.txt"]);
+        fs::create_dir(f.root.join("src")).unwrap();
+        let before = "one\ntwo\n";
+        let (from, to) = (f.root.join("a.txt"), f.root.join("src/b.txt"));
+        f.ide.follow.learn(&from, before, Eol::Lf, true);
+        f.write("a.txt", "agent\n");
+        f.batch(&["a.txt".to_owned()]);
+        assert_eq!(f.ide.follow.queue.len(), 1);
+        // One that was deleted there gives way.
+        f.ide.follow.learn(&to, "old\n", Eol::Lf, false);
+        f.batch(&["src/b.txt".to_owned()]);
+        assert_eq!(f.listed(), ["a.txt", "src/b.txt"]);
+
+        f.ide.rename("a.txt", "b.txt");
+        f.ide.ask_move("b.txt", "src");
+        f.confirm_move();
+        assert_eq!(f.listed(), ["src/b.txt"]);
+        assert_eq!(f.ide.follow.queue[0].path, to);
+        // The watcher's news of it changes nothing.
+        f.batch(&["a.txt", "b.txt", "src/b.txt"].map(str::to_owned));
+        assert_eq!(f.listed(), ["src/b.txt"]);
+        assert_eq!(f.ide.follow.queue.len(), 1);
+        // Another change by the agent still goes back to the first text.
+        f.write("src/b.txt", "agent 2\n");
+        f.ide.follow.own.clear();
+        f.batch(&["src/b.txt".to_owned()]);
+        let change = f.ide.follow.change(&to).unwrap();
+        assert_eq!((&*change.before, &*change.after), (before, "agent 2\n"));
+        f.revert("src/b.txt");
+        f.confirm();
+        assert_eq!(fs::read_to_string(&to).unwrap(), before);
+        assert!(!from.exists());
     }
 
     #[test]

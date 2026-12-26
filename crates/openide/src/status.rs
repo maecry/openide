@@ -4,6 +4,7 @@ use rune::{El, TextEdit, row, text};
 use rune_kit::Kit;
 
 use crate::app::{Ide, name};
+use crate::bulk::count;
 
 pub fn item(key: &str, t: String, k: &Kit) -> El {
     text(t)
@@ -27,6 +28,10 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             k,
         ))
         .child(row().grow(1.0));
+    if let Some(job) = &s.copying {
+        let items = count(job.to.len(), "item");
+        bar = bar.child(item("copying", format!("Copying {items}"), k));
+    }
     if let Some(doc) = s.active_doc() {
         let (line, column) = place(&doc.text);
         bar = bar

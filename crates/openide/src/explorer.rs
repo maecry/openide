@@ -17,6 +17,7 @@ use crate::agent_panel::visible;
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
 use crate::bulk::TEMP;
 use crate::doc::Doc;
+use crate::file_ops::rename_new;
 use crate::follow::moved_path;
 use crate::save::same_file;
 
@@ -182,6 +183,43 @@ pub fn refresh(files: &mut Files, root: &Path, stale: impl Fn(&str) -> bool) {
     *files = new;
 }
 
+/// The real path of entry `id`, which must be in the opened folder. If it is a link, the link and
+/// not what it leads to.
+fn entry(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
+    let dir = ws.resolve(parent_id(id)).map_err(io::Error::other)?;
+    let path = dir.join(name(Path::new(id)));
+    path.symlink_metadata().map(|_| path)
+}
+
+/// Not a link: Rune hands the path to Windows' shell, and nothing says that the shell never goes
+/// through a link to what it leads to.
+fn deletable(path: PathBuf) -> io::Result<PathBuf> {
+    if path.symlink_metadata()?.is_symlink() {
+        return Err(io::Error::other(
+            "it is a link. Remove it in the terminal, so that what it leads to stays",
+        ));
+    }
+    Ok(path)
+}
+
+/// The real paths of entry `old`, if there is one, and of `name` in folder `dir`. Fails if either
+/// is not in the opened folder.
+fn named(
+    root: &Path,
+    old: Option<&str>,
+    dir: &str,
+    name: &str,
+) -> io::Result<(Option<PathBuf>, PathBuf)> {
+    let ws = Workspace::new(root)?;
+    let from = old.map(|id| entry(&ws, id)).transpose()?;
+    let to = ws.resolve(dir).map_err(io::Error::other)?.join(name);
+    // This follows a link, which another case of its own name still is.
+    if !from.as_ref().is_some_and(|from| same_entry(from, &to)) {
+        (ws.resolve_new(&to.to_string_lossy())).map_err(io::Error::other)?;
+    }
+    Ok((from, to))
+}
+
 impl Ide {
     pub fn refresh_stale_folders(&mut self) {
         let stale = std::mem::take(&mut self.stale_folders);
@@ -279,18 +317,18 @@ impl Ide {
             None
         } else if name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             Some(Err(io::Error::other("this name is not allowed")))
-        } else if new_file.is_some() {
-            // Never an existing file.
-            Some(fs::File::create_new(root.join(&to)).map(drop))
-        } else if self.refuse_writing() {
+        } else if new_file.is_none() && self.refuse_writing() {
             None
-        } else if new_dir.is_some() {
-            // Not through a link that leads out of the opened folder. Fails if anything is there.
-            let path =
-                Workspace::new(&root).and_then(|ws| ws.resolve_new(&to).map_err(io::Error::other));
-            Some(path.and_then(fs::create_dir))
         } else {
-            Some(self.move_entry(&root.join(id), &root.join(&to)))
+            let old = (new_file.or(new_dir).is_none()).then_some(id);
+            Some(
+                named(&root, old, dir, name).and_then(|(from, to)| match from {
+                    Some(from) => self.move_entry(&from, &to),
+                    // Neither takes the place of what is there.
+                    None if new_dir.is_some() => fs::create_dir(to),
+                    None => fs::File::create_new(to).map(drop),
+                }),
+            )
         };
         // Also takes away the row of a new one.
         refresh(&mut self.files, &root, |f| f == dir);
@@ -318,7 +356,6 @@ impl Ide {
         if same_entry(from, to) {
             return Ok(());
         }
-        // The system would replace the other file without a word.
         if to.symlink_metadata().is_ok() {
             return Err(io::Error::other("that name exists already"));
         }
@@ -333,7 +370,11 @@ impl Ide {
     fn move_entry(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (entry_path(from)?, entry_path(to)?);
         self.check_free(&from, &to)?;
-        fs::rename(&from, &to)?;
+        if same_entry(&from, &to) {
+            fs::rename(&from, &to)?;
+        } else {
+            rename_new(&from, &to)?;
+        }
         self.follow.moved(&from, &to);
         for doc in &mut self.docs {
             if let Some(path) = moved_path(&doc.path, &from, &to) {
@@ -388,14 +429,12 @@ impl Ide {
     /// The real paths, both in the open folder. A link that is moved is not followed.
     fn plan_move(&self, root: &Path, id: &str, folder: &str) -> Result<(PathBuf, PathBuf), String> {
         let ws = Workspace::new(root).map_err(|e| e.to_string())?;
-        let file = name(Path::new(id));
-        let from = ws.resolve(parent_id(id))?.join(&file);
-        from.symlink_metadata().map_err(|e| e.to_string())?;
+        let from = entry(&ws, id).map_err(|e| e.to_string())?;
         let dir = ws.resolve(folder)?;
         if dir.starts_with(&from) {
             return Err("a folder cannot go into itself".to_owned());
         }
-        let to = dir.join(file);
+        let to = dir.join(name(&from));
         if from != to {
             self.check_free(&from, &to).map_err(|e| e.to_string())?;
         }
@@ -440,7 +479,7 @@ impl Ide {
         let (Some(root), Some(id)) = (&self.folder, self.selected_id()) else {
             return;
         };
-        match entry_path(&root.join(&id)) {
+        match Workspace::new(root).and_then(|ws| deletable(entry(&ws, &id)?)) {
             Ok(path) => {
                 self.overlay = Overlay::Confirm(Confirm {
                     message: format!("Move {} to the recycle bin?", name(&path)),
@@ -452,7 +491,29 @@ impl Ide {
                 });
                 self.target = Some(path);
             }
-            Err(e) => self.notice = Some(format!("Could not delete {id}: {e}")),
+            Err(e) => {
+                let e = visible(&e.to_string());
+                self.notice = Some(format!("Could not delete {}: {e}", visible(&id)));
+            }
+        }
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(path) = self.target.take() else {
+            return;
+        };
+        if self.refuse_writing() {
+            return;
+        }
+        // It, or a folder on the way, may have become a link since the question.
+        let same = self.is_inside(&path) && entry_path(&path).is_ok_and(|real| real == path);
+        if same && deletable(path.clone()).is_ok() {
+            self.effects.push(Effect::Trash(path));
+        } else {
+            let file = visible(&name(&path));
+            self.notice = Some(format!(
+                "Could not delete {file}: it is not the same any more"
+            ));
         }
     }
 
@@ -515,10 +576,20 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
     .scroll_bar(true)
     .open_on_click(true)
     .on_open(|s: &mut Ide, id, tx| {
-        if let Some(folder) = &s.folder {
-            s.open_for_user(&folder.join(id));
-            s.run_effects(tx);
+        let Some(path) = s.folder.as_ref().map(|f| f.join(id)) else {
+            return;
+        };
+        // One click leaves the keyboard in the tree, for its keys. The second of a double click
+        // comes here again, and Enter without any.
+        if tx.press_clicks() == 1 {
+            s.open_file(&path);
+            if let (None, Some(i)) = (&s.notice, s.active) {
+                s.following.keep(&s.docs[i].path);
+            }
+        } else {
+            s.open_for_user(&path);
         }
+        s.run_effects(tx);
     })
     .on_menu(|s: &mut Ide, id, at, _| {
         s.files.select(id);
@@ -1026,5 +1097,116 @@ mod tests {
         f.answer("openide.move.confirm");
         assert!(f.ide.notice.is_some() && f.path("a.txt").exists());
         assert!(!out.join("a.txt").exists());
+    }
+
+    #[test]
+    fn naming_does_not_reach_out_of_the_folder() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let out = f.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("s.txt"), "x").unwrap();
+        if !link_dir(&out, &f.path("link")) {
+            return println!("skipped: no link could be made");
+        }
+        f.ide.open_folder(f.path(""));
+        f.ide.load_folder("link");
+        f.ide.rename(&format!("link{NEW}"), "n.txt");
+        assert!(
+            f.ide
+                .notice
+                .take()
+                .unwrap()
+                .contains("outside the open folder")
+        );
+        f.ide.rename("link/s.txt", "t.txt");
+        assert!(
+            f.ide
+                .notice
+                .take()
+                .unwrap()
+                .contains("outside the open folder")
+        );
+        f.ide.files.select("link/s.txt");
+        f.run("deleteFile");
+        assert!(
+            !f.asks()
+                && f.ide
+                    .notice
+                    .take()
+                    .unwrap()
+                    .contains("outside the open folder")
+        );
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        assert!(out.join("s.txt").exists());
+
+        // The link itself can have another name, and is not deleted.
+        for name in ["LINK", "other"] {
+            let id = f.ide.files.children(None).next().unwrap().to_owned();
+            f.ide.rename(&id, name);
+            assert_eq!(f.ide.notice, None);
+            assert!(f.path(name).symlink_metadata().unwrap().is_symlink());
+        }
+        f.ide.files.select("other");
+        f.run("deleteFile");
+        assert!(!f.asks() && f.ide.notice.take().unwrap().contains("it is a link"));
+
+        // It becomes one while the question is open.
+        fs::create_dir(f.path("dir")).unwrap();
+        f.ide.open_folder(f.path(""));
+        f.ide.files.select("dir");
+        f.run("deleteFile");
+        fs::remove_dir(f.path("dir")).unwrap();
+        assert!(link_dir(&out, &f.path("dir")));
+        f.answer("openide.delete.confirm");
+        assert!(f.ide.effects.is_empty() && f.ide.notice.is_some());
+    }
+
+    #[test]
+    fn a_new_file_never_has_a_name_that_is_read_as_another() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for name in ["nul", "b.", "a.txt"] {
+            if !cfg!(windows) && name != "a.txt" {
+                continue;
+            }
+            f.run("explorer.newFile");
+            let row = f.ide.files.editing().unwrap().to_owned();
+            f.ide.files.take_edit();
+            f.ide.rename(&row, name);
+            assert!(f.ide.notice.take().is_some(), "{name}");
+        }
+        assert_eq!(fs::read_dir(f.path("")).unwrap().count(), 1);
+        assert_eq!(read(&f, "a.txt"), "text\n");
+    }
+
+    #[test]
+    fn one_click_on_a_file_leaves_the_keyboard_in_the_tree() {
+        for (clicks, enter) in [(1, false), (2, false), (1, true)] {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.ide.effects.clear();
+            let env = rune::Env::new(true, 1.0);
+            let mut rt = rune::Runtime::new(f.ide, crate::app::view, (1200.0, 760.0), env);
+            rt.frame(0.0);
+            let (x, y) = rt.find("a.txt").unwrap();
+            for i in 0..clicks {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.05 * f64::from(i + 1));
+            }
+            if enter {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Enter,
+                    mods: rune::Mods::NONE,
+                });
+            }
+            rt.frame(0.3);
+            assert_eq!(rt.state.tab_index("a.txt"), Some(0));
+            let place = std::cell::Cell::new(None);
+            rt.update(|s, tx| place.set(Some(s.place(|key| tx.focus_within(key)))));
+            let want = match clicks == 1 && !enter {
+                true => crate::commands::Place::Explorer,
+                false => crate::commands::Place::Editor,
+            };
+            assert_eq!(place.get(), Some(want), "{clicks} {enter}");
+        }
     }
 }

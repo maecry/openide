@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use openide_agent::workspace::Workspace;
 
@@ -49,6 +50,7 @@ struct Job {
     done: Receiver<(PathBuf, Outcome)>,
     thread: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
+    began: Instant,
     tally: Tally,
 }
 
@@ -153,13 +155,18 @@ fn stamp_of(path: &Path) -> io::Result<Stamp> {
     Ok((meta.modified().ok(), meta.len()))
 }
 
-/// Makes a file or folder in `dir` that does not have its name yet.
-pub fn new_temp<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
-    let mut n = 0;
+/// Makes a file or folder in `dir` that does not have its name yet. `next` is the first number to
+/// try, and then the one after: whoever makes many must not try all those before each time.
+pub fn new_temp<T>(
+    dir: &Path,
+    next: &mut usize,
+    make: impl Fn(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
     loop {
-        let temp = dir.join(format!("{TEMP}{n}"));
+        let temp = dir.join(format!("{TEMP}{next}"));
+        *next += 1;
         match make(&temp) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             made => return Ok((temp, made?)),
         }
     }
@@ -171,7 +178,7 @@ pub fn new_temp<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> io::Res
 // and other hard links to the old one keep its text; use `ReplaceFileW` if someone needs them kept.
 pub fn write_whole(path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> {
     let dir = path.parent().unwrap_or(Path::new(""));
-    let (temp, mut file) = new_temp(dir, |p| File::create_new(p))?;
+    let (temp, mut file) = new_temp(dir, &mut 0, |p| File::create_new(p))?;
     let write = || {
         #[cfg(unix)]
         file.set_permissions(fs::metadata(path)?.permissions())?;
@@ -429,6 +436,7 @@ impl Ide {
             done,
             thread,
             cancel,
+            began: Instant::now(),
             tally,
         });
         let verb = self.bulk.what.trim_end_matches('e');
@@ -456,6 +464,7 @@ impl Ide {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        self.follow.waited_since(job.began);
         for (path, hash) in &job.tally.written {
             self.follow.own_text(path, Some(*hash));
         }
@@ -508,7 +517,7 @@ mod tests {
     use crate::testing::{Fixture, link_dir, sync, until};
     use crate::text_pos::Spot;
     use rune::TextEdit;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// The folder with these files in it from before it was opened, and follow mode on.
     fn fixture(files: &[(&str, &[u8])]) -> Fixture {
@@ -549,6 +558,11 @@ mod tests {
 
     fn notice(f: &Fixture) -> &str {
         f.ide.notice.as_deref().unwrap()
+    }
+
+    /// During the job a file may not open for an instant.
+    fn replaced(f: &Fixture, name: &str) -> bool {
+        fs::read(f.path(name)).is_ok_and(|b| b == b"pin\n")
     }
 
     fn no_temp_file(f: &Fixture) {
@@ -849,7 +863,7 @@ mod tests {
             f.run("search.action.replaceAll");
             f.answer("openide.bulk.confirm");
             let start = Instant::now();
-            while names[..n].iter().any(|n| bytes(&f, n) != b"pin\n") {
+            while names[..n].iter().any(|n| !replaced(&f, n)) {
                 assert!(start.elapsed().as_secs() < 10);
             }
             fs::write(f.path("f000.txt"), "agent\n").unwrap();
@@ -878,7 +892,7 @@ mod tests {
         f.run("search.action.replaceAll");
         f.answer("openide.bulk.confirm");
         let start = Instant::now();
-        while names.iter().any(|n| bytes(&f, n) != b"pin\n") {
+        while names.iter().any(|n| !replaced(&f, n)) {
             assert!(start.elapsed().as_secs() < 10);
         }
         fs::remove_file(f.path("f000.txt")).unwrap();
@@ -906,6 +920,22 @@ mod tests {
         assert!(f.ide.following.refused().unwrap().contains("not known"));
         f.run("openide.follow.confirmRevert");
         assert_eq!(bytes(&f, "f000.txt"), b"back\n");
+    }
+
+    #[test]
+    fn what_the_user_did_before_a_long_job_stays_the_users() {
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("b.txt", b"b\n")]);
+        let path = f.ide.folder.as_ref().unwrap().join("b.txt");
+        f.ide.follow.learn(&path, "b\n", Eol::Lf, true);
+        f.ide.follow.own_since(&path, Duration::from_secs(11));
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        f.ide.bulk.job.as_mut().unwrap().began -= Duration::from_secs(10);
+        fs::remove_file(&path).unwrap();
+        finish(&mut f);
+        sync(&mut f.ide, false);
+        assert!(f.ide.follow.session().is_empty());
     }
 
     #[test]

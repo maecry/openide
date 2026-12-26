@@ -184,13 +184,7 @@ impl Commands {
         });
         add("renameFile", "Rename", Ide::start_rename);
         add("deleteFile", "Delete", Ide::ask_delete);
-        add("openide.delete.confirm", "", |s| {
-            if s.refuse_writing() {
-                s.target = None;
-            } else if let Some(path) = s.target.take() {
-                s.effects.push(Effect::Trash(path));
-            }
-        });
+        add("openide.delete.confirm", "", Ide::confirm_delete);
         add(
             "workbench.action.openSettings",
             "Open Settings",
