@@ -344,7 +344,11 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
         Stage::Review(new) => {
             let rows = s.inline_diff.row_count();
             let height = diff_height(rows, edit.selection(), new, width);
-            let hint = if height > MAX_DIFF {
+            // shortcut: `DiffView` cuts a line at 4096 bytes, fewer with tabs; split long lines as the
+            // agent panel's question does, once that code can be shared.
+            let hint = if new.lines().any(|l| l.len() > 1000) {
+                "Very long lines are cut here. Enter accepts, Escape rejects."
+            } else if height > MAX_DIFF {
                 "Scroll to see all of it. Enter accepts, Escape rejects."
             } else {
                 "Enter accepts, Escape rejects."
