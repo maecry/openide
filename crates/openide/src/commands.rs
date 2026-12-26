@@ -54,6 +54,32 @@ impl Commands {
         add("notifications.clearAll", "Dismiss Notice", |s| {
             s.notice = None
         });
+        add("workbench.action.quickOpen", "Go to File", Ide::quick_open);
+        add("workbench.action.showCommands", "Show All Commands", |s| {
+            s.show_picker(Overlay::Palette)
+        });
+        add("workbench.action.gotoLine", "Go to Line", |s| {
+            s.show_picker(Overlay::GoToLine)
+        });
+        add("workbench.action.closeQuickOpen", "", Ide::close_picker);
+        add("actions.find", "Find", Ide::open_find);
+        add("editor.action.nextMatchFindAction", "Find Next", |s| {
+            s.find_step(true)
+        });
+        add(
+            "editor.action.previousMatchFindAction",
+            "Find Previous",
+            |s| s.find_step(false),
+        );
+        add("closeFindWidget", "Close Find", Ide::close_find);
+        add("explorer.newFile", "New File", Ide::new_file);
+        add("renameFile", "Rename", Ide::start_rename);
+        add("deleteFile", "Delete", Ide::ask_delete);
+        add("openide.delete.confirm", "", |s| {
+            if let Some(path) = s.target.take() {
+                s.effects.push(Effect::Trash(path));
+            }
+        });
         add("openide.confirm.cancel", "", |s| {
             s.overlay = Overlay::None;
             s.target = None;
@@ -72,6 +98,12 @@ impl Commands {
         c.bind("mod+shift+w", "workbench.action.closeWindow");
         c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
         c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
+        c.bind("mod+p", "workbench.action.quickOpen");
+        c.bind("mod+shift+p", "workbench.action.showCommands");
+        c.bind("mod+g", "workbench.action.gotoLine");
+        c.bind("mod+f", "actions.find");
+        c.bind("f3", "editor.action.nextMatchFindAction");
+        c.bind("shift+f3", "editor.action.previousMatchFindAction");
         c
     }
 
@@ -115,6 +147,11 @@ impl Commands {
             .map(|(_, id)| *id)
     }
 
+    /// The command's key binding as `bind` got it; `chord_label` makes it readable.
+    pub fn keys_for(&self, id: &str) -> Option<&'static str> {
+        self.keys.iter().find(|(_, x)| *x == id).map(|(k, _)| *k)
+    }
+
     pub fn for_event(&self, ev: &KeyEvent, tx: &Tx) -> Option<&'static str> {
         self.keys
             .iter()
@@ -133,6 +170,11 @@ impl Commands {
     pub fn all(&self) -> &[Command] {
         &self.list
     }
+}
+
+/// "mod+shift+p" as this system writes it: "Ctrl+Shift+P".
+pub fn chord_label(keys: &str) -> String {
+    Chord::parse(keys).map_or_else(|_| keys.to_owned(), |c| c.label())
 }
 
 #[cfg(test)]

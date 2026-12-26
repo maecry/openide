@@ -5,6 +5,10 @@ mod commands;
 mod doc;
 mod editor;
 mod explorer;
+mod find;
+mod quick_open;
+mod status;
+mod watch;
 
 use std::path::Path;
 
@@ -21,6 +25,13 @@ fn main() {
     App::new(AppSpec {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
+        setup: Some(app::Ide::set_waker),
+        // Runs again after each handler, so effects left by one that had no `Tx` are done here.
+        poll: Some(|s: &mut app::Ide, _, tx| {
+            let hit = app::poll(s);
+            s.run_effects(tx);
+            hit
+        }),
         ..AppSpec::new("OpenIDE", (1200.0, 760.0), init, app::view)
     })
     .on_key_capture(app::on_key)

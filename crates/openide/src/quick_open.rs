@@ -1,0 +1,384 @@
+//! The box at the top of the window: go to a file, run a command, go to a line.
+
+use std::cmp::Reverse;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use rune::{Align, El, KeyEvent, Side, TextEdit, Tx, icon, text};
+use rune_kit::headless::score_combobox_match;
+use rune_kit::list_nav::{NavAction, NavPolicy};
+use rune_kit::{Kit, PopupItem, PopupList, TextInput, file_icon};
+
+use crate::app::{Effect, Ide, Overlay, Wake};
+use crate::commands::{Commands, chord_label};
+use crate::explorer;
+
+/// More rows than anyone scrolls through; typing narrows them.
+const MAX_ROWS: usize = 200;
+
+/// The files of the open folder, listed on another thread.
+#[derive(Default)]
+pub struct FileList {
+    paths: Vec<String>,
+    building: Option<Receiver<Vec<String>>>,
+    /// Something changed on disk since the list was started.
+    pub stale: bool,
+}
+
+impl FileList {
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Lists again. The old list stays until the new one arrives.
+    pub fn build(&mut self, root: PathBuf, wake: Wake) {
+        let (tx, rx) = channel();
+        self.building = Some(rx);
+        self.stale = false;
+        std::thread::spawn(move || {
+            // Entries that cannot be read are left out.
+            let mut paths: Vec<String> = explorer::walker(&root)
+                .build()
+                .flatten()
+                .filter(|e| {
+                    e.file_type()
+                        .is_some_and(|t| t.is_file() || t.is_symlink() && e.path().is_file())
+                })
+                .filter_map(|e| Some(explorer::id_of(e.path().strip_prefix(&root).ok()?)))
+                .collect();
+            paths.sort();
+            if tx.send(paths).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    /// Takes a finished list. True if there was one.
+    fn pump(&mut self) -> bool {
+        match self.building.as_ref().map(Receiver::try_recv) {
+            Some(Ok(paths)) => {
+                self.paths = paths;
+                self.building = None;
+                true
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.building = None;
+                false
+            }
+            Some(Err(TryRecvError::Empty)) | None => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Picker {
+    pub input: TextEdit,
+    pub active: usize,
+    pub rows: Vec<Row>,
+}
+
+pub struct Row {
+    /// What `choose` gets: a path, a command id, or a place in the file.
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub keys: Option<&'static str>,
+}
+
+impl Ide {
+    pub fn quick_open(&mut self) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        if self.file_list.stale {
+            self.file_list.build(root, self.wake_handle());
+        }
+        self.show_picker(Overlay::QuickOpen);
+    }
+
+    /// `kind` is a variant of `Overlay` that holds a picker.
+    pub fn show_picker(&mut self, kind: fn(Picker) -> Overlay) {
+        self.overlay = kind(Picker::default());
+        self.fill_picker();
+        self.effects.push(Effect::Focus("quick-open/input"));
+    }
+
+    pub fn close_picker(&mut self) {
+        self.overlay = Overlay::None;
+        self.effects.push(Effect::Focus("editor/code"));
+    }
+
+    /// Finds the rows for what is typed.
+    pub fn fill_picker(&mut self) {
+        let rows = match &self.overlay {
+            Overlay::QuickOpen(p) => {
+                let paths = self.file_list.paths();
+                fuzzy_rank(&p.input.text, paths)
+                    .into_iter()
+                    .take(MAX_ROWS)
+                    .map(|i| {
+                        let (dir, name) = paths[i].rsplit_once('/').unwrap_or(("", &paths[i]));
+                        Row {
+                            id: paths[i].clone(),
+                            label: name.to_owned(),
+                            detail: dir.to_owned(),
+                            keys: None,
+                        }
+                    })
+                    .collect()
+            }
+            Overlay::Palette(p) => {
+                // An empty title is an answer to a question, such as closing without saving.
+                let listed: Vec<_> = self
+                    .commands
+                    .all()
+                    .iter()
+                    .filter(|c| !c.title.is_empty())
+                    .collect();
+                let titles: Vec<_> = listed.iter().map(|c| c.title.to_owned()).collect();
+                fuzzy_rank(&p.input.text, &titles)
+                    .into_iter()
+                    .map(|i| Row {
+                        id: listed[i].id.to_owned(),
+                        label: titles[i].clone(),
+                        detail: String::new(),
+                        keys: self.commands.keys_for(listed[i].id),
+                    })
+                    .collect()
+            }
+            Overlay::GoToLine(p) => parse_place(&p.input.text)
+                .filter(|_| self.active.is_some())
+                .map(|(line, column)| Row {
+                    id: format!("{line}:{column}"),
+                    label: format!("Go to line {line}, column {column}"),
+                    detail: String::new(),
+                    keys: None,
+                })
+                .into_iter()
+                .collect(),
+            Overlay::None | Overlay::Confirm(_) => return,
+        };
+        if let Some(p) = self.picker_mut() {
+            p.rows = rows;
+            p.active = 0;
+        }
+    }
+
+    fn picker_mut(&mut self) -> Option<&mut Picker> {
+        match &mut self.overlay {
+            Overlay::QuickOpen(p) | Overlay::Palette(p) | Overlay::GoToLine(p) => Some(p),
+            Overlay::None | Overlay::Confirm(_) => None,
+        }
+    }
+
+    pub fn pump_file_list(&mut self) -> bool {
+        let hit = self.file_list.pump();
+        if hit && matches!(self.overlay, Overlay::QuickOpen(_)) {
+            self.fill_picker();
+        }
+        hit
+    }
+
+    /// Puts the caret at a place counted from 1, or the nearest there is.
+    pub fn go_to(&mut self, line: usize, column: usize) {
+        let Some(i) = self.active else { return };
+        let edit = &mut self.docs[i].text;
+        let mut start = 0;
+        for _ in 1..line {
+            match edit.text[start..].find('\n') {
+                Some(n) => start += n + 1,
+                None => break,
+            }
+        }
+        let line = edit.text[start..].split('\n').next().unwrap_or("");
+        let within = line
+            .char_indices()
+            .nth(column - 1)
+            .map_or(line.len(), |(at, _)| at);
+        edit.set_caret(start + within);
+    }
+}
+
+/// Acts on the row `id` and closes the box. The caller runs the effects.
+pub fn choose(s: &mut Ide, id: &str) {
+    match std::mem::replace(&mut s.overlay, Overlay::None) {
+        Overlay::QuickOpen(_) => {
+            if let Some(folder) = &s.folder {
+                s.open_for_user(&folder.join(id));
+            }
+            if s.notice.is_some() {
+                // Rune would give the keyboard back to the editor, which shows another file.
+                s.effects.push(Effect::Blur);
+            }
+        }
+        Overlay::Palette(_) => {
+            // First, so that a command can send the keyboard elsewhere.
+            s.effects.push(Effect::Focus("editor/code"));
+            Commands::run(s, id);
+        }
+        Overlay::GoToLine(_) => {
+            if let Some((line, column)) = parse_place(id) {
+                s.go_to(line, column);
+            }
+            s.effects.push(Effect::Focus("editor/code"));
+        }
+        other => s.overlay = other,
+    }
+}
+
+fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(p) = s.picker_mut() else {
+        return false;
+    };
+    if p.input.preedit().is_some() {
+        return false;
+    }
+    match NavPolicy::search_list(false).decode(ev, 10) {
+        Some(NavAction::Move { step, .. }) => {
+            if let Some(to) = step.target(Some(p.active), p.rows.len(), true) {
+                p.active = to;
+            }
+        }
+        Some(NavAction::Activate) => {
+            if let Some(id) = p.rows.get(p.active).map(|r| r.id.clone()) {
+                choose(s, &id);
+            }
+        }
+        Some(NavAction::Escape) => s.close_picker(),
+        _ => return false,
+    }
+    s.run_effects(tx);
+    true
+}
+
+/// Draws the open picker under the element keyed `window/top`.
+pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
+    let (p, placeholder, empty) = match &s.overlay {
+        Overlay::QuickOpen(p) if s.file_list.paths.is_empty() && s.file_list.building.is_some() => {
+            (p, "Go to file", "Listing files")
+        }
+        Overlay::QuickOpen(p) => (p, "Go to file", "No matching files"),
+        Overlay::Palette(p) => (p, "Run a command", "No matching commands"),
+        Overlay::GoToLine(p) => (p, "Go to line", "Type a line number, or line:column"),
+        Overlay::None | Overlay::Confirm(_) => return,
+    };
+    let files = matches!(s.overlay, Overlay::QuickOpen(_));
+    let input = TextInput::new(&p.input)
+        .plain()
+        .width(None)
+        .placeholder(placeholder)
+        .label(placeholder)
+        .on_edit_opt(|s: &mut Ide| s.picker_mut().map(|p| &mut p.input))
+        .on_change(|s: &mut Ide, _: &mut Tx| s.fill_picker())
+        .on_key_preview(on_key)
+        .build(k)
+        .key("quick-open/input");
+    let rows = p.rows.iter().map(|r| {
+        let mut item = PopupItem::new(&r.id, &r.label).description(&r.detail);
+        if files {
+            item = item.leading(icon(file_icon(&r.label), 16.0));
+        }
+        if let Some(keys) = r.keys {
+            item = item.trailing(
+                text(chord_label(keys))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+        }
+        item
+    });
+    PopupList::new("quick-open/list", "window/top")
+        .anchored("window/top", Side::Bottom, Align::Center, 6.0)
+        .width(600.0)
+        .max_height(360.0)
+        .header(input)
+        .label(placeholder)
+        .items(rows)
+        .active((!p.rows.is_empty()).then_some(p.active))
+        .empty_message(empty)
+        .on_choose(|s: &mut Ide, id: &str, tx: &mut Tx| {
+            choose(s, id);
+            s.run_effects(tx);
+        })
+        .on_close(Ide::close_picker)
+        .build(k, layer);
+}
+
+/// Which `paths` hold the query's characters in order, best first: by file name before by folder,
+/// then by rune-kit's score, then the shorter path.
+pub fn fuzzy_rank(query: &str, paths: &[String]) -> Vec<usize> {
+    let query: String = query
+        .replace('\\', "/")
+        .to_lowercase()
+        .split_whitespace()
+        .collect();
+    if query.is_empty() {
+        return (0..paths.len()).collect();
+    }
+    let mut hits: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, path)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let in_name = score_combobox_match(&query, name);
+            let score = in_name.or_else(|| score_combobox_match(&query, path))?;
+            Some((Reverse((in_name.is_some(), score)), path.len(), i))
+        })
+        .collect();
+    hits.sort_unstable();
+    hits.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// "12" or "12:5", counted from 1.
+fn parse_place(typed: &str) -> Option<(usize, usize)> {
+    let (line, column) = typed.trim().split_once(':').unwrap_or((typed.trim(), ""));
+    let line = line.parse().ok().filter(|n| *n > 0)?;
+    let column = column.parse().ok().filter(|n| *n > 0).unwrap_or(1);
+    Some((line, column))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(p: &[&str]) -> Vec<String> {
+        p.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn rank_prefers_file_names() {
+        let p = paths(&["docs/domain.md", "src/main.rs"]);
+        assert_eq!(fuzzy_rank("main", &p), [1, 0]);
+        assert_eq!(fuzzy_rank("MAIN", &p), fuzzy_rank("main", &p));
+        // A folder that fits perfectly still comes after a file name.
+        let p = paths(&["main/x.rs", "src/my_admin.rs"]);
+        assert_eq!(fuzzy_rank("main", &p), [1, 0]);
+        let p = paths(&["deep/er/lib.rs", "a/lib.rs"]);
+        assert_eq!(fuzzy_rank("lib", &p), [1, 0]);
+    }
+
+    #[test]
+    fn rank_matches_in_order_across_folders() {
+        let p = paths(&["src/main.rs", "Cargo.toml"]);
+        assert_eq!(fuzzy_rank("srmn", &p), [0]);
+        assert_eq!(fuzzy_rank(r"src\main", &p), [0]);
+        assert_eq!(fuzzy_rank("carg", &p), [1]);
+        assert!(fuzzy_rank("xyz", &p).is_empty());
+    }
+
+    #[test]
+    fn empty_query_keeps_the_order() {
+        assert_eq!(fuzzy_rank("", &paths(&["b", "a"])), [0, 1]);
+        assert_eq!(fuzzy_rank("  ", &paths(&["b", "a"])), [0, 1]);
+    }
+
+    #[test]
+    fn place_reads_line_and_column() {
+        assert_eq!(parse_place("12"), Some((12, 1)));
+        assert_eq!(parse_place(" 3:7 "), Some((3, 7)));
+        assert_eq!(parse_place("3:"), Some((3, 1)));
+        assert_eq!(parse_place(""), None);
+        assert_eq!(parse_place("x"), None);
+        assert_eq!(parse_place("0"), None);
+    }
+}

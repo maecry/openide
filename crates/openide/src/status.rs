@@ -1,0 +1,65 @@
+//! The bar at the bottom of the window.
+
+use rune::{El, TextEdit, row, text};
+use rune_kit::Kit;
+
+use crate::app::{Ide, name};
+
+/// `right` goes at the right end: what other parts of the app have to show.
+pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
+    let item = |key: &str, t: String| {
+        text(t)
+            .key(format!("status/{key}"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+    };
+    let mut bar = row()
+        .key("status/bar")
+        .w_full()
+        .h(24.0)
+        .px(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(item(
+            "folder",
+            s.folder.as_deref().map(name).unwrap_or_default(),
+        ))
+        .child(row().grow(1.0));
+    if let Some(doc) = s.active_doc() {
+        let (line, column) = place(&doc.text);
+        bar = bar
+            .child(item("place", format!("Ln {line}, Col {column}")))
+            .child(item("language", doc.language().to_owned()));
+    }
+    bar.children(right)
+}
+
+/// The caret's line and column, counted from 1.
+fn place(edit: &TextEdit) -> (usize, usize) {
+    let before = &edit.text[..edit.focus];
+    let line = before.rsplit('\n').next().unwrap_or("");
+    (
+        before.bytes().filter(|b| *b == b'\n').count() + 1,
+        line.chars().count() + 1,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_counts_characters_from_one() {
+        let mut edit = TextEdit::new("one\ntwo \u{e9}\n");
+        for (caret, at) in [
+            (0, (1, 1)),
+            (3, (1, 4)),
+            (4, (2, 1)),
+            (10, (2, 6)),
+            (11, (3, 1)),
+        ] {
+            edit.set_caret(caret);
+            assert_eq!(place(&edit), at, "{caret}");
+        }
+    }
+}

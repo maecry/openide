@@ -1,18 +1,30 @@
 //! The app's state, the window around the panes, and how commands reach both.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
-use rune::{CloseResponse, Cx, El, FileDialogOptions, KeyEvent, Tx, col, row, text};
+use rune::{
+    CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx, Waker, col, el,
+    row, text,
+};
 use rune_kit::shell::{PaneState, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
 use crate::commands::Commands;
 use crate::doc::{Doc, Opened};
+use crate::find;
+use crate::quick_open::{self, FileList, Picker};
+use crate::status::status_view;
+use crate::watch::Watch;
 use crate::{editor, explorer};
+
+/// Makes the window poll. Call it after sending something from another thread.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Ide {
     cfg_path: PathBuf,
@@ -32,17 +44,31 @@ pub struct Ide {
     pub sidebar: PaneState,
     pub right: PaneState,
     pub tab_drag: TabDragState,
+    /// Where the explorer's context menu is open.
+    pub menu: Option<PointerPress>,
+    /// The text searched for, while the find bar is open.
+    pub find: Option<TextEdit>,
+    pub file_list: FileList,
+    pub watch: Option<Watch>,
+    /// Folders to read again in the explorer: ids, and "" for the root.
+    pub stale_folders: HashSet<String>,
+    waker: Arc<OnceLock<Waker>>,
 }
 
 pub enum Overlay {
     None,
     Confirm(Confirm),
+    QuickOpen(Picker),
+    Palette(Picker),
+    GoToLine(Picker),
 }
 
 /// A question. Each button runs a command; Escape runs `openide.confirm.cancel`.
 pub struct Confirm {
     pub message: String,
     pub buttons: Vec<(&'static str, &'static str /* command id */)>,
+    /// The element that has the keyboard afterwards.
+    pub focus: &'static str,
 }
 
 /// Things only a `Tx` can do, so that commands need nothing but the state.
@@ -52,6 +78,14 @@ pub enum Effect {
     CloseWindow,
     /// Give the keyboard to the element with this key.
     Focus(&'static str),
+    /// Take the keyboard from whatever has it, or would get it back as an overlay closes.
+    Blur,
+    /// Scroll the explorer to the row with this id.
+    ShowRow(String),
+    /// Scroll the editor to the current match of the find bar.
+    ShowMatch,
+    /// Move a file or folder to the recycle bin.
+    Trash(PathBuf),
 }
 
 impl Ide {
@@ -71,7 +105,28 @@ impl Ide {
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
             right: PaneState::new(320.0).range(240.0, 560.0),
             tab_drag: TabDragState::new(),
+            menu: None,
+            find: None,
+            file_list: FileList::default(),
+            watch: None,
+            stale_folders: HashSet::new(),
+            waker: Arc::default(),
         }
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        // A second call, after a live code edit, brings the same waker.
+        self.waker.set(waker).ok();
+    }
+
+    /// For background threads. Does nothing until the window exists, which polls at once, and in tests.
+    pub fn wake_handle(&self) -> Wake {
+        let waker = self.waker.clone();
+        Arc::new(move || {
+            if let Some(wake) = waker.get() {
+                wake();
+            }
+        })
     }
 
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
@@ -118,9 +173,15 @@ impl Ide {
         };
         self.files = files;
         self.folder = Some(root.clone());
-        self.cfg.last_folder = Some(root);
+        self.stale_folders.clear();
+        self.file_list = FileList::default();
+        self.file_list.build(root.clone(), self.wake_handle());
+        self.cfg.last_folder = Some(root.clone());
         self.notice = None;
         self.save_cfg();
+        self.watch = Watch::new(&root, self.wake_handle())
+            .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))
+            .ok();
     }
 
     /// Writes `cfg`; on failure `notice` says why.
@@ -149,6 +210,25 @@ impl Ide {
             Err(e) => e.to_string(),
         };
         self.notice = Some(format!("Can't edit {}: {problem}", name(&path)));
+    }
+
+    /// `open_file` for something the user chose. The keyboard goes to the editor only if the file
+    /// opened: otherwise the editor shows another document, which must not get the typing.
+    pub fn open_for_user(&mut self, path: &Path) {
+        self.open_file(path);
+        if self.notice.is_none() {
+            self.effects.push(Effect::Focus("editor/code"));
+        }
+    }
+
+    /// Takes the text on disk for each document that changed there and has no unsaved edits.
+    pub fn reload_clean_docs(&mut self) {
+        for doc in &mut self.docs {
+            if !doc.dirty() && doc.changed_on_disk() {
+                // On an error the document still counts as changed, so saving asks.
+                doc.reload().ok();
+            }
+        }
     }
 
     pub fn show_tab(&mut self, i: usize) {
@@ -194,6 +274,7 @@ impl Ide {
                     ("Reload", "workbench.action.files.revert"),
                     ("Cancel", "openide.confirm.cancel"),
                 ],
+                focus: "editor/code",
             });
         } else {
             self.write(i);
@@ -220,13 +301,14 @@ impl Ide {
                     ("Don't Save", "openide.close.discard"),
                     ("Cancel", "openide.confirm.cancel"),
                 ],
+                focus: "editor/code",
             });
         } else {
             self.remove_tab(i);
         }
     }
 
-    fn remove_tab(&mut self, i: usize) {
+    pub fn remove_tab(&mut self, i: usize) {
         self.docs.remove(i);
         self.active = match self.active {
             Some(a) if a > i => Some(a - 1),
@@ -254,6 +336,7 @@ impl Ide {
                 ("Don't Save", "openide.quit.discard"),
                 ("Cancel", "openide.confirm.cancel"),
             ],
+            focus: "editor/code",
         });
     }
 
@@ -328,12 +411,30 @@ impl Ide {
                 }
                 Effect::CloseWindow => tx.close_window(),
                 Effect::Focus(key) => tx.focus(key, false),
+                Effect::Blur => tx.blur(),
+                Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
+                Effect::ShowMatch => {
+                    tx.scroll_center_unless_visible_in("editor/body", find::CURRENT)
+                }
+                Effect::Trash(path) => {
+                    let gone = path.clone();
+                    let failed = |s: &mut Ide, e| {
+                        s.notice = Some(format!("Could not move to the recycle bin: {e}"))
+                    };
+                    let done = move |s: &mut Ide, got, _: &mut Tx| match got {
+                        Ok(()) => s.trashed(&gone),
+                        Err(e) => failed(s, e),
+                    };
+                    if let Err(e) = tx.trash_paths([path], done) {
+                        failed(self, e);
+                    }
+                }
             }
         }
     }
 }
 
-fn name(path: &Path) -> String {
+pub fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -342,11 +443,21 @@ fn name(path: &Path) -> String {
 
 /// The real path of a file, in the form of `Workspace::root`: one file is one tab, however it was named.
 fn canonical_file(path: &Path) -> io::Result<PathBuf> {
-    let real = path.canonicalize()?;
-    match (real.parent(), real.file_name()) {
+    entry_path(&path.canonicalize()?)
+}
+
+/// The same for a file or folder itself: if it is a link, the link and not what it leads to.
+pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
         (Some(dir), Some(name)) => Ok(Workspace::new(dir)?.root().join(name)),
-        _ => Ok(real),
+        _ => Ok(path.to_owned()),
     }
+}
+
+/// Takes in what background threads sent. True if the state changed. Each part of the app that has
+/// a thread adds its pump here; `|`, not `||`, so that all of them run.
+pub fn poll(ide: &mut Ide) -> bool {
+    ide.pump_watch() | ide.pump_file_list()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -357,8 +468,8 @@ pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
 }
 
 pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // An overlay owns the keyboard.
-    if !matches!(s.overlay, Overlay::None) {
+    // An overlay or a menu owns the keyboard.
+    if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
         return false;
     }
     let Some(id) = s.commands.for_event(ev, tx) else {
@@ -390,7 +501,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .sidebar(
             &s.sidebar,
             |s: &mut Ide| &mut s.sidebar,
-            explorer::view(s, k),
+            explorer::view(s, k, &mut layer),
         )
         .inspector(&s.right, |s: &mut Ide| &mut s.right, right_panel(k))
         .titlebar(false)
@@ -407,13 +518,15 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     if let Overlay::Confirm(c) = &s.overlay {
         confirm(c, k, &mut layer);
     }
+    quick_open::view(s, k, &mut layer);
     rune_kit::root(
         col()
             .w_full()
             .h_full()
             .fill(k.c.bg_deep)
+            .child(el().key("window/top").w_full().h(0.0))
             .child(middle)
-            .child(status_bar(s, k)),
+            .child(status_view(s, Vec::new(), k)),
         layer,
     )
 }
@@ -458,22 +571,11 @@ fn right_panel(k: &Kit) -> El {
         .child(text("Agent").font(k.ty.small_medium).color(k.c.text_muted))
 }
 
-/// Placeholder: the folder's name.
-fn status_bar(s: &Ide, k: &Kit) -> El {
-    let folder = s.folder.as_deref().map(name).unwrap_or_default();
-    row()
-        .key("status/bar")
-        .w_full()
-        .h(24.0)
-        .px(12.0)
-        .center_y()
-        .child(text(folder).font(k.ty.small).color(k.c.text_muted))
-}
-
 fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
-    let answer = |s: &mut Ide, id: &str, tx: &mut Tx| {
+    let focus = c.focus;
+    let answer = move |s: &mut Ide, id: &str, tx: &mut Tx| {
         s.overlay = Overlay::None;
-        s.effects.push(Effect::Focus("editor/code"));
+        s.effects.push(Effect::Focus(focus));
         run_command(s, id, tx);
     };
     let buttons = c
@@ -701,5 +803,226 @@ mod tests {
         f.ide.move_tab(0, 2);
         assert_eq!(f.names(), ["b.txt", "c.txt", "a.txt"]);
         assert_eq!(name(&f.ide.active_doc().unwrap().path), "c.txt");
+    }
+
+    #[test]
+    fn clean_docs_reload_and_dirty_ones_do_not() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.open("b.txt");
+        f.edit();
+        for n in ["a.txt", "b.txt"] {
+            fs::write(f.path(n), "outside").unwrap();
+        }
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[0].text.text, "outside");
+        assert!(!f.ide.docs[0].dirty() && !f.ide.docs[0].changed_on_disk());
+        assert_eq!(f.ide.docs[1].text.text, "new text\n");
+        assert!(f.ide.docs[1].dirty() && f.ide.docs[1].changed_on_disk());
+        assert!(f.ide.effects.is_empty() && f.ide.notice.is_none());
+    }
+
+    /// Polls as the window does, until `done` or five seconds have passed.
+    fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(ide) {
+            assert!(start.elapsed().as_secs() < 5, "nothing arrived");
+            poll(ide);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_change_on_disk_reaches_tabs_tree_and_quick_open() {
+        let mut f = Fixture::new(&["a.txt"]);
+        poll_until(&mut f.ide, |s| !s.file_list.paths().is_empty());
+        f.open("a.txt");
+        fs::write(f.path("a.txt"), "outside").unwrap();
+        fs::write(f.path("new.txt"), "").unwrap();
+        poll_until(&mut f.ide, |s| {
+            s.docs[0].text.text == "outside" && s.files.contains("new.txt")
+        });
+        f.run("workbench.action.quickOpen");
+        poll_until(
+            &mut f.ide,
+            |s| matches!(&s.overlay, Overlay::QuickOpen(p) if p.rows.iter().any(|r| r.id == "new.txt")),
+        );
+        assert_eq!(f.ide.docs.len(), 1);
+    }
+
+    #[test]
+    fn a_change_on_disk_waits_for_the_name_being_typed() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.run("explorer.newFile");
+        fs::write(f.path("new.txt"), "").unwrap();
+        poll_until(&mut f.ide, |s| !s.stale_folders.is_empty());
+        let row = f.ide.files.editing().unwrap().to_owned();
+        f.ide.files.take_edit();
+        f.ide.rename(&row, ""); // what Escape does
+        poll(&mut f.ide);
+        assert!(f.ide.files.contains("new.txt") && !f.ide.files.contains(&row));
+        assert!(f.ide.stale_folders.is_empty());
+    }
+
+    #[test]
+    fn choosing_a_file_focuses_the_editor_only_if_it_opened() {
+        let mut f = Fixture::new(&["a.txt"]);
+        fs::write(f.path("bin"), b"\0").unwrap();
+        f.ide.open_for_user(&f.path("a.txt"));
+        assert_eq!(
+            std::mem::take(&mut f.ide.effects),
+            [Effect::Focus("editor/code")]
+        );
+        // Else typing would go into a.txt.
+        f.ide.open_for_user(&f.path("bin"));
+        assert!(f.ide.notice.is_some() && f.ide.effects.is_empty());
+        // The same through quick open.
+        f.ide.overlay = Overlay::QuickOpen(Default::default());
+        crate::quick_open::choose(&mut f.ide, "bin");
+        assert!(matches!(f.ide.overlay, Overlay::None));
+        assert!(f.ide.notice.is_some());
+        assert_eq!(std::mem::take(&mut f.ide.effects), [Effect::Blur]);
+        f.ide.overlay = Overlay::QuickOpen(Default::default());
+        crate::quick_open::choose(&mut f.ide, "a.txt");
+        assert_eq!(f.ide.effects, [Effect::Focus("editor/code")]);
+    }
+
+    #[test]
+    fn palette_lists_titled_commands_only() {
+        let mut f = Fixture::new(&[]);
+        f.run("workbench.action.showCommands");
+        let Overlay::Palette(p) = &f.ide.overlay else {
+            panic!("no palette")
+        };
+        assert!(p.rows.iter().all(|r| !r.label.is_empty()));
+        assert!(p.rows.iter().all(|r| r.id != "openide.quit.discard"));
+        let titled = f.ide.commands.all().iter().filter(|c| !c.title.is_empty());
+        assert_eq!(p.rows.len(), titled.count());
+        let save = p
+            .rows
+            .iter()
+            .find(|r| r.id == "workbench.action.files.save")
+            .unwrap();
+        assert_eq!((save.label.as_str(), save.keys), ("Save", Some("mod+s")));
+    }
+
+    #[test]
+    fn go_to_line_places_the_caret() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.docs[0].text = rune::TextEdit::new("one\nt\u{e9}o\nthree");
+        for (line, column, caret) in [(2, 1, 4), (2, 3, 7), (2, 99, 8), (3, 1, 9), (99, 1, 9)] {
+            f.ide.go_to(line, column);
+            assert_eq!(f.ide.docs[0].text.focus, caret, "{line}:{column}");
+        }
+    }
+
+    #[test]
+    fn rename_follows_open_tabs_and_never_replaces() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        fs::create_dir(f.path("dir")).unwrap();
+        fs::write(f.path("dir/in.txt"), "in").unwrap();
+        f.open("a.txt");
+        f.edit();
+        f.open("dir/in.txt");
+
+        f.ide.rename("a.txt", "b.txt");
+        assert!(f.ide.notice.take().unwrap().contains("exists"));
+        assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), "text\n");
+        for bad in ["../x", "x/y", r"x\y", "..", "", "a:b"] {
+            f.ide.rename("a.txt", bad);
+            assert!(f.path("a.txt").exists(), "{bad}");
+        }
+
+        f.ide.rename("a.txt", "A.txt"); // only the case, one file on Windows
+        assert!(f.ide.files.contains("A.txt"));
+        f.ide.rename("A.txt", "c.txt");
+        f.ide.rename("dir", "moved");
+        assert_eq!(f.ide.tab_index("c.txt"), Some(0));
+        assert_eq!(f.ide.tab_index("moved/in.txt"), Some(1));
+        assert!(f.ide.docs[0].dirty() && !f.ide.docs[1].changed_on_disk());
+        assert!(f.ide.files.contains("moved") && !f.ide.files.contains("a.txt"));
+        f.run("workbench.action.files.save");
+        assert!(!f.path("dir").exists());
+    }
+
+    #[test]
+    fn new_file_is_named_in_the_tree_then_opened() {
+        let mut f = Fixture::new(&["a.txt"]);
+        fs::create_dir(f.path("dir")).unwrap();
+        f.ide.open_folder(f.path(""));
+        f.ide.files.select("dir");
+        f.run("explorer.newFile");
+        let row = f.ide.files.editing().unwrap().to_owned();
+        assert_eq!(f.ide.files.parent(&row), Some("dir"));
+        // What the tree does on Return.
+        f.ide.files.take_edit();
+        f.ide.rename(&row, "n.rs");
+        assert!(f.path("dir/n.rs").is_file());
+        assert!(f.ide.files.contains("dir/n.rs") && !f.ide.files.contains(&row));
+        assert_eq!(f.ide.tab_index("dir/n.rs"), Some(0));
+
+        f.ide.files.select("a.txt");
+        f.run("explorer.newFile");
+        let row = f.ide.files.editing().unwrap().to_owned();
+        assert_eq!(f.ide.files.parent(&row), None);
+        f.ide.files.take_edit();
+        f.ide.rename(&row, "a.txt");
+        assert!(f.ide.notice.is_some() && !f.ide.files.contains(&row));
+        assert_eq!(fs::read_to_string(f.path("a.txt")).unwrap(), "text\n");
+    }
+
+    #[test]
+    fn delete_asks_and_keeps_unsaved_tabs() {
+        let mut f = Fixture::new(&[]);
+        fs::create_dir(f.path("dir")).unwrap();
+        for n in ["dir/a.txt", "dir/b.txt", "dirt.txt"] {
+            fs::write(f.path(n), "text").unwrap();
+            f.open(n);
+        }
+        f.ide.open_folder(f.path(""));
+        f.ide.show_tab(1);
+        f.edit();
+        f.ide.files.select("dir");
+        f.run("deleteFile");
+        assert!(f.asks() && f.ide.effects.is_empty());
+        f.answer("openide.confirm.cancel");
+        assert!(f.ide.effects.is_empty() && f.ide.target.is_none());
+
+        f.run("deleteFile");
+        f.answer("openide.delete.confirm");
+        let [Effect::Trash(path)] = &f.ide.effects[..] else {
+            panic!("{:?}", f.ide.effects)
+        };
+        let path = path.clone();
+        fs::remove_dir_all(&path).unwrap(); // stands in for the recycle bin
+        f.ide.trashed(&path);
+        assert_eq!(f.names(), ["b.txt", "dirt.txt"]);
+        assert!(f.ide.docs[0].dirty() && !f.ide.files.contains("dir"));
+    }
+
+    #[test]
+    fn find_steps_through_matches_and_wraps() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.docs[0].text = rune::TextEdit::new("Ab ab xx AB");
+        f.ide.docs[0].text.set_caret(1);
+        f.run("actions.find");
+        f.ide.find.as_mut().unwrap().insert("ab");
+        f.ide.find_first();
+        let mut seen = vec![f.ide.docs[0].text.anchor];
+        for id in [
+            "editor.action.nextMatchFindAction",
+            "editor.action.nextMatchFindAction",
+            "editor.action.previousMatchFindAction",
+        ] {
+            f.run(id);
+            seen.push(f.ide.docs[0].text.anchor);
+        }
+        assert_eq!(seen, [3, 9, 0, 9]);
+        assert_eq!(f.ide.find_matches().len(), 3);
+        assert!(!f.ide.docs[0].text.has_history());
+        f.run("closeFindWidget");
+        assert!(f.ide.find.is_none());
     }
 }

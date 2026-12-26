@@ -6,6 +6,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, run_command};
+use crate::find;
 
 /// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
@@ -21,6 +22,11 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
     if let Some(notice) = &s.notice {
         pane = pane.child(notice_bar(notice, k));
     }
+    let mut marks = Vec::new();
+    if let Some((bar, found)) = find::view(s, k) {
+        pane = pane.child(bar);
+        marks = found;
+    }
     let body = match s.active_doc() {
         Some(doc) => {
             let path = doc.path.clone();
@@ -35,6 +41,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                         .plain()
                         .language(doc.language())
                         .scroll_bar(true)
+                        .reveal_caret_on_focus(true)
+                        .text_highlights(marks)
                         .height(height.unwrap_or(400.0))
                         .on_edit_opt(move |s: &mut Ide| {
                             s.docs
