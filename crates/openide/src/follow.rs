@@ -1,0 +1,1726 @@
+//! Follow mode: what an agent changes on disk is shown in the editor as it happens.
+//!
+//! `Follow` is the model: what changed, from what, and what is to be shown next. `Following` holds
+//! the threads and what is on screen. The watcher's batches come in through `Ide::follow_batch`,
+//! before open documents are read again; `poll` moves everything on.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use openide_agent::workspace::Workspace;
+use rune::{El, TextHighlight, Transition, Tx, WakeKey, col, row, text};
+use rune_kit::diff::{DiffState, DiffView, FileDiff, LineKind, PreparedDiff};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, GutterLineFill, Kit, ListRow, Switch, TextRole,
+};
+
+use crate::agent_panel::visible_texts;
+use crate::app::{Confirm, Effect, Ide, Overlay, Wake, name, run_command};
+use crate::doc::{Doc, Opened, normalise};
+use crate::procs::agent_under;
+use crate::watch::Changes;
+use crate::{explorer, terminal_view};
+
+/// Each change is on screen at least this long before the next takes its place.
+pub const MIN_SHOW: Duration = Duration::from_millis(700);
+/// After this the diff gives way to the editor.
+pub const SETTLE: Duration = Duration::from_secs(2);
+/// More changes than this waiting are not shown one by one.
+pub const BURST: usize = 5;
+pub const DEFAULT_AGENTS: &[&str] = &[
+    "claude", "opencode", "codex", "aider", "gemini", "amp", "goose",
+];
+
+/// Files with more text are not followed, and saves of them not remembered.
+const MAX_TEXT: usize = 512 * 1024;
+/// Text kept for baselines, and again for the session.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BASELINES: usize = 256;
+/// Files in the session, and files read from one batch.
+const MAX_SESSION: usize = 200;
+/// How long follow mode stays on after the agent ended: its last writes are still on their way.
+const LINGER: Duration = Duration::from_secs(2);
+/// How long the news of what the app itself renamed or deleted may take to come back.
+const OWN: Duration = Duration::from_secs(3);
+const SCAN: Duration = Duration::from_secs(1);
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+const WAKE: WakeKey = WakeKey::new(0x666f_6c6c_6f77);
+/// The key of the highlight on the first changed line, for scrolling to it.
+pub const FIRST_LINE: &str = "follow/line";
+
+/// Where `Change::before` comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Origin {
+    /// The file's text just before, from a tab or from what was seen earlier.
+    Known,
+    /// The last commit. What was changed since then and not seen is not in it.
+    Git,
+    /// The file was not there.
+    New,
+    /// The file was there, and nobody knows with what in it.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub path: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub origin: Origin,
+    /// The file was deleted. `after` is empty.
+    pub gone: bool,
+}
+
+impl Change {
+    fn bytes(&self) -> usize {
+        self.before.len() + self.after.len()
+    }
+}
+
+/// What a file held when last seen.
+struct Baseline {
+    path: PathBuf,
+    text: String,
+    /// The user wrote this, not an agent.
+    own: bool,
+}
+
+#[derive(Default)]
+pub struct Follow {
+    /// What the user chose; `None` follows whenever an agent runs.
+    pub forced: Option<bool>,
+    /// Oldest first.
+    baselines: VecDeque<Baseline>,
+    /// Waiting to be shown, one per path, newest last.
+    queue: Vec<Change>,
+    session: Vec<Change>,
+    last_shown: Option<Instant>,
+    /// What the app itself renamed or deleted, and when.
+    own: Vec<(PathBuf, Instant)>,
+}
+
+impl Follow {
+    pub fn active(&self, builtin_running: bool, terminal_agent: bool) -> bool {
+        self.forced.unwrap_or(builtin_running || terminal_agent)
+    }
+
+    /// For another folder: only the user's choice stays.
+    pub fn restarted(&self) -> Follow {
+        Follow {
+            forced: self.forced,
+            ..Follow::default()
+        }
+    }
+
+    /// Records a disk change. `before` is the open text, else the baseline, else `git_head`, else
+    /// empty. False, and nothing recorded, if nothing changed. The baseline becomes `after`.
+    pub fn on_disk_change(
+        &mut self,
+        path: &Path,
+        open_text: Option<&str>,
+        git_head: &dyn Fn() -> Option<String>,
+        after: String,
+    ) -> bool {
+        let known = self.baselines.iter().find(|b| b.path == path);
+        // Old news, or the user's own save coming back.
+        if known.is_some_and(|b| b.text == after) {
+            return false;
+        }
+        let by_user = known.is_some_and(|b| b.own);
+        let (before, origin) = if let Some(text) = open_text {
+            (text.to_owned(), Origin::Known)
+        } else if let Some(b) = known {
+            (b.text.clone(), Origin::Known)
+        } else if let Some(text) = git_head() {
+            (text, Origin::Git)
+        } else {
+            (String::new(), Origin::New)
+        };
+        self.learn(path, &after, false);
+        if before == after {
+            return false;
+        }
+        let change = Change {
+            path: path.to_owned(),
+            before,
+            after,
+            origin,
+            gone: false,
+        };
+        let mut total = change.clone();
+        if let Some(i) = self.session.iter().position(|c| c.path == path) {
+            let first = self.session.remove(i);
+            // Going back to `first` would lose what the user wrote since.
+            if !by_user {
+                (total.before, total.origin) = (first.before, first.origin);
+            }
+        }
+        if total.before != total.after {
+            self.session.push(total);
+        }
+        self.queue.retain(|c| c.path != path);
+        self.queue.push(change);
+        let mut bytes: usize = self.session.iter().map(Change::bytes).sum();
+        while self.session.len() > MAX_SESSION || bytes > MAX_BYTES {
+            let oldest = self.session.remove(0);
+            bytes -= oldest.bytes();
+            self.queue.retain(|c| c.path != oldest.path);
+        }
+        true
+    }
+
+    /// What `on_disk_change` cannot know about the change it just recorded.
+    fn note(&mut self, path: &Path, existed: bool, gone: bool) {
+        for c in self.session.iter_mut().filter(|c| c.path == path) {
+            c.gone = gone;
+            if existed && c.origin == Origin::New {
+                c.origin = Origin::Unknown;
+            }
+        }
+        if gone {
+            // There is nothing to open, and what comes back is a new file.
+            self.queue.retain(|c| c.path != path);
+            self.baselines.retain(|b| b.path != path);
+        }
+    }
+
+    /// Remembers what the file holds, without recording a change. `own`: the user wrote it.
+    pub fn learn(&mut self, path: &Path, text: &str, own: bool) {
+        self.baselines.retain(|b| b.path != path);
+        if text.len() > MAX_TEXT {
+            return;
+        }
+        self.baselines.push_back(Baseline {
+            path: path.to_owned(),
+            text: text.to_owned(),
+            own,
+        });
+        let mut bytes: usize = self.baselines.iter().map(|b| b.text.len()).sum();
+        while self.baselines.len() > MAX_BASELINES || bytes > MAX_BYTES {
+            bytes -= self.baselines.pop_front().map_or(0, |b| b.text.len());
+        }
+    }
+
+    fn knows(&self, path: &Path) -> bool {
+        self.baselines.iter().any(|b| b.path == path)
+    }
+
+    /// The next change to show: at most one per `MIN_SHOW`. Of more than `BURST` only the newest;
+    /// the rest are in `session`.
+    pub fn next(&mut self, now: Instant) -> Option<Change> {
+        if self.queue.is_empty() || self.next_at().is_some_and(|t| now < t) {
+            return None;
+        }
+        self.last_shown = Some(now);
+        if self.queue.len() > BURST {
+            let newest = self.queue.pop();
+            self.queue.clear();
+            return newest;
+        }
+        Some(self.queue.remove(0))
+    }
+
+    /// When `next` has something again, if something waits for its turn.
+    fn next_at(&self) -> Option<Instant> {
+        let last = self.last_shown.filter(|_| !self.queue.is_empty())?;
+        Some(last + MIN_SHOW)
+    }
+
+    /// One entry per path: the first `before` and the latest `after`. The latest change is last.
+    pub fn session(&self) -> &[Change] {
+        &self.session
+    }
+
+    fn change(&self, path: &Path) -> Option<&Change> {
+        self.session.iter().find(|c| c.path == path)
+    }
+
+    pub fn revert_text(&self, path: &Path) -> Option<&str> {
+        self.change(path).map(|c| c.before.as_str())
+    }
+
+    pub fn clear_session(&mut self) {
+        self.session.clear();
+        self.queue.clear();
+    }
+
+    /// The app itself renames or deletes this, so it is no agent's work.
+    pub fn own(&mut self, path: &Path) {
+        let now = Instant::now();
+        self.own.retain(|(_, at)| now < *at + OWN);
+        self.own.push((path.to_owned(), now));
+    }
+
+    /// Drops all that is known about a file or folder that is no longer there.
+    pub fn forget(&mut self, path: &Path) {
+        self.session.retain(|c| !c.path.starts_with(path));
+        self.queue.retain(|c| !c.path.starts_with(path));
+        self.baselines.retain(|b| !b.path.starts_with(path));
+    }
+
+    fn is_own(&self, path: &Path, now: Instant) -> bool {
+        let fresh = |at: Instant| now < at + OWN;
+        self.own
+            .iter()
+            .any(|(p, at)| path.starts_with(p) && fresh(*at))
+    }
+}
+
+/// The first line, from 0, in which the texts differ.
+pub fn first_changed_line(before: &str, after: &str) -> usize {
+    if before == after {
+        return 0;
+    }
+    let same = before.split('\n').zip(after.split('\n'));
+    same.take_while(|(a, b)| a == b).count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Added,
+    Changed,
+    /// Lines are missing just above.
+    Removed,
+}
+
+/// The lines of `after`, from 0, that differ from `before`.
+fn marks(before: &str, after: &str) -> Vec<(Range<usize>, Kind)> {
+    let mut found: Vec<(Range<usize>, Kind)> = Vec::new();
+    for hunk in FileDiff::from_texts("", before, after).hunks {
+        // The lines of `after` before this one, and since the last unchanged one.
+        let mut at = hunk.new_start as usize - usize::from(hunk.new_count > 0);
+        let (mut added, mut removed) = (0, 0);
+        let mut end = |at: usize, added: usize, removed: usize| match (added, removed) {
+            (0, 0) => {}
+            (0, _) => found.push((at..at + 1, Kind::Removed)),
+            (n, 0) => found.push((at - n..at, Kind::Added)),
+            (n, _) => found.push((at - n..at, Kind::Changed)),
+        };
+        for line in &hunk.lines {
+            match line.kind {
+                LineKind::Added => {
+                    (at, added) = (at + 1, added + 1);
+                }
+                LineKind::Removed => removed += 1,
+                LineKind::Context => {
+                    end(at, added, removed);
+                    (added, removed) = (0, 0);
+                    at += 1;
+                }
+            }
+        }
+        end(at, added, removed);
+    }
+    found
+}
+
+/// One path of a batch, with what is known about it on the UI thread.
+struct Look {
+    path: PathBuf,
+    /// The text of the open document before it is read again.
+    open: Option<String>,
+    /// Whether `Follow` has a baseline.
+    known: bool,
+    /// Whether the file was there before; `None` if the folder's files are not listed yet.
+    existed: Option<bool>,
+    /// False for what is only to be learned: no agent runs, or the app did it itself.
+    record: bool,
+}
+
+struct Seen {
+    look: Look,
+    git: Option<String>,
+    after: String,
+    gone: bool,
+    at: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy)]
+enum For {
+    Stage,
+    Marks,
+    Review,
+}
+
+enum Job {
+    Read(PathBuf, Vec<Look>),
+    Diff(For, String, Change),
+}
+
+enum Done {
+    Read(Vec<Seen>),
+    Stage(PreparedDiff, Change),
+    Marks(Vec<(Range<usize>, Kind)>, Change),
+    Review(PreparedDiff, Change),
+}
+
+/// The change on screen.
+struct Stage {
+    path: PathBuf,
+    until: Instant,
+    line: usize,
+    /// Counts up, so that each change gets elements of its own.
+    number: u64,
+}
+
+/// The threads behind follow mode and what is on screen. A new folder starts with a new one.
+#[derive(Default)]
+pub struct Following {
+    worker: Option<(Sender<Job>, Receiver<Done>)>,
+    scanner: Option<(Sender<Vec<u32>>, Receiver<bool>)>,
+    /// The shells the scanner looks below.
+    shells: Vec<u32>,
+    terminal_agent: bool,
+    was_running: bool,
+    was_active: bool,
+    /// When an agent was last seen at work.
+    last_agent: Option<Instant>,
+    /// Texts that documents had before they were read again, until the watcher tells of the change.
+    held: HashMap<PathBuf, String>,
+    /// The tab follow mode opened, which the next change may take.
+    preview: Option<PathBuf>,
+    stage: Option<Stage>,
+    shown: u64,
+    diff: DiffState,
+    /// The marks and the change they are for. They hold only for exactly its `after`.
+    // shortcut: the marks go when the user types in the file; shift them with the edits if missed.
+    marks: Vec<(Range<usize>, Kind)>,
+    marked: Option<Change>,
+    selected: Option<PathBuf>,
+    review: DiffState,
+    reviewed: Option<Change>,
+}
+
+impl Following {
+    fn send(&mut self, job: Job, wake: Wake) {
+        let (jobs, _) = self.worker.get_or_insert_with(|| {
+            let (tx, jobs) = channel();
+            let (done, rx) = channel();
+            std::thread::spawn(move || {
+                while let Ok(job) = jobs.recv() {
+                    if done.send(work(job)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            });
+            (tx, rx)
+        });
+        jobs.send(job).ok();
+    }
+
+    /// Has the scanner look below these shells once a second, on its own thread.
+    fn scan(&mut self, shells: Vec<u32>, wake: Wake) {
+        if shells == self.shells {
+            return;
+        }
+        if shells.is_empty() {
+            self.terminal_agent = false;
+        }
+        let (to, _) = self.scanner.get_or_insert_with(|| {
+            let (tx, shells) = channel();
+            let (found, rx) = channel();
+            std::thread::spawn(move || scan(shells, found, wake));
+            (tx, rx)
+        });
+        to.send(shells.clone()).ok();
+        self.shells = shells;
+    }
+
+    pub fn hold(&mut self, path: &Path, text: &str) {
+        if text.len() <= MAX_TEXT && !self.held.contains_key(path) {
+            self.held.insert(path.to_owned(), text.to_owned());
+        }
+    }
+
+    /// The user goes somewhere else, so the diff does not come along.
+    pub fn leave(&mut self) {
+        self.stage = None;
+    }
+
+    fn stage_for(&self, path: &Path) -> Option<&Stage> {
+        self.stage.as_ref().filter(|s| s.path == path)
+    }
+}
+
+/// Ends when its owner drops the other side. Sleeps while there is no shell.
+fn scan(shells: Receiver<Vec<u32>>, found: Sender<bool>, wake: Wake) {
+    // shortcut: a fixed list, as the config has no place for one; read it from there when it has.
+    let names: Vec<_> = DEFAULT_AGENTS.iter().map(|n| n.to_string()).collect();
+    let mut pids = Vec::new();
+    let mut last = false;
+    loop {
+        let next = if pids.is_empty() {
+            shells.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            shells.recv_timeout(SCAN)
+        };
+        match next {
+            Ok(new) => pids = new,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let now = pids.iter().any(|pid| agent_under(*pid, &names));
+        if now != last {
+            last = now;
+            if found.send(now).is_err() {
+                return;
+            }
+            wake();
+        }
+    }
+}
+
+fn work(job: Job) -> Done {
+    match job {
+        Job::Read(root, looks) => Done::Read(read(&root, looks)),
+        Job::Diff(For::Marks, _, c) => Done::Marks(marks(&c.before, &c.after), c),
+        Job::Diff(what, id, c) => {
+            let [before, after] = visible_texts(&c.before, &c.after);
+            let diff = PreparedDiff::new(vec![FileDiff::from_texts(id, &before, &after)]);
+            match what {
+                For::Stage => Done::Stage(diff, c),
+                _ => Done::Review(diff, c),
+            }
+        }
+    }
+}
+
+/// What the files hold now, oldest change first. Leaves out what git ignores and what the editor
+/// does not open.
+fn read(root: &Path, looks: Vec<Look>) -> Vec<Seen> {
+    let Ok(ws) = Workspace::new(root) else {
+        return Vec::new();
+    };
+    let shown = not_ignored(root, &looks);
+    let mut ask_git = true;
+    let mut seen = Vec::new();
+    for look in looks {
+        if seen.len() == MAX_SESSION {
+            break;
+        }
+        // Also refuses a link that leads out of the folder.
+        if ws.resolve_new(&look.path.to_string_lossy()).is_err() {
+            continue;
+        }
+        let gone = look.path.symlink_metadata().is_err();
+        let was_there = look.open.is_some() || look.known || look.existed == Some(true);
+        if gone && !was_there || !gone && !shown.contains(&look.path) {
+            continue;
+        }
+        let (after, at) = if gone {
+            (String::new(), None)
+        } else {
+            let small = |m: fs::Metadata| m.is_file() && m.len() <= MAX_TEXT as u64;
+            if !fs::metadata(&look.path).is_ok_and(small) {
+                continue;
+            }
+            let Ok(Opened::Doc(doc)) = Doc::open(&look.path) else {
+                continue;
+            };
+            (doc.saved, doc.disk_mtime)
+        };
+        let mut git = None;
+        if look.record && !look.known && look.open.is_none() && ask_git {
+            match git_head(root, &look.path) {
+                Ok(text) => git = text,
+                Err(RecvTimeoutError::Timeout) => ask_git = false,
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        seen.push(Seen {
+            look,
+            git,
+            after,
+            gone,
+            at,
+        });
+    }
+    seen.sort_by_key(|s| s.at);
+    seen
+}
+
+/// Those of the paths that the explorer would show. Lists only the folders on the way to them.
+fn not_ignored(root: &Path, looks: &[Look]) -> HashSet<PathBuf> {
+    let wanted: HashSet<PathBuf> = looks
+        .iter()
+        .flat_map(|l| l.path.ancestors().take_while(|p| *p != root))
+        .map(Path::to_owned)
+        .collect();
+    explorer::walker(root)
+        .filter_entry(move |e| {
+            e.file_name() != ".git" && (e.depth() == 0 || wanted.contains(e.path()))
+        })
+        .build()
+        .flatten()
+        .map(|e| e.into_path())
+        .collect()
+}
+
+/// The file in the last commit, if there is one and it is text. An error is a git that hangs, or
+/// one whose answer got lost.
+fn git_head(root: &Path, path: &Path) -> Result<Option<String>, RecvTimeoutError> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let mut git = Command::new("git");
+    // `./` is from the current folder, which may be deep in the repository.
+    git.args(["cat-file", "blob"])
+        .arg(format!("HEAD:./{}", explorer::id_of(rel)))
+        .current_dir(root)
+        // Never asks a server for a file that a partial clone lacks.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut git, 0x0800_0000); // no window
+    let Ok(mut child) = git.spawn() else {
+        return Ok(None);
+    };
+    let (tx, rx) = channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = out.take(MAX_TEXT as u64 + 1).read_to_end(&mut bytes);
+            tx.send(read.is_ok().then_some(bytes)).ok();
+        });
+    }
+    let got = rx.recv_timeout(GIT_TIMEOUT);
+    let whole = |b: &Vec<u8>| b.len() <= MAX_TEXT;
+    let text = got.map(|b| b.filter(whole).and_then(|b| String::from_utf8(b).ok()));
+    // It has ended, or hangs, or writes more than is wanted.
+    let ended = text.is_ok() && matches!(&text, Ok(Some(_)));
+    if !ended {
+        child.kill().ok();
+    }
+    let worked = child.wait().is_ok_and(|s| s.success());
+    text.map(|t| t.filter(|_| worked).map(|t| normalise(&t).0))
+}
+
+impl Ide {
+    pub fn follow_active(&self) -> bool {
+        let agent = self.following.last_agent;
+        let recent = agent.is_some_and(|at| at.elapsed() < LINGER);
+        let running = self.agent.running || recent;
+        self.follow.active(running, self.following.terminal_agent)
+    }
+
+    /// Sends a batch of changes to be looked at. Call it before the open documents are read again.
+    pub fn follow_batch(&mut self, batch: &Changes) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        let active = self.follow_active();
+        let mut paths = batch.paths.clone();
+        if batch.all {
+            paths.extend(self.docs.iter().map(|d| d.path.clone()));
+            paths.extend(self.follow.baselines.iter().map(|b| b.path.clone()));
+        }
+        let now = Instant::now();
+        let looks: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let id = explorer::id_of(path.strip_prefix(&root).ok()?);
+                let own = self.follow.is_own(&path, now);
+                let known = self.follow.knows(&path);
+                if !active && !own && !known {
+                    return None;
+                }
+                let doc = self.docs.iter().find(|d| d.path == path);
+                let held = self.following.held.get(&path);
+                Some(Look {
+                    open: held.or(doc.map(|d| &d.saved)).cloned(),
+                    known,
+                    existed: self.file_list.has(&id),
+                    record: active && !own,
+                    path,
+                })
+            })
+            .collect();
+        if !looks.is_empty() {
+            let wake = self.wake_handle();
+            self.following.send(Job::Read(root, looks), wake);
+        }
+    }
+
+    /// The documents were read again: what was held for this batch has been used.
+    pub fn follow_batch_done(&mut self, batch: &Changes) {
+        let root = self.folder.clone().unwrap_or_default();
+        let waits = |p: &PathBuf| !batch.all && !batch.paths.contains(p) && p.starts_with(&root);
+        self.following.held.retain(|p, _| waits(p));
+    }
+
+    /// Takes in results, and moves what is on screen along. `in_editor`: the keyboard is in the
+    /// middle of the window, which then stays as it is. True if the state changed.
+    pub fn follow_step(&mut self, now: Instant, in_editor: bool) -> bool {
+        let wake = self.wake_handle();
+        let shells = self.terminals.iter().filter_map(|t| t.pid()).collect();
+        self.following.scan(shells, wake.clone());
+        let mut hit = false;
+        while let Some(found) =
+            (self.following.scanner.as_ref()).and_then(|(_, rx)| rx.try_recv().ok())
+        {
+            self.following.terminal_agent = found && !self.following.shells.is_empty();
+            hit = true;
+        }
+        let running = self.agent.running || self.following.terminal_agent;
+        if running || self.following.was_running {
+            self.following.last_agent = Some(now);
+        }
+        self.following.was_running = running;
+        let active = self.follow_active();
+        if active != self.following.was_active {
+            self.following.was_active = active;
+            hit = true;
+            // Tells new files from old ones.
+            if active
+                && self.file_list.stale
+                && let Some(root) = self.folder.clone()
+            {
+                self.file_list.build(root, wake.clone());
+            }
+        }
+
+        let still = in_editor || self.follow.forced == Some(false);
+        if still {
+            self.follow.queue.clear();
+            hit |= self.following.stage.take().is_some();
+        }
+        let shown = self.active_doc().map(|d| d.path.clone());
+        if in_editor && shown == self.following.preview {
+            // The user works in it, so it is a tab like others now.
+            self.following.preview = None;
+        }
+        let over = |s: &Stage| s.until <= now || Some(&s.path) != shown.as_ref();
+        if self.following.stage.as_ref().is_some_and(over) {
+            self.following.stage = None;
+            hit = true;
+        }
+        while let Some(done) =
+            (self.following.worker.as_ref()).and_then(|(_, rx)| rx.try_recv().ok())
+        {
+            hit = true;
+            match done {
+                Done::Read(seen) => self.record(seen),
+                Done::Stage(diff, change) => {
+                    if !still && self.follow_may_show() {
+                        self.show_change(diff, &change, now);
+                    }
+                }
+                Done::Marks(marks, change) => {
+                    if self.following.marked.as_ref() == Some(&change) {
+                        self.following.marks = marks;
+                    }
+                }
+                Done::Review(diff, change) => {
+                    if self.following.reviewed.as_ref() == Some(&change) {
+                        self.following.review = DiffState::from_prepared(diff);
+                    }
+                }
+            }
+        }
+        if still {
+            self.follow.queue.clear();
+        } else if self.follow_may_show()
+            && let Some(change) = self.follow.next(now)
+        {
+            self.follow_diff(For::Stage, change);
+        }
+
+        let wanted = self.active_doc().and_then(|d| self.follow.change(&d.path));
+        if wanted != self.following.marked.as_ref() {
+            let wanted = wanted.cloned();
+            self.following.marked = wanted.clone();
+            self.following.marks.clear();
+            if let Some(change) = wanted {
+                self.follow_diff(For::Marks, change);
+            }
+        }
+        let open = matches!(self.overlay, Overlay::Changes);
+        let selected = self.following.selected.as_deref().filter(|_| open);
+        let wanted = selected.and_then(|p| self.follow.change(p));
+        if wanted != self.following.reviewed.as_ref() {
+            let wanted = wanted.cloned();
+            self.following.reviewed = wanted.clone();
+            self.following.review = DiffState::default();
+            hit = true;
+            if let Some(change) = wanted {
+                self.follow_diff(For::Review, change);
+            }
+        }
+        hit
+    }
+
+    /// Not under a dialog or menu: it may be about the tab in front.
+    fn follow_may_show(&self) -> bool {
+        matches!(self.overlay, Overlay::None) && self.menu.is_none()
+    }
+
+    /// When `follow_step` has something to do though nothing happened.
+    fn follow_deadline(&self, now: Instant) -> Option<Instant> {
+        let stage = self.following.stage.as_ref().map(|s| s.until);
+        let next = self.follow.next_at().filter(|_| self.follow_may_show());
+        let linger = self.following.last_agent.map(|at| at + LINGER);
+        let linger = linger.filter(|at| *at > now && self.following.was_active);
+        [stage, next, linger].into_iter().flatten().min()
+    }
+
+    fn follow_diff(&mut self, what: For, change: Change) {
+        let (id, wake) = (self.tab_id(&change.path), self.wake_handle());
+        self.following.send(Job::Diff(what, id, change), wake);
+    }
+
+    fn record(&mut self, seen: Vec<Seen>) {
+        for Seen {
+            look,
+            git,
+            after,
+            gone,
+            ..
+        } in seen
+        {
+            if !look.record {
+                if gone {
+                    self.follow.forget(&look.path);
+                } else {
+                    self.follow.learn(&look.path, &after, true);
+                }
+                continue;
+            }
+            let git = || git.clone();
+            let open = look.open.as_deref();
+            if self.follow.on_disk_change(&look.path, open, &git, after) {
+                let existed = look.existed != Some(false);
+                self.follow.note(&look.path, existed, gone);
+            }
+        }
+    }
+
+    /// Brings the file to the front under its diff. The keyboard stays where it is.
+    fn show_change(&mut self, diff: PreparedDiff, change: &Change, now: Instant) {
+        let i = match self.docs.iter().position(|d| d.path == change.path) {
+            // The text in it is the user's.
+            Some(i) if self.docs[i].dirty() => return,
+            Some(i) => i,
+            None => {
+                let Ok(Opened::Doc(doc)) = Doc::open(&change.path) else {
+                    return;
+                };
+                let preview = self.following.preview.replace(change.path.clone());
+                let old = |d: &Doc| Some(&d.path) == preview.as_ref() && !d.dirty();
+                if let Some(i) = self.docs.iter().position(old) {
+                    self.docs[i] = doc;
+                    i
+                } else {
+                    self.docs.push(doc);
+                    self.docs.len() - 1
+                }
+            }
+        };
+        // An editor that mounts with this set would take the keyboard.
+        for doc in &mut self.docs {
+            doc.text.focused = false;
+        }
+        self.active = Some(i);
+        self.following.shown += 1;
+        self.following.diff = DiffState::from_prepared(diff);
+        self.following.stage = Some(Stage {
+            path: change.path.clone(),
+            until: now + SETTLE,
+            line: first_changed_line(&change.before, &change.after),
+            number: self.following.shown,
+        });
+        self.effects.push(Effect::ShowFollowed);
+    }
+
+    /// Turns follow mode on or off by hand, or back to by itself if that comes to the same.
+    pub fn toggle_follow(&mut self) {
+        let on = !self.follow_active();
+        self.follow.forced = None;
+        if self.follow_active() != on {
+            self.follow.forced = Some(on);
+        }
+    }
+
+    pub fn show_changes(&mut self) {
+        let shown = |p: &PathBuf| self.follow.change(p).is_some();
+        if !self.following.selected.as_ref().is_some_and(shown) {
+            self.following.selected = self.follow.session().last().map(|c| c.path.clone());
+        }
+        self.overlay = Overlay::Changes;
+    }
+
+    /// Asks before `target`, a file in the session, gets its earlier text back.
+    pub fn ask_revert_change(&mut self) {
+        let Some(path) = self.target.take() else {
+            return;
+        };
+        self.overlay = Overlay::None;
+        let origin = match self.revertible(&path) {
+            Ok((origin, _)) => origin,
+            Err(e) => return self.notice = Some(e),
+        };
+        let file = name(&path);
+        let message = match origin {
+            Origin::New => {
+                format!("{file} was not there before. Move it to the recycle bin?")
+            }
+            Origin::Git => format!(
+                "Put {file} back to the last commit? Edits made after that commit are lost, also those from before the agent."
+            ),
+            _ => format!("Put {file} back to what it held before the agent changed it?"),
+        };
+        self.overlay = Overlay::Confirm(Confirm {
+            message,
+            buttons: vec![
+                ("Revert", "openide.follow.confirmRevert"),
+                ("Cancel", "openide.confirm.cancel"),
+            ],
+            // Not the editor while an agent is used: the keyboard there stops following.
+            focus: if self.panel_open {
+                terminal_view::VIEW
+            } else if self.right.is_open() {
+                "agent/input"
+            } else {
+                "editor/code"
+            },
+        });
+        self.target = Some(path);
+    }
+
+    /// Where the earlier text comes from and the file as it is, or why it cannot be undone.
+    fn revertible(&self, path: &Path) -> Result<(Origin, Option<Doc>), String> {
+        let file = name(path);
+        let change = self.follow.change(path);
+        let change = change.ok_or(format!("{file} is not in the list of changes."))?;
+        if change.origin == Origin::Unknown {
+            return Err(format!(
+                "Can't revert {file}: what it held before is not known."
+            ));
+        }
+        let root = self.folder.as_deref().ok_or("No folder is open.")?;
+        // A link on the way there would make it another file.
+        let place = Workspace::new(root)
+            .map_err(|e| e.to_string())
+            .and_then(|ws| ws.resolve_new(&path.to_string_lossy()));
+        if !place.is_ok_and(|p| p == path) {
+            return Err(format!("Can't revert {file}: it leads out of its place."));
+        }
+        if self.docs.iter().any(|d| d.path == path && d.dirty()) {
+            return Err(format!("Can't revert {file}: it has unsaved changes."));
+        }
+        let now = match Doc::open(path) {
+            Ok(Opened::Doc(doc)) if !change.gone && doc.saved == change.after => Some(doc),
+            Err(e) if change.gone && e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => {
+                return Err(format!(
+                    "Can't revert {file}: it changed again since. Look at it first."
+                ));
+            }
+        };
+        Ok((change.origin, now))
+    }
+
+    pub fn revert_change(&mut self) {
+        let Some(path) = self.target.take() else {
+            return;
+        };
+        let (origin, now) = match self.revertible(&path) {
+            Ok(found) => found,
+            Err(e) => return self.notice = Some(e),
+        };
+        if origin == Origin::New {
+            return self.effects.push(Effect::Trash(path));
+        }
+        let Some(before) = self.follow.revert_text(&path).map(str::to_owned) else {
+            return;
+        };
+        let written = match now {
+            Some(mut doc) => {
+                doc.text.replace_text_recorded(before.as_str());
+                doc.save()
+            }
+            None => put_back(&path, &before),
+        };
+        match written {
+            Ok(()) => {
+                self.follow.forget(&path);
+                self.follow.learn(&path, &before, true);
+                self.following.leave();
+                self.reload_clean_docs();
+            }
+            Err(e) => self.notice = Some(format!("Could not revert {}: {e}", name(&path))),
+        }
+    }
+
+    /// How many files changed, for the status bar.
+    pub fn followed_files(&self) -> usize {
+        self.follow.session().len()
+    }
+
+    /// The file with unsaved text that an agent changed below it.
+    pub fn follow_conflict(&self) -> Option<String> {
+        let changed = |d: &&Doc| {
+            let on_disk = self.follow.baselines.iter().find(|b| b.path == d.path);
+            d.dirty() && on_disk.is_some_and(|b| b.text != d.saved)
+        };
+        let doc = self.docs.iter().find(changed)?;
+        Some(format!("{} changed on disk", name(&doc.path)))
+    }
+}
+
+/// Writes a file that was deleted, but never over one that came back.
+// shortcut: with `\n` line ends; keep the ending in `Baseline` if projects with CRLF need it.
+fn put_back(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    std::io::Write::write_all(&mut fs::File::create_new(path)?, text.as_bytes())
+}
+
+/// Runs in the window's `poll`, after what other threads sent was taken in.
+pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    let stage = |s: &Ide| s.following.stage.as_ref().map(|x| x.number);
+    let before = stage(s);
+    let hit = s.follow_step(now, tx.focus_within("editor/pane"));
+    if stage(s) != before {
+        // Else Rune shows at once what no input caused.
+        tx.animated();
+    }
+    match s.follow_deadline(now) {
+        Some(at) => tx.wake_after_key(WAKE, at.saturating_duration_since(now)),
+        None => tx.cancel_wake(WAKE),
+    }
+    hit
+}
+
+/// The diff over the editor of `path`, while it shows. Rune fades it in, and out again as it goes.
+pub fn diff_view(s: &Ide, path: &Path, k: &Kit) -> Option<El> {
+    let stage = s.following.stage_for(path)?;
+    let diff = DiffView::new(
+        |s: &Ide| &s.following.diff,
+        |s: &mut Ide| &mut s.following.diff,
+    )
+    .key("follow/diff")
+    .scroll_bar(true)
+    .build(s, k);
+    let cover = col()
+        .key(format!("follow/stage/{}", stage.number))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(k.c.bg_base)
+        .transition(Transition::opacity())
+        .child(diff);
+    Some(cover)
+}
+
+/// The bars beside the changed lines, and an invisible mark on the first line to scroll to.
+pub fn editor_marks(s: &Ide, doc: &Doc, k: &Kit) -> (Vec<GutterLineFill>, Option<TextHighlight>) {
+    let marked = s.following.marked.as_ref();
+    let fits = marked.is_some_and(|c| c.path == doc.path && c.after == doc.text.text);
+    let last = doc.text.text.matches('\n').count();
+    let bars = s
+        .following
+        .marks
+        .iter()
+        .filter(|_| fits)
+        .map(|(lines, kind)| {
+            let color = match kind {
+                Kind::Added => k.role_color(TextRole::Added),
+                Kind::Changed => k.c.info.icon,
+                Kind::Removed => k.role_color(TextRole::Removed),
+            };
+            GutterLineFill::new(lines.start.min(last), (lines.end - 1).min(last))
+                .left_bar(3.0, color)
+        });
+    let first = s.following.stage_for(&doc.path).map(|stage| {
+        let mut lines = doc.text.text.split_inclusive('\n');
+        let start = lines.by_ref().take(stage.line).map(str::len).sum();
+        let len = lines.next().map_or(0, str::len);
+        k.find_highlight(start..start + len, false).key(FIRST_LINE)
+    });
+    (bars.collect(), first)
+}
+
+/// Follow mode's part of the status bar.
+pub fn status(s: &Ide, k: &Kit) -> Vec<El> {
+    let mut items = Vec::new();
+    if let Some(conflict) = s.follow_conflict() {
+        items.push(crate::status::item("conflict", conflict, k));
+    }
+    let n = s.followed_files();
+    if n > 0 {
+        let label = format!("{n} {} changed", if n == 1 { "file" } else { "files" });
+        items.push(
+            Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut Ide, tx: &mut Tx| {
+                    run_command(s, "openide.follow.showChanges", tx)
+                })
+                .build(k)
+                .key("status/changes"),
+        );
+    }
+    items.push(
+        Switch::new(s.follow_active())
+            .label("Follow")
+            .control_size(ControlSize::Small)
+            .key("status/follow")
+            .on_toggle_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.follow.toggle", tx))
+            .build(k),
+    );
+    items
+}
+
+/// The list of changes, in a dialog.
+pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
+    if !matches!(s.overlay, Overlay::Changes) {
+        return;
+    }
+    let selected = s.following.selected.as_ref();
+    let rows = s.follow.session().iter().rev().map(|c| {
+        let (id, path, target) = (s.tab_id(&c.path), c.path.clone(), c.path.clone());
+        let what = match (c.gone, c.origin) {
+            (true, _) => "Deleted",
+            (_, Origin::New) => "New",
+            _ => "Changed",
+        };
+        let revert = Button::new("Revert")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut Ide, tx: &mut Tx| {
+                s.target = Some(target.clone());
+                run_command(s, "openide.follow.revert", tx)
+            })
+            .build(k)
+            .key(format!("follow/revert/{id}"));
+        ListRow::new(&id)
+            .key(format!("follow/change/{id}"))
+            .description(what)
+            .control_size(ControlSize::Small)
+            .selected(selected == Some(&c.path))
+            .trailing_accessory(revert)
+            .on_press(move |s: &mut Ide| s.following.selected = Some(path.clone()))
+            .build(k)
+    });
+    let list = col()
+        .key("follow/list")
+        .w(300.0)
+        .h_full()
+        .gap(2.0)
+        .scroll(rune::ScrollSpec::default())
+        .children(rows);
+    let body = if s.follow.session().is_empty() {
+        let none = text("No agent has changed a file yet.");
+        row().child(none.font(k.ty.ui).color(k.c.text_muted))
+    } else {
+        let diff = DiffView::new(
+            |s: &Ide| &s.following.review,
+            |s: &mut Ide| &mut s.following.review,
+        )
+        .key("follow/review")
+        .scroll_bar(true)
+        .build(s, k);
+        let diff = col().grow(1.0).min_w(0.0).h_full().child(diff);
+        row().gap(16.0).child(list).child(diff)
+    };
+    let clear = Button::new("Clear List")
+        .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.follow.clearChanges", tx));
+    Dialog::new("follow/changes", "Changes")
+        .width(960.0)
+        .height(600.0)
+        .body_padded(true)
+        .body_scrollable(false)
+        .open(true)
+        .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.follow.closeChanges", tx))
+        .child(body.w_full().grow(1.0).min_h(0.0))
+        .footer(clear.build(k).key("follow/clear"))
+        .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn none() -> Option<String> {
+        None
+    }
+
+    fn at(p: &str) -> PathBuf {
+        PathBuf::from(p)
+    }
+
+    impl Follow {
+        fn disk(&mut self, path: &str, open: Option<&str>, after: &str) -> bool {
+            self.on_disk_change(&at(path), open, &none, after.to_owned())
+        }
+    }
+
+    #[test]
+    fn active_rules() {
+        let mut f = Follow::default();
+        assert!(!f.active(false, false));
+        assert!(f.active(true, false) && f.active(false, true));
+        f.forced = Some(false);
+        assert!(!f.active(true, true));
+        f.forced = Some(true);
+        assert!(f.active(false, false));
+    }
+
+    #[test]
+    fn before_prefers_open_text_then_baseline_then_git() {
+        let git = || Some("git".to_owned());
+        let before = |f: &Follow| (f.session()[0].before.clone(), f.session()[0].origin);
+        let mut f = Follow::default();
+        f.learn(&at("a"), "seen", true);
+        assert!(f.on_disk_change(&at("a"), Some("open"), &git, "new".into()));
+        assert_eq!(before(&f), ("open".into(), Origin::Known));
+        let mut f = Follow::default();
+        f.learn(&at("a"), "seen", true);
+        assert!(f.on_disk_change(&at("a"), None, &git, "new".into()));
+        assert_eq!(before(&f), ("seen".into(), Origin::Known));
+        let mut f = Follow::default();
+        assert!(f.on_disk_change(&at("a"), None, &git, "new".into()));
+        assert_eq!(before(&f), ("git".into(), Origin::Git));
+        let mut f = Follow::default();
+        assert!(f.on_disk_change(&at("a"), None, &none, "new".into()));
+        assert_eq!(before(&f), (String::new(), Origin::New));
+    }
+
+    #[test]
+    fn no_change_is_ignored() {
+        let mut f = Follow::default();
+        assert!(!f.disk("a", Some("x"), "x"));
+        assert!(f.session().is_empty() && f.next(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn second_change_diffs_against_first_after() {
+        let mut f = Follow::default();
+        assert!(f.disk("a", Some("A"), "B"));
+        assert!(f.disk("a", None, "C"));
+        let shown = f.next(Instant::now()).unwrap();
+        assert_eq!((&*shown.before, &*shown.after), ("B", "C"));
+        assert_eq!(f.session().len(), 1);
+        assert_eq!(
+            (&*f.session()[0].before, &*f.session()[0].after),
+            ("A", "C")
+        );
+        assert_eq!(f.revert_text(&at("a")), Some("A"));
+        // The same news twice, as when the text was read before the second event came.
+        assert!(!f.disk("a", Some("B"), "C"));
+        // Back to the start: nothing is left to review.
+        assert!(f.disk("a", None, "A"));
+        assert!(f.session().is_empty());
+    }
+
+    #[test]
+    fn next_is_rate_limited() {
+        let mut f = Follow::default();
+        f.disk("a", None, "1");
+        f.disk("b", None, "2");
+        let t = Instant::now();
+        assert_eq!(f.next(t).unwrap().path, at("a"));
+        assert!(f.next(t + Duration::from_millis(100)).is_none());
+        assert_eq!(f.next(t + MIN_SHOW).unwrap().path, at("b"));
+    }
+
+    #[test]
+    fn burst_collapses() {
+        let mut f = Follow::default();
+        for i in 0..8 {
+            f.disk(&format!("f{i}"), None, "x");
+        }
+        let t = Instant::now();
+        assert_eq!(f.next(t).unwrap().path, at("f7"));
+        assert!(f.next(t + MIN_SHOW).is_none());
+        assert_eq!(f.session().len(), 8);
+    }
+
+    #[test]
+    fn first_changed_line_cases() {
+        for (before, after, line) in [
+            ("a\nb\nc", "a\nb\nc", 0),
+            ("a\nb\nc", "a\nX\nc", 1),
+            ("a", "a\nb", 1),
+            ("", "a\nb", 0),
+        ] {
+            assert_eq!(
+                first_changed_line(before, after),
+                line,
+                "{before:?} {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_users_own_save_is_no_change_and_is_never_reverted() {
+        let mut f = Follow::default();
+        f.disk("a", Some("A"), "agent");
+        f.learn(&at("a"), "mine", true);
+        assert!(!f.disk("a", Some("agent"), "mine"));
+        // The agent goes on from there: going back must not lose what the user wrote.
+        assert!(f.disk("a", None, "agent 2"));
+        assert_eq!(f.revert_text(&at("a")), Some("mine"));
+    }
+
+    #[test]
+    fn what_is_kept_is_bounded() {
+        let mut f = Follow::default();
+        for i in 0..MAX_SESSION + 10 {
+            f.disk(&format!("f{i}"), None, "x");
+        }
+        assert_eq!(f.session().len(), MAX_SESSION);
+        assert_eq!(f.session()[0].path, at("f10"));
+        assert!(f.baselines.len() <= MAX_BASELINES);
+        let big = "x".repeat(MAX_TEXT);
+        for i in 0..MAX_BYTES / MAX_TEXT + 5 {
+            f.disk(&format!("g{i}"), None, &big);
+        }
+        let held: usize = f.session.iter().map(Change::bytes).sum();
+        let base: usize = f.baselines.iter().map(|b| b.text.len()).sum();
+        assert!(held <= MAX_BYTES && base <= MAX_BYTES);
+        f.learn(&at("g0"), &"x".repeat(MAX_TEXT + 1), true);
+        assert!(!f.knows(&at("g0")));
+    }
+
+    #[test]
+    fn marks_name_the_changed_lines() {
+        let got = marks("a\nb\nc\nd\ne\n", "a\nX\nc\nd\nnew\ne\n");
+        assert_eq!(got, [(1..2, Kind::Changed), (4..5, Kind::Added)]);
+        assert_eq!(marks("a\nb\nc\n", "a\nc\n"), [(1..2, Kind::Removed)]);
+        assert_eq!(marks("a\nb", "a"), [(0..1, Kind::Changed)]);
+        assert!(marks("a", "a").is_empty());
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        ide: Ide,
+    }
+
+    impl Fixture {
+        /// A folder with these files, and follow mode on.
+        fn new(files: &[&str]) -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("work");
+            fs::create_dir(&work).unwrap();
+            for f in files {
+                fs::write(work.join(f), "one\ntwo\n").unwrap();
+            }
+            Fixture::open(dir, &work)
+        }
+
+        fn open(dir: tempfile::TempDir, work: &Path) -> Fixture {
+            let mut ide = Ide::new(dir.path().join("cfg/config.json"));
+            ide.open_folder(work.to_owned());
+            ide.follow.forced = Some(true);
+            let root = ide.folder.clone().unwrap();
+            let mut f = Fixture {
+                _dir: dir,
+                root,
+                ide,
+            };
+            f.until(false, |s| s.file_list.has("").is_some());
+            f
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            fs::write(self.root.join(file), text).unwrap();
+        }
+
+        fn run(&mut self, id: &str) {
+            assert!(crate::commands::Commands::run(&mut self.ide, id));
+        }
+
+        /// Runs the app's polls until `done`.
+        fn until(&mut self, in_editor: bool, done: impl Fn(&Ide) -> bool) {
+            let start = Instant::now();
+            while !done(&self.ide) {
+                assert!(start.elapsed().as_secs() < 10, "it did not happen");
+                crate::app::poll(&mut self.ide);
+                self.ide.follow_step(Instant::now(), in_editor);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Runs until a change to a file made after everything before it has been taken in.
+        fn sync(&mut self, in_editor: bool) {
+            self.write("sync.txt", &format!("{:?}", Instant::now()));
+            let path = self.root.join("sync.txt");
+            let text = fs::read_to_string(&path).unwrap();
+            self.until(in_editor, |s| {
+                s.follow.change(&path).is_some_and(|c| c.after == text)
+            });
+            self.ide.follow.session.retain(|c| c.path != path);
+        }
+
+        fn listed(&self) -> Vec<String> {
+            let ids = self.ide.follow.session().iter();
+            ids.map(|c| self.ide.tab_id(&c.path)).collect()
+        }
+
+        fn tabs(&self) -> Vec<String> {
+            self.ide.docs.iter().map(|d| name(&d.path)).collect()
+        }
+
+        fn revert(&mut self, file: &str) {
+            self.ide.notice = None;
+            self.ide.target = Some(self.root.join(file));
+            self.run("openide.follow.revert");
+        }
+
+        fn confirm(&mut self) {
+            assert!(matches!(self.ide.overlay, Overlay::Confirm(_)));
+            self.ide.overlay = Overlay::None;
+            self.run("openide.follow.confirmRevert");
+        }
+
+        fn refused(&mut self, why: &str) {
+            assert!(matches!(self.ide.overlay, Overlay::None));
+            let notice = self.ide.notice.take().unwrap();
+            assert!(notice.contains(why), "{notice}");
+        }
+    }
+
+    fn showing(file: &'static str) -> impl Fn(&Ide) -> bool {
+        move |s| {
+            s.following
+                .stage
+                .as_ref()
+                .is_some_and(|x| name(&x.path) == file)
+        }
+    }
+
+    #[test]
+    fn an_edit_comes_up_as_a_diff_and_settles_into_marks() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.open_file(&f.root.join("b.txt"));
+        f.ide.docs[0].text.focused = true; // as if it had been left behind
+        f.write("a.txt", "one\nTWO\n");
+        f.until(false, showing("a.txt"));
+        assert_eq!(f.tabs(), ["b.txt", "a.txt"]);
+        assert_eq!(f.ide.active, Some(1));
+        assert!(f.ide.docs.iter().all(|d| !d.text.focused));
+        // Nothing here moves the keyboard.
+        assert_eq!(f.ide.effects, [Effect::ShowFollowed]);
+        let stage = f.ide.following.stage.as_ref().unwrap();
+        // The folder is no repository: nothing is known of the text before, so all is new.
+        let (until, line) = (stage.until, stage.line);
+        assert_eq!(line, 0);
+        f.ide.follow_step(until - Duration::from_millis(1), false);
+        assert!(f.ide.following.stage.is_some());
+        assert!(f.ide.follow_step(until, false));
+        assert!(f.ide.following.stage.is_none());
+
+        f.write("a.txt", "one\nTWO\nthree\n");
+        f.until(false, showing("a.txt"));
+        assert_eq!(f.ide.following.stage.as_ref().unwrap().line, 2);
+        // The same file again while its diff shows.
+        let first = f.ide.following.shown;
+        f.write("a.txt", "one\nTWO\nthree\nfour\n");
+        f.until(false, |s| s.following.shown > first);
+        assert_eq!(f.ide.following.stage.as_ref().unwrap().line, 3);
+        f.until(false, |s| !s.following.marks.is_empty());
+        assert_eq!(f.tabs(), ["b.txt", "a.txt"]);
+        assert_eq!(f.listed(), ["a.txt"]);
+    }
+
+    #[test]
+    fn off_it_is_a_plain_reload() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.follow.forced = None;
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("a.txt", "new\n");
+        f.until(false, |s| s.docs[0].text.text == "new\n");
+        assert!(f.ide.following.worker.is_none() && f.listed().is_empty());
+    }
+
+    #[test]
+    fn an_open_file_diffs_against_its_text_even_if_read_again_first() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("a.txt", "one\n2\n");
+        // What the built-in agent does when a tool ended, before the watcher's news.
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[0].text.text, "one\n2\n");
+        f.until(false, showing("a.txt"));
+        let change = &f.ide.follow.session()[0];
+        assert_eq!(
+            (&*change.before, change.origin),
+            ("one\ntwo\n", Origin::Known)
+        );
+        assert!(f.ide.following.held.is_empty());
+        assert_eq!(f.ide.following.preview, None);
+    }
+
+    #[test]
+    fn the_tab_with_the_keyboard_is_not_covered() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("b.txt", "b\n");
+        f.write("a.txt", "one\nnew\n");
+        f.until(true, |s| s.follow.session().len() == 2);
+        f.until(true, |s| !s.following.marks.is_empty());
+        assert!(f.ide.following.stage.is_none());
+        assert_eq!(
+            (f.tabs(), f.ide.active),
+            (vec!["a.txt".to_owned()], Some(0))
+        );
+        // Going elsewhere does not bring up what was passed over.
+        f.sync(false);
+        assert!(!showing("b.txt")(&f.ide));
+        // The user goes back into the editor while a diff is on it.
+        f.until(false, showing("sync.txt"));
+        f.ide.follow_step(Instant::now(), true);
+        assert!(f.ide.following.stage.is_none() && f.ide.following.preview.is_none());
+    }
+
+    #[test]
+    fn unsaved_text_is_neither_covered_nor_replaced() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.ide.docs[0].text.insert("mine ");
+        f.write("a.txt", "agent\n");
+        f.sync(false);
+        assert_eq!(f.listed(), ["a.txt"]);
+        assert_eq!(f.ide.docs[0].text.text, "mine one\ntwo\n");
+        assert!(f.ide.docs[0].changed_on_disk() && !showing("a.txt")(&f.ide));
+        assert_eq!(f.ide.follow_conflict().unwrap(), "a.txt changed on disk");
+        f.revert("a.txt");
+        f.refused("unsaved");
+        assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "agent\n");
+    }
+
+    #[test]
+    fn the_apps_own_writes_are_not_followed() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.ide.docs[0].text.insert("mine ");
+        f.run("workbench.action.files.save");
+        f.ide.docs[0].text.insert("more ");
+        f.ide.rename("b.txt", "c.txt");
+        f.sync(false);
+        assert!(f.listed().is_empty(), "{:?}", f.listed());
+        assert!(f.ide.follow_conflict().is_none());
+        assert!(f.ide.follow.knows(&f.root.join("c.txt")));
+    }
+
+    #[test]
+    fn one_preview_tab_is_used_again_until_the_user_works_in_it() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        f.write("a.txt", "x\n");
+        f.until(false, showing("a.txt"));
+        f.write("b.txt", "x\n");
+        f.until(false, showing("b.txt"));
+        assert_eq!(f.tabs(), ["b.txt"]);
+        f.ide.follow_step(Instant::now(), true);
+        f.write("c.txt", "x\n");
+        f.until(false, showing("c.txt"));
+        assert_eq!(f.tabs(), ["b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn many_files_at_once_show_one() {
+        let mut f = Fixture::new(&[]);
+        for i in 0..50 {
+            f.write(&format!("f{i}.txt"), "x");
+        }
+        f.until(false, |s| s.follow.session().len() == 50);
+        f.until(false, |s| s.following.stage.is_some());
+        assert!(f.ide.follow.queue.is_empty());
+        assert_eq!(f.tabs().len(), 1);
+    }
+
+    #[test]
+    fn what_is_not_text_or_is_ignored_is_left_out() {
+        let mut f = Fixture::new(&["a.txt"]);
+        // The rules of a `.gitignore` count in a repository.
+        fs::create_dir_all(f.root.join(".git")).unwrap();
+        fs::create_dir_all(f.root.join("out/deep")).unwrap();
+        f.write(".gitignore", "out/\n*.log\n");
+        f.write("out/deep/x.txt", "x");
+        f.write("x.log", "x");
+        f.write(".git/config", "x");
+        fs::write(f.root.join("bin"), b"a\0b").unwrap();
+        f.write("big.txt", &"x".repeat(MAX_TEXT + 1));
+        f.sync(false);
+        assert_eq!(f.listed(), [".gitignore"]);
+        fs::remove_dir_all(f.root.join("out")).unwrap();
+        f.sync(false);
+        assert_eq!(f.listed(), [".gitignore"]);
+    }
+
+    #[test]
+    fn turning_it_off_or_opening_a_folder_ends_the_diff() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.write("a.txt", "x\n");
+        f.until(false, showing("a.txt"));
+        f.run("openide.follow.toggle");
+        // Off by itself, so no need to force it.
+        assert_eq!((f.ide.follow.forced, f.ide.follow_active()), (None, false));
+        f.ide.agent.running = true;
+        f.ide.follow_step(Instant::now(), false);
+        assert!(f.ide.follow_active());
+        f.run("openide.follow.toggle");
+        assert_eq!(f.ide.follow.forced, Some(false));
+        f.ide.follow_step(Instant::now(), false);
+        assert!(f.ide.following.stage.is_none() && !f.ide.follow_active());
+
+        f.run("openide.follow.toggle");
+        assert_eq!(f.ide.follow.forced, None);
+        f.write("a.txt", "y\n");
+        f.until(false, showing("a.txt"));
+        let other = f._dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        f.ide.open_folder(other);
+        assert!(f.ide.following.stage.is_none() && f.listed().is_empty());
+        f.ide.follow_step(Instant::now(), false);
+        assert_eq!(f.tabs(), ["a.txt"]);
+    }
+
+    #[test]
+    fn it_stays_on_for_a_moment_after_the_agent_ended() {
+        let mut f = Fixture::new(&[]);
+        f.ide.follow.forced = None;
+        f.ide.agent.running = true;
+        let now = Instant::now();
+        f.ide.follow_step(now, false);
+        f.ide.agent.running = false;
+        f.ide.follow_step(now, false);
+        assert!(f.ide.follow_active());
+        assert_eq!(f.ide.follow_deadline(now), Some(now + LINGER));
+        f.ide.following.last_agent = now.checked_sub(LINGER);
+        f.ide.follow_step(now, false);
+        assert!(!f.ide.follow_active());
+    }
+
+    #[test]
+    fn a_dialog_holds_changes_back() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.overlay = Overlay::Settings;
+        f.write("a.txt", "x\n");
+        f.until(false, |s| !s.follow.session().is_empty());
+        f.ide.follow_step(Instant::now() + SETTLE, false);
+        assert!(f.ide.docs.is_empty() && !f.ide.follow.queue.is_empty());
+        f.ide.overlay = Overlay::None;
+        f.until(false, showing("a.txt"));
+    }
+
+    #[test]
+    fn revert_puts_the_text_back_and_open_tabs_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let mut f = Fixture::open(dir, &work);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("a.txt", "one\r\nagent\r\n");
+        f.until(false, showing("a.txt"));
+        f.revert("a.txt");
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"one\r\nagent\r\n");
+        f.confirm();
+        assert_eq!(f.ide.notice, None);
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+        let doc = f.ide.active_doc().unwrap();
+        assert_eq!(doc.text.text, "one\ntwo\n");
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+        assert!(f.listed().is_empty() && f.ide.following.stage.is_none());
+        f.sync(false);
+        assert!(f.listed().is_empty(), "the revert was followed");
+    }
+
+    #[test]
+    fn revert_refuses_what_changed_since() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("a.txt", "agent\n");
+        f.until(false, showing("a.txt"));
+        f.write("a.txt", "later\n");
+        f.revert("a.txt");
+        f.refused("changed again");
+        f.write("a.txt", "agent\n");
+        f.revert("a.txt");
+        // Between the question and the answer.
+        f.write("a.txt", "later\n");
+        f.confirm();
+        f.refused("changed again");
+        assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "later\n");
+        f.revert("../work/other.txt");
+        f.refused("not in the list");
+    }
+
+    #[test]
+    fn new_deleted_and_unknown_files_revert_each_in_their_way() {
+        let mut f = Fixture::new(&["old.txt", "gone.txt"]);
+        f.ide.open_file(&f.root.join("gone.txt"));
+        f.write("new.txt", "x\n");
+        f.write("old.txt", "x\n");
+        fs::remove_file(f.root.join("gone.txt")).unwrap();
+        f.until(false, |s| s.follow.session().len() == 3);
+        // Nobody knows what was in it, so nothing may pretend to bring that back.
+        f.revert("old.txt");
+        f.refused("not known");
+
+        f.revert("new.txt");
+        f.ide.effects.clear();
+        f.confirm();
+        assert_eq!(f.ide.effects, [Effect::Trash(f.root.join("new.txt"))]);
+        // What the effect and the recycle bin do.
+        f.ide.follow.own(&f.root.join("new.txt"));
+        fs::remove_file(f.root.join("new.txt")).unwrap();
+        f.ide.trashed(&f.root.join("new.txt"));
+
+        f.revert("gone.txt");
+        f.confirm();
+        let back = fs::read_to_string(f.root.join("gone.txt")).unwrap();
+        assert_eq!(back, "one\ntwo\n");
+        f.sync(false);
+        assert_eq!(f.listed(), ["old.txt"]);
+    }
+
+    #[test]
+    fn a_closed_file_diffs_against_the_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        // The folder opened may be deep in the repository.
+        let work = dir.path().join("repo/sub");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "one\ntwo\n").unwrap();
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=none"])
+                .args(args)
+                .current_dir(&work)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            assert!(done.unwrap().success(), "{args:?}");
+        };
+        git(&["init"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "one"]);
+        let mut f = Fixture::open(dir, &work);
+        f.write("a.txt", "one\nTWO\n");
+        f.until(false, showing("a.txt"));
+        let change = &f.ide.follow.session()[0];
+        assert_eq!(
+            (&*change.before, change.origin),
+            ("one\ntwo\n", Origin::Git)
+        );
+        assert_eq!(f.ide.following.stage.as_ref().unwrap().line, 1);
+        f.revert("a.txt");
+        let Overlay::Confirm(c) = &f.ide.overlay else {
+            panic!("no question")
+        };
+        assert!(c.message.contains("last commit"));
+    }
+}

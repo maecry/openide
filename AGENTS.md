@@ -175,3 +175,14 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   without one Rune uses the window's root and says so on stderr. Buttons take Space, not Enter.
 - Text for an editor the app draws itself: typing comes as `Key::Text` in `on_key`, composed text only through `App::on_ime` and `.ime_cursor()`.
 - `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.
+
+## Follow mode
+- `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
+  open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, true)` after a write
+  (`Ide::write` does), `follow.own(path)` for a rename or deletion. Else it shows as an agent's change.
+- It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane` or an overlay is open.
+- A change that no input caused (made in `poll`) mounts and unmounts **at once**, whatever its `.transition(..)`: call `tx.animated()` there.
+- `poll` does not run in an idle window. For a deadline: `tx.wake_after_key(WakeKey::new(n), duration)`, which replaces the one before it.
+- Diffs of large texts off the UI thread: `PreparedDiff::new(vec![FileDiff::from_texts(..)])` is `Send`; `DiffState::from_prepared(..)` takes it.
+- Bars beside lines: `CodeEditor::gutter_line_fills([GutterLineFill::new(first, last).left_bar(3.0, color)])`, lines from 0.
+- To see a motion: `--start 3.2 --frames 80 --fps 25 --out <dir>` instead of `--at`, one PNG each. A copy of `ping.exe` named `claude.exe` stands in for an agent.

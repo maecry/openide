@@ -6,7 +6,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, run_command};
-use crate::find;
+use crate::{find, follow};
 
 /// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
@@ -30,10 +30,13 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
     let body = match s.active_doc() {
         Some(doc) => {
             let path = doc.path.clone();
+            let (bars, first) = follow::editor_marks(s, doc, k);
+            marks.extend(first);
             // Keyed by file, so that one file's scroll position is not used for another.
             col()
                 .key(format!("editor/doc/{}", s.tab_id(&doc.path)))
                 .w_full()
+                .h_full()
                 .child(
                     CodeEditor::new(&doc.text)
                         .key("editor/code")
@@ -43,6 +46,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                         .scroll_bar(true)
                         .reveal_caret_on_focus(true)
                         .text_highlights(marks)
+                        .gutter_line_fills(bars)
                         .height(height.unwrap_or(400.0))
                         .on_edit_opt(move |s: &mut Ide| {
                             s.docs
@@ -52,6 +56,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                         })
                         .build(k),
                 )
+                .children(follow::diff_view(s, &doc.path, k))
         }
         None if s.folder.is_none() => {
             let id = "workbench.action.files.openFolder";

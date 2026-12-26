@@ -92,8 +92,11 @@ impl Ide {
 
     /// Everything that follows from a change on disk.
     fn files_changed(&mut self, batch: &Changes) {
+        // First, while open documents still hold the text from before.
+        self.follow_batch(batch);
         self.file_list.stale = true;
         self.reload_clean_docs();
+        self.follow_batch_done(batch);
         let Some(root) = &self.folder else { return };
         let ignore_rules = |p: &PathBuf| p.file_name().is_some_and(|n| n == ".gitignore");
         if batch.all || batch.paths.iter().any(ignore_rules) {

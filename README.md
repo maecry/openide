@@ -4,7 +4,9 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree, tabs, an editor with find, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, and editing the selection with an instruction (Ctrl+K).
+**What works today:** a file tree, tabs, an editor with find, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+
+**Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
 | Keys | Action |
 | --- | --- |

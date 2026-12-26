@@ -20,6 +20,7 @@ use crate::agent_panel::{self, AgentPanel};
 use crate::commands::{Commands, stays_with_app};
 use crate::doc::{Doc, Opened};
 use crate::find;
+use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
 use crate::settings::{self, Settings};
@@ -60,6 +61,8 @@ pub struct Ide {
     pub stale_folders: HashSet<String>,
     pub settings: Settings,
     pub agent: AgentPanel,
+    pub follow: Follow,
+    pub following: Following,
     /// The rewrite under review, for `DiffView`, which needs it to be always there.
     pub inline_diff: DiffState,
     /// In tab order. `Terminal::pid` is the shell; what the user runs is below it.
@@ -87,6 +90,8 @@ pub enum Overlay {
     /// Its state is in `Ide::settings`.
     Settings,
     InlineEdit(InlineEdit),
+    /// What the agents changed. Its state is in `Ide::follow`.
+    Changes,
 }
 
 /// A question. Each button runs a command; Escape runs `openide.confirm.cancel`.
@@ -110,6 +115,8 @@ pub enum Effect {
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
     ShowMatch,
+    /// Scroll the editor to the first line of the change that follow mode shows.
+    ShowFollowed,
     /// Scroll the agent panel to the newest message.
     ShowChatEnd,
     /// Move a file or folder to the recycle bin.
@@ -144,6 +151,8 @@ impl Ide {
             watch: None,
             stale_folders: HashSet::new(),
             settings: Settings::new(),
+            follow: Follow::default(),
+            following: Following::default(),
             inline_diff: DiffState::default(),
             terminals: Vec::new(),
             active_terminal: 0,
@@ -211,6 +220,8 @@ impl Ide {
         self.files = files;
         self.folder = Some(root.clone());
         self.agent.new_chat();
+        self.follow = self.follow.restarted();
+        self.following = Following::default();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
@@ -263,6 +274,7 @@ impl Ide {
     pub fn reload_clean_docs(&mut self) {
         for doc in &mut self.docs {
             if !doc.dirty() && doc.changed_on_disk() {
+                self.following.hold(&doc.path, &doc.saved);
                 // On an error the document still counts as changed, so saving asks.
                 doc.reload().ok();
             }
@@ -272,6 +284,7 @@ impl Ide {
     pub fn show_tab(&mut self, i: usize) {
         self.active = Some(i);
         self.notice = None;
+        self.following.leave();
     }
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
@@ -321,8 +334,11 @@ impl Ide {
 
     fn write(&mut self, i: usize) {
         let doc = &mut self.docs[i];
-        self.notice = doc
-            .save()
+        let saved = doc.save();
+        if saved.is_ok() {
+            self.follow.learn(&doc.path, &doc.saved, true);
+        }
+        self.notice = saved
             .err()
             .map(|e| format!("Could not save {}: {e}", name(&doc.path)));
     }
@@ -468,12 +484,16 @@ impl Ide {
                 Effect::ShowMatch => {
                     tx.scroll_center_unless_visible_in("editor/body", find::CURRENT)
                 }
+                Effect::ShowFollowed => {
+                    tx.scroll_center_unless_visible_in("editor/body", follow::FIRST_LINE)
+                }
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::Copy(text) => tx.copy(text),
                 Effect::PasteIntoTerminal(id) => {
                     tx.read_clipboard(move |s: &mut Ide, got, _| s.pasted(id, got.text()))
                 }
                 Effect::Trash(path) => {
+                    self.follow.own(&path);
                     let gone = path.clone();
                     let failed = |s: &mut Ide, e| {
                         s.notice = Some(format!("Could not move to the recycle bin: {e}"))
@@ -613,8 +633,14 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     }
     quick_open::view(s, k, &mut layer);
     settings::view(s, k, &mut layer);
+    follow::view(s, k, &mut layer);
     let width = cx.layout_size("editor/top").map(|z| z[0]);
     inline_edit::view(s, width, k, &mut layer);
+    let mut status = follow::status(s, k);
+    status.extend([
+        item("agent", s.agent.status().to_owned(), k),
+        settings::model_picker(s, "status/model", k),
+    ]);
     rune_kit::root(
         col()
             .w_full()
@@ -622,16 +648,10 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .fill(k.c.bg_deep)
             .child(el().key("window/top").w_full().h(0.0))
             .child(middle)
-            .child(status_view(
-                s,
-                vec![
-                    item("agent", s.agent.status().to_owned(), k),
-                    settings::model_picker(s, "status/model", k),
-                ],
-                k,
-            )),
+            .child(status_view(s, status, k)),
         layer,
     )
+    .overlay_target("window")
 }
 
 fn activity_bar(s: &Ide, k: &Kit) -> El {

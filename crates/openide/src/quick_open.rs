@@ -33,6 +33,12 @@ impl FileList {
         &self.paths
     }
 
+    /// Whether the file was there when the list was made. `None` before there is a list.
+    pub fn has(&self, id: &str) -> Option<bool> {
+        let listed = self.building.is_none() || !self.paths.is_empty();
+        listed.then(|| self.paths.binary_search_by(|p| p.as_str().cmp(id)).is_ok())
+    }
+
     /// Lists again. The old list stays until the new one arrives.
     pub fn build(&mut self, root: PathBuf, wake: Wake) {
         let (tx, rx) = channel();

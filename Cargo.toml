@@ -10,10 +10,8 @@ license = "MIT"
 repository = "https://github.com/maecry/openide"
 publish = false
 
-# The manifests list every dependency of the plan before the code that uses it exists.
-# shortcut: hides genuinely unused dependencies, remove once all modules are written.
-[workspace.lints.cargo]
-unused_dependencies = "allow"
+# Both crates inherit this table.
+[workspace.lints]
 
 # Every Rune crate must use the same rev. Never track a branch.
 [workspace.dependencies]

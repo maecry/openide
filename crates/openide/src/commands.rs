@@ -154,6 +154,25 @@ impl Commands {
             s.effects.push(Effect::CloseWindow)
         });
 
+        add(
+            "openide.follow.toggle",
+            "Toggle Follow Mode",
+            Ide::toggle_follow,
+        );
+        add(
+            "openide.follow.showChanges",
+            "Show Changes",
+            Ide::show_changes,
+        );
+        add("openide.follow.closeChanges", "", |s| {
+            s.overlay = Overlay::None
+        });
+        add("openide.follow.clearChanges", "", |s| {
+            s.follow.clear_session()
+        });
+        add("openide.follow.revert", "", Ide::ask_revert_change);
+        add("openide.follow.confirmRevert", "", Ide::revert_change);
+
         add(TOGGLE_TERMINAL, "Toggle Terminal", Ide::toggle_terminal);
         add(
             "workbench.action.terminal.new",

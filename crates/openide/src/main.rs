@@ -7,8 +7,10 @@ mod doc;
 mod editor;
 mod explorer;
 mod find;
+mod follow;
 mod inline_edit;
 mod keys;
+mod procs;
 mod quick_open;
 mod settings;
 mod status;
@@ -34,7 +36,7 @@ fn main() {
         setup: Some(app::Ide::set_waker),
         // Runs again after each handler, so effects left by one that had no `Tx` are done here.
         poll: Some(|s: &mut app::Ide, _, tx| {
-            let hit = app::poll(s);
+            let hit = app::poll(s) | follow::poll(s, tx);
             s.run_effects(tx);
             hit
         }),

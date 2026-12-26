@@ -249,6 +249,9 @@ impl Ide {
             return Err(io::Error::other("a file with that name is open"));
         }
         fs::rename(&from, &to)?;
+        self.follow.own(&from);
+        self.follow.own(&to);
+        self.follow.forget(&from);
         for doc in &mut self.docs {
             if let Ok(rest) = doc.path.strip_prefix(&from) {
                 // Joining an empty path would add a separator.
@@ -284,6 +287,8 @@ impl Ide {
 
     /// Follows a deletion. Tabs with unsaved text stay: saving puts the file back.
     pub fn trashed(&mut self, path: &PathBuf) {
+        self.follow.own(path);
+        self.follow.forget(path);
         for i in (0..self.docs.len()).rev() {
             if self.docs[i].path.starts_with(path) && !self.docs[i].dirty() {
                 self.remove_tab(i);
