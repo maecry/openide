@@ -1,0 +1,143 @@
+//! The centre of the window: tabs, the notice bar, and the editor of the active document.
+
+use rune::{El, Tx, col, row, text};
+use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip};
+use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon};
+use rune_theme_opencode::icons;
+
+use crate::app::{Ide, run_command};
+
+/// `strip_width` and `height` are what `editor/tabs` and `editor/body` measured last frame.
+pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
+    let mut pane = col()
+        .key("editor/pane")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .fill(k.c.bg_base);
+    if !s.docs.is_empty() {
+        pane = pane.child(tabs(s, strip_width, k));
+    }
+    if let Some(notice) = &s.notice {
+        pane = pane.child(notice_bar(notice, k));
+    }
+    let body = match s.active_doc() {
+        Some(doc) => {
+            let path = doc.path.clone();
+            // Keyed by file, so that one file's scroll position is not used for another.
+            col().key(s.tab_id(&doc.path)).w_full().child(
+                CodeEditor::new(&doc.text)
+                    .key("editor/code")
+                    .label("Editor")
+                    .plain()
+                    .language(doc.language())
+                    .scroll_bar(true)
+                    .height(height.unwrap_or(400.0))
+                    .on_edit_opt(move |s: &mut Ide| {
+                        s.docs
+                            .iter_mut()
+                            .find(|d| d.path == path)
+                            .map(|d| &mut d.text)
+                    })
+                    .build(k),
+            )
+        }
+        None if s.folder.is_none() => {
+            let id = "workbench.action.files.openFolder";
+            let button = Button::new(s.commands.title(id))
+                .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx));
+            col()
+                .w_full()
+                .h_full()
+                .center()
+                .child(button.build(k).key("editor/open-folder"))
+        }
+        None => col().w_full().h_full().center().child(
+            text("Select a file to edit it")
+                .font(k.ty.ui)
+                .color(k.c.text_faint),
+        ),
+    };
+    pane.child(
+        col()
+            .key("editor/body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(body),
+    )
+}
+
+fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
+    let active = s.active_doc().map(|d| s.tab_id(&d.path));
+    let items = s.docs.iter().map(|d| {
+        let id = s.tab_id(&d.path);
+        let name = d
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let tab = TabItem::new(id.clone(), name.clone())
+            .icon(file_icon(&name))
+            .help(id);
+        if d.dirty() {
+            tab.status(Some(TabItemStatus::Unread))
+                .description("Unsaved changes")
+        } else {
+            tab
+        }
+    });
+    let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
+        .tabs(items)
+        .active(active.as_deref())
+        .viewport_width(width)
+        .label("Open files")
+        .drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
+        .on_select(|s: &mut Ide, id, tx| {
+            if let Some(i) = s.tab_index(id) {
+                s.show_tab(i);
+                s.run_effects(tx);
+            }
+        })
+        .on_close(|s: &mut Ide, id, tx| {
+            s.target = s.tab_index(id).map(|i| s.docs[i].path.clone());
+            run_command(s, "workbench.action.closeActiveEditor", tx);
+        })
+        .on_reorder(|s: &mut Ide, r: TabReorder, _| s.move_tab(r.from, r.to))
+        .build(k);
+    row()
+        .w_full()
+        .h(40.0)
+        .px(6.0)
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(strip)
+}
+
+fn notice_bar(notice: &str, k: &Kit) -> El {
+    row()
+        .key("editor/notice")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .child(
+            text(notice.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            IconButton::new(&icons::XMARK_SMALL)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Dismiss")
+                .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "notifications.clearAll", tx))
+                .build(k)
+                .key("editor/notice-close"),
+        )
+}

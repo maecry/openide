@@ -1,7 +1,8 @@
 # Working on OpenIDE
 
 Rust 1.100, edition 2024, Windows first. UI: Rune, pinned by `rev` in the root `Cargo.toml` (never a branch).
-Every snippet here was compiled and run at that rev on Windows 11, unless marked **not verified**.
+Snippets are condensed from code that was compiled and run at that rev on Windows 11, unless marked **not verified**; `..` and
+names are placeholders.
 Rune source: `~/.cargo/git/checkouts/rune-*/fe9b5cf/`. Do not guess signatures, grep `docs/api-index.md` (rune) and
 `docs/kit-api-index.md` (rune-kit). Working code: `crates/rune-kit/examples/{shell,tree,tab_strip,diff}.rs`, `examples/`.
 
@@ -29,9 +30,12 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
 ```
 `"cmd":true` is Ctrl on Windows. `type` goes to the focused field, so tap or `focus_key` first. `file-dialog` answers a dialog that is
 already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
+Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
 
 ## App, state, background threads
 ```rust
+use rune::{ActionScope, App, AppSpec, Chord, CloseResponse, Cx, El, FileDialogOptions, KeyEvent, Keymap, PointerPress, TextEdit, Tx, Waker, col, row, text};
+use rune_fs_watch::{RecursiveMode, Watcher};
 fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark()); // &'static Kit: k.c colours, k.ty fonts
     let mut layer = Vec::new();                         // overlays go here
@@ -47,10 +51,15 @@ App::new(AppSpec {
 - `init`, `view`, `setup`, `poll` are plain `fn`s: no captures. `App::init(closure)` can capture (not verified).
 - Thread to UI: `sender.send(msg)`, then `waker()`. `poll` drains the channel and returns true if state changed.
   `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
+- Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
+  closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
+- Nothing tells state that the system theme changed; read `cx.system_dark()` in the view.
 - Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
 
 ## Keys and commands
+In OpenIDE keys, menus and buttons only call `app::run_command(s, id, tx)`. A command (`commands.rs`) is `fn(&mut Ide)`; for what needs a
+`Tx` it pushes an `app::Effect`. The pattern under it:
 ```rust
 fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_capture; true consumes the key
     if s.dialog_open { return false }
@@ -70,14 +79,18 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 s.files: TreeModel<FileNode<()>> = FileTree::new().key("explorer/tree").build_paths([("src", true), ("src/main.rs", false)]); // (path, is_dir)
 Tree::new(|s: &Ide| &s.files, |s: &mut Ide| &mut s.files, FileNode::label).name("Files").row(TreeItem::file).scroll_bar(true)
     .on_open(|s: &mut Ide, id, tx| ..).open_on_click(true).on_menu(|s: &mut Ide, id, at: PointerPress, _| s.menu = Some((id.to_owned(), at)))
+    .on_toggle(|s: &mut Ide, id, open, _| ..)               // lazy folders: add them with insert_branch(parent, id, node), children with insert
     .on_rename(|s: &mut Ide, id, new_name, _| ..)          // started by s.files.begin_edit_stem(&id, name)
     .build(s, k).grow(1.0).min_h(0.0)
-// Tabs. State: tab_drag: TabDragState::new(). Tab key: "t-<id>". Middle click closes.
+// Tabs. State: tab_drag: TabDragState::new(). Tab key: "t-<id>", also what the strip measures by: do not re-key. Middle click closes.
 TabStrip::new("tabs", TabOrientation::Horizontal).tabs(s.tabs.iter().map(|t| TabItem::new(t.id.as_str(), t.name.as_str())))
     .active(s.active.as_deref()).viewport_width(cx.layout_size("tabs").map(|z| z[0])).drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
     .on_select(|s: &mut Ide, id, _| ..).on_close(|s: &mut Ide, id, _| ..)
     .on_reorder(|s: &mut Ide, r: TabReorder, _| { let t = s.tabs.remove(r.from); s.tabs.insert(r.to, t); }).build(k)
-// Editor. State: code: TextEdit::new(text); fields text, anchor, focus (bytes); set_caret(b); set_selection(a, b), insert("..") not verified.
+// Editor. State: code: TextEdit::new(text); fields text, anchor, focus (bytes); set_caret(b), set_selection(a, b),
+// insert(".."), replace_text_recorded(..) (one undo step). A new one has its caret at the end. Pasted \r\n becomes \n.
+// .plain() drops the frame and focus ring; .on_edit_opt(..) for text that may be gone. Key a parent by file, or files share a scroll position (not verified).
+// Language: rune_kit::syntax::lang_for_path(path) -> Option<&'static str>.
 CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scroll_bar(true)
     .height(cx.layout_size("editor/pane").map_or(400.0, |z| z[1]))   // without a height it is only as tall as its text
     .on_edit(|s: &mut Ide| &mut s.code).on_change(|s: &mut Ide, _| s.dirty = true).build(k)
@@ -104,7 +117,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Keys: `let c = rune::credentials::Credentials::system();` `c.write_account("openide", id, bytes)?`, `c.read_account("openide", id)?` gives
   `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
   Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process. A 3000-byte secret fails (`Invalid`).
-- Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`. Headless it deletes nothing and **the callback never runs**. Real deletion: not verified.
+- Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`. Headless it deletes nothing; whether the callback runs there is not established. Real deletion: not verified.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.

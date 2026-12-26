@@ -1,0 +1,186 @@
+//! Every user action, by id. Keys, menus and buttons run commands and nothing else.
+
+use rune::{Chord, KeyEvent, Tx};
+
+use crate::app::{Effect, Ide, Overlay};
+
+pub struct Command {
+    /// VS Code's id where it has one, else `openide.*`.
+    pub id: &'static str,
+    /// Empty for an answer to a question: a command list must not offer it.
+    pub title: &'static str,
+    pub run: fn(&mut Ide),
+}
+
+#[derive(Default)]
+pub struct Commands {
+    list: Vec<Command>,
+    keys: Vec<(&'static str, &'static str)>,
+}
+
+impl Commands {
+    /// The app's commands and default keys.
+    pub fn default_set() -> Commands {
+        let mut c = Commands::default();
+        let mut add = |id, title, run| c.register(Command { id, title, run });
+        add("workbench.action.files.openFolder", "Open Folder", |s| {
+            s.effects.push(Effect::PickFolder)
+        });
+        add("workbench.action.files.save", "Save", Ide::save_active);
+        add("workbench.action.files.revert", "Revert File", Ide::revert);
+        add("workbench.action.closeActiveEditor", "Close Editor", |s| {
+            if let Some(i) = s.take_target_or_active() {
+                s.close_tab(i);
+            }
+        });
+        add(
+            "workbench.action.closeWindow",
+            "Close Window",
+            Ide::close_window,
+        );
+        add(
+            "workbench.action.toggleSidebarVisibility",
+            "Toggle Side Bar",
+            |s| s.sidebar.toggle(),
+        );
+        add(
+            "workbench.action.toggleAuxiliaryBar",
+            "Toggle Agent Panel",
+            |s| s.right.toggle(),
+        );
+        add("notifications.clearAll", "Dismiss Notice", |s| {
+            s.notice = None
+        });
+        add("openide.confirm.cancel", "", |s| {
+            s.overlay = Overlay::None;
+            s.target = None;
+        });
+        add("openide.close.save", "", Ide::save_and_close);
+        add("openide.close.discard", "", Ide::discard_and_close);
+        add("openide.save.overwrite", "", Ide::overwrite);
+        add("openide.quit.saveAll", "", Ide::save_all_and_quit);
+        add("openide.quit.discard", "", |s| {
+            s.effects.push(Effect::CloseWindow)
+        });
+
+        c.bind("mod+o", "workbench.action.files.openFolder");
+        c.bind("mod+s", "workbench.action.files.save");
+        c.bind("mod+w", "workbench.action.closeActiveEditor");
+        c.bind("mod+shift+w", "workbench.action.closeWindow");
+        c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
+        c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
+        c
+    }
+
+    /// Panics on a duplicate id.
+    pub fn register(&mut self, c: Command) {
+        assert!(
+            self.list.iter().all(|x| x.id != c.id),
+            "command {} registered twice",
+            c.id
+        );
+        self.list.push(c);
+    }
+
+    /// `keys` as `rune::Chord` reads them: "mod+shift+p", where `mod` is Ctrl, or Cmd on a Mac.
+    /// Panics if they are bound already.
+    pub fn bind(&mut self, keys: &'static str, id: &'static str) {
+        assert!(self.for_keys(keys).is_none(), "{keys} bound twice");
+        self.keys.push((keys, id));
+    }
+
+    /// Runs a command's state change. Views and key handlers call `app::run_command`, which also
+    /// carries out the effects. False if the id is unknown.
+    pub fn run(app: &mut Ide, id: &str) -> bool {
+        let Some(run) = app
+            .commands
+            .all()
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.run)
+        else {
+            return false;
+        };
+        run(app);
+        true
+    }
+
+    pub fn for_keys(&self, keys: &str) -> Option<&'static str> {
+        self.keys
+            .iter()
+            .find(|(k, _)| *k == keys)
+            .map(|(_, id)| *id)
+    }
+
+    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx) -> Option<&'static str> {
+        self.keys
+            .iter()
+            .find(|(k, _)| Chord::parse(k).is_ok_and(|c| c.matches_tx(ev, tx)))
+            .map(|(_, id)| *id)
+    }
+
+    /// The command's title, for a button's label. Empty if the id is unknown.
+    pub fn title(&self, id: &str) -> &'static str {
+        self.list
+            .iter()
+            .find(|c| c.id == id)
+            .map_or("", |c| c.title)
+    }
+
+    pub fn all(&self) -> &[Command] {
+        &self.list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop(id: &'static str) -> Command {
+        Command {
+            id,
+            title: "",
+            run: |_| (),
+        }
+    }
+
+    #[test]
+    fn run_unknown_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        assert!(!Commands::run(&mut ide, "no.such.command"));
+        assert!(Commands::run(
+            &mut ide,
+            "workbench.action.toggleSidebarVisibility"
+        ));
+    }
+
+    #[test]
+    fn bound_key_resolves() {
+        let mut commands = Commands::default();
+        commands.register(noop("workbench.action.files.save"));
+        commands.bind("ctrl+s", "workbench.action.files.save");
+        assert_eq!(
+            commands.for_keys("ctrl+s"),
+            Some("workbench.action.files.save")
+        );
+        assert_eq!(commands.for_keys("ctrl+w"), None);
+    }
+
+    #[test]
+    #[should_panic]
+    fn duplicate_id_panics() {
+        let mut commands = Commands::default();
+        commands.register(noop("a"));
+        commands.register(noop("a"));
+    }
+
+    #[test]
+    fn default_bindings_parse_and_name_a_command() {
+        let commands = Commands::default_set();
+        for (keys, id) in &commands.keys {
+            assert!(Chord::parse(keys).is_ok(), "{keys}");
+            assert!(commands.all().iter().any(|c| c.id == *id), "{id}");
+        }
+    }
+}
