@@ -1,0 +1,244 @@
+//! The folder the user opened, and the one place that decides whether a path is inside it.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    pub fn new(root: &Path) -> io::Result<Workspace> {
+        let root = canonical(root)?;
+        if !root.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        Ok(Workspace { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// For a path that must exist. Canonicalises; Err if outside root.
+    pub fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
+        let path = self.resolve_new(rel)?;
+        match path.symlink_metadata() {
+            Ok(_) => Ok(path),
+            Err(e) => Err(format!("{rel}: {e}")),
+        }
+    }
+
+    /// For a path that may not exist yet. Canonicalises the nearest existing ancestor; Err if outside root.
+    pub fn resolve_new(&self, rel: &str) -> Result<PathBuf, String> {
+        self.confine(Path::new(rel))
+    }
+
+    pub(crate) fn confine(&self, rel: &Path) -> Result<PathBuf, String> {
+        let shown = rel.display();
+        let outside = || format!("{shown}: outside the open folder");
+        // Refused before touching the disk: opening \\server\share sends the user's credentials to it.
+        if let Some(first @ Component::Prefix(p)) = rel.components().next()
+            && !matches!(p.kind(), std::path::Prefix::Disk(_))
+            && self.root.components().next() != Some(first)
+        {
+            return Err(outside());
+        }
+
+        let full = self.root.join(rel);
+        let mut existing = PathBuf::new();
+        let mut tail = Vec::new();
+        for part in full.components() {
+            if tail.is_empty() {
+                let next = existing.join(part);
+                // symlink_metadata, so a dangling link counts as existing and fails to canonicalise.
+                match next.symlink_metadata() {
+                    Ok(_) => {
+                        existing = next;
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{shown}: {e}")),
+                }
+            }
+            match part {
+                Component::Normal(name) => tail.push(name),
+                _ => {
+                    return Err(format!(
+                        "{shown}: '..' is not allowed in a path that does not exist"
+                    ));
+                }
+            }
+        }
+        let mut path = canonical(&existing).map_err(|e| format!("{shown}: {e}"))?;
+        path.extend(tail);
+
+        let inside = path.strip_prefix(&self.root).map_err(|_| outside())?;
+        // Windows drops trailing dots and spaces and reads ':' as a stream name, so such a
+        // name would open something other than what was checked.
+        if cfg!(windows)
+            && inside.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy();
+                name.ends_with(['.', ' ']) || name.contains(':')
+            })
+        {
+            return Err(format!("{shown}: invalid file name"));
+        }
+        Ok(path)
+    }
+}
+
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    // \\?\C:\x -> C:\x, which cmd.exe accepts as a working directory. UNC forms are kept.
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::fs;
+
+    fn ws() -> (tempfile::TempDir, Workspace) {
+        let d = tempfile::tempdir().unwrap();
+        let w = Workspace::new(d.path()).unwrap();
+        (d, w)
+    }
+
+    #[test]
+    fn resolve_inside_ok() {
+        let (_d, w) = ws();
+        fs::write(w.root().join("a.txt"), "x").unwrap();
+        assert_eq!(w.resolve("a.txt").unwrap(), w.root().join("a.txt"));
+        assert_eq!(w.resolve(".").unwrap(), w.root());
+        let abs = w.root().join("a.txt");
+        assert_eq!(w.resolve(abs.to_str().unwrap()).unwrap(), abs);
+        #[cfg(windows)]
+        {
+            assert!(!w.root().to_str().unwrap().starts_with(r"\\?\"));
+            let upper = abs.to_str().unwrap().to_uppercase();
+            assert_eq!(w.resolve(&upper).unwrap(), abs);
+        }
+    }
+
+    #[test]
+    fn resolve_dotdot_refused() {
+        let (_d, w) = ws();
+        assert!(w.resolve("../x").is_err());
+        assert!(w.resolve("..").is_err());
+        assert!(w.resolve_new("..").is_err());
+        assert!(w.resolve_new("../x").is_err());
+    }
+
+    #[test]
+    fn resolve_absolute_outside_refused() {
+        let (_d, w) = ws();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("s"), "x").unwrap();
+        let p = other.path().join("s");
+        assert!(w.resolve(p.to_str().unwrap()).is_err());
+        assert!(w.resolve_new(p.to_str().unwrap()).is_err());
+        assert!(
+            w.resolve_new(other.path().join("n").to_str().unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prefix_sibling_refused() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("root")).unwrap();
+        fs::create_dir(d.path().join("root2")).unwrap();
+        fs::write(d.path().join("root2/s"), "x").unwrap();
+        let w = Workspace::new(&d.path().join("root")).unwrap();
+        assert!(w.resolve("../root2/s").is_err());
+        assert!(w.resolve_new("../root2/n").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_tricks_refused() {
+        let (_d, w) = ws();
+        for p in [
+            r"\\localhost\c$\x",
+            "//localhost/c$/x",
+            r"\\?\C:\x",
+            r"\\.\NUL",
+            r"\x",
+            "C:x",
+        ] {
+            assert!(w.resolve_new(p).is_err(), "{p}");
+        }
+        for p in [
+            ".git./config",
+            ".git /config",
+            ".git::$INDEX_ALLOCATION/config",
+            "a./b",
+        ] {
+            assert!(w.resolve_new(p).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn resolve_new_in_missing_subdir_ok() {
+        let (_d, w) = ws();
+        assert_eq!(
+            w.resolve_new("a/b/new.txt").unwrap(),
+            w.root().join("a").join("b").join("new.txt")
+        );
+    }
+
+    #[test]
+    fn resolve_new_dotdot_refused() {
+        let (_d, w) = ws();
+        assert!(w.resolve_new("a/../../x").is_err());
+        assert!(w.resolve_new("a/../x").is_err());
+    }
+
+    /// Directory link `link` -> `target`. False if the OS would not make one.
+    pub(crate) fn link_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+    }
+
+    #[test]
+    fn link_escaping_root_refused() {
+        let (_d, w) = ws();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("secret.txt"), "needle").unwrap();
+        if !link_dir(other.path(), &w.root().join("link")) {
+            println!("skipped: could not create a directory link");
+            return;
+        }
+        assert!(w.resolve("link/secret.txt").is_err());
+        assert!(w.resolve("link").is_err());
+        assert!(w.resolve_new("link/new.txt").is_err());
+        assert!(w.resolve_new("link/a/new.txt").is_err());
+        assert_eq!(crate::tools::search(&w, "needle").unwrap(), "no matches");
+        assert!(crate::tools::read_file(&w, "link/secret.txt").is_err());
+        assert!(crate::tools::plan_write(&w, "link/new.txt", "x").is_err());
+
+        // A link whose target is gone must not be written through.
+        drop(other);
+        assert!(w.resolve_new("link").is_err());
+        assert!(w.resolve_new("link/new.txt").is_err());
+    }
+}

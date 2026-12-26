@@ -1,0 +1,708 @@
+//! The six things the agent can do. Every file path goes through `Workspace`.
+
+use crate::workspace::Workspace;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+pub const MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 30_000;
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_SEARCH_HITS: usize = 200;
+const MAX_RETURN_BYTES: usize = 100_000;
+const MAX_HIT_LINE_BYTES: usize = 300;
+const STALE: &str = "File changed since the edit was proposed";
+
+/// The OpenAI `tools` array.
+pub fn specs() -> Value {
+    fn tool(name: &str, description: &str, params: &[&str]) -> Value {
+        let properties: serde_json::Map<String, Value> = params
+            .iter()
+            .map(|p| (p.to_string(), json!({ "type": "string" })))
+            .collect();
+        json!({ "type": "function", "function": {
+            "name": name,
+            "description": description,
+            "parameters": { "type": "object", "properties": properties, "required": params },
+        }})
+    }
+    json!([
+        tool(
+            "read_file",
+            "Read a text file. Paths are relative to the project root.",
+            &["path"]
+        ),
+        tool(
+            "list_dir",
+            "List a directory; directories end with '/'. Use '.' for the root.",
+            &["path"]
+        ),
+        tool(
+            "search",
+            "Find a literal, case-sensitive string in the project's files, skipping gitignored ones.",
+            &["query"]
+        ),
+        tool(
+            "edit_file",
+            "Replace old_string, which must occur exactly once, with new_string.",
+            &["path", "old_string", "new_string"]
+        ),
+        tool(
+            "write_file",
+            "Create a file or replace its whole content.",
+            &["path", "content"]
+        ),
+        tool(
+            "run_command",
+            if cfg!(windows) {
+                "Run a cmd.exe command in the project root."
+            } else {
+                "Run a sh command in the project root."
+            },
+            &["command"],
+        ),
+    ])
+}
+
+/// The bytes of a regular, non-binary file no larger than `MAX_READ_BYTES`.
+fn load(file: &Path, shown: &str) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("{shown}: {e}");
+    // Checked before opening: opening a pipe or device can block forever.
+    if !fs::metadata(file).map_err(err)?.is_file() {
+        return Err(format!("{shown}: not a file"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(file)
+        .map_err(err)?
+        .take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(format!(
+            "{shown}: file is larger than {MAX_READ_BYTES} bytes"
+        ));
+    }
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Err(format!("{shown}: binary file"));
+    }
+    Ok(bytes)
+}
+
+/// For editing: lossy decoding here would corrupt the file when it is written back.
+fn load_utf8(file: &Path, shown: &str) -> Result<String, String> {
+    String::from_utf8(load(file, shown)?).map_err(|_| format!("{shown}: not UTF-8 text"))
+}
+
+fn cut(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+pub fn read_file(ws: &Workspace, path: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&load(&ws.resolve(path)?, path)?).into_owned();
+    if text.len() <= MAX_RETURN_BYTES {
+        return Ok(text);
+    }
+    let head = cut(&text, MAX_RETURN_BYTES);
+    Ok(format!(
+        "{head}\n[file cut: {} of {} bytes]",
+        head.len(),
+        text.len()
+    ))
+}
+
+pub fn list_dir(ws: &Workspace, path: &str) -> Result<String, String> {
+    let err = |e: std::io::Error| format!("{path}: {e}");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(ws.resolve(path)?).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let slash = if entry.file_type().map_err(err)?.is_dir() {
+            "/"
+        } else {
+            ""
+        };
+        names.push(format!("{}{slash}", entry.file_name().to_string_lossy()));
+    }
+    names.sort();
+    let all = names.join("\n");
+    if all.len() <= MAX_OUTPUT_BYTES {
+        return Ok(all);
+    }
+    Ok(format!("{}\n[output cut]", cut(&all, MAX_OUTPUT_BYTES)))
+}
+
+fn is_git(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+pub fn search(ws: &Workspace, query: &str) -> Result<String, String> {
+    if query.is_empty() {
+        return Err("query must not be empty".into());
+    }
+    let walk = ignore::WalkBuilder::new(ws.root())
+        .hidden(false)
+        .filter_entry(|e| !is_git(e.file_name()))
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+    let mut out = String::new();
+    let mut hits = 0;
+    // Links are not followed, and `is_file` is false for them, so nothing outside is read.
+    for entry in walk
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+    {
+        let rel = entry.path().strip_prefix(ws.root()).unwrap_or(entry.path());
+        let rel = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let Ok(bytes) = load(entry.path(), &rel) else {
+            continue;
+        };
+        for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            if !line.contains(query) {
+                continue;
+            }
+            out.push_str(&format!(
+                "{rel}:{}: {}\n",
+                i + 1,
+                cut(line, MAX_HIT_LINE_BYTES)
+            ));
+            hits += 1;
+            if hits == MAX_SEARCH_HITS || out.len() > MAX_OUTPUT_BYTES {
+                return Ok(format!(
+                    "{}\n[output cut]",
+                    cut(&out, MAX_OUTPUT_BYTES).trim_end()
+                ));
+            }
+        }
+    }
+    if hits == 0 {
+        return Ok("no matches".into());
+    }
+    out.pop();
+    Ok(out)
+}
+
+/// Full file text before and after.
+pub struct Edit {
+    pub path: PathBuf,
+    pub before: String,
+    pub after: String,
+}
+
+/// Refuses `.git`: a hook or config written there runs code the user never sees in a diff.
+fn writable(ws: &Workspace, path: &Path) -> Result<PathBuf, String> {
+    let full = ws.confine(path)?;
+    if full
+        .strip_prefix(ws.root())
+        .is_ok_and(|p| p.components().any(|c| is_git(c.as_os_str())))
+    {
+        return Err(format!(
+            "{}: writing under .git is not allowed",
+            path.display()
+        ));
+    }
+    Ok(full)
+}
+
+pub fn plan_edit(ws: &Workspace, path: &str, old: &str, new: &str) -> Result<Edit, String> {
+    if old.is_empty() {
+        return Err("old_string must not be empty".into());
+    }
+    let full = writable(ws, Path::new(path))?;
+    let before = load_utf8(&full, path)?;
+    let (mut old, mut new) = (old.to_string(), new.to_string());
+    // Models send LF; files checked out on Windows often have CRLF.
+    if !before.contains(&old) && before.contains("\r\n") && !old.contains('\r') {
+        old = old.replace('\n', "\r\n");
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    match before.matches(&old).count() {
+        0 => Err("old_string not found".into()),
+        1 => Ok(Edit {
+            path: full,
+            after: before.replacen(&old, &new, 1),
+            before,
+        }),
+        n => Err(format!("old_string occurs {n} times; include more context")),
+    }
+}
+
+/// `before` is "" for a new file.
+pub fn plan_write(ws: &Workspace, path: &str, content: &str) -> Result<Edit, String> {
+    let full = writable(ws, Path::new(path))?;
+    let before = if full.exists() {
+        load_utf8(&full, path)?
+    } else {
+        String::new()
+    };
+    Ok(Edit {
+        path: full,
+        before,
+        after: content.into(),
+    })
+}
+
+/// Writes a planned edit, creating parent directories. The path is checked again: the user
+/// may have taken minutes to approve it.
+pub fn apply(ws: &Workspace, edit: &Edit) -> Result<(), String> {
+    let shown = edit.path.display().to_string();
+    let full = writable(ws, &edit.path)?;
+    let unchanged = full == edit.path
+        && if full.exists() {
+            load_utf8(&full, &shown).is_ok_and(|now| now == edit.before)
+        } else {
+            edit.before.is_empty()
+        };
+    if !unchanged {
+        return Err(STALE.into());
+    }
+    let err = |e: std::io::Error| format!("{shown}: {e}");
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(err)?;
+    }
+    fs::write(&full, &edit.after).map_err(err)
+}
+
+fn shell(cmd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("cmd");
+        // raw_arg: cmd.exe does not understand the backslash quoting that `args` applies.
+        c.raw_arg(format!("/S /C \"{cmd}\""))
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]).process_group(0);
+        c
+    }
+}
+
+// shortcut: a grandchild whose parent already exited escapes taskkill; use a job object if
+// that turns out to happen (needs windows-sys).
+fn kill_tree(child: &mut Child) {
+    let pid = child.id();
+    let mut killer = if cfg!(windows) {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    } else {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut killer, 0x0800_0000);
+    let _ = killer
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs `cmd` in the root. The command itself is NOT confined; the caller asks the user first.
+/// `scrub_env` names variables (API keys) the child must not see.
+pub fn run_command(
+    ws: &Workspace,
+    cmd: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    scrub_env: &[String],
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let err = |e: std::io::Error| format!("could not run command: {e}");
+    let (mut reader, writer) = std::io::pipe().map_err(err)?;
+    let mut command = shell(cmd);
+    command.current_dir(ws.root()).stdin(Stdio::null());
+    command
+        .stdout(writer.try_clone().map_err(err)?)
+        .stderr(writer);
+    for name in scrub_env.iter().filter(|n| !n.is_empty()) {
+        command.env_remove(name);
+    }
+    let mut child = command.spawn().map_err(err)?;
+    drop(command); // closes our copies of the write end, so the reader can see EOF
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done) = mpsc::channel::<()>();
+    let sink = Arc::clone(&output);
+    std::thread::spawn(move || {
+        let _done_tx = done_tx;
+        let mut chunk = [0; 8192];
+        // Keeps draining past the limit so the child never blocks on a full pipe.
+        while let Ok(n @ 1..) = reader.read(&mut chunk) {
+            let mut out = sink.lock().unwrap_or_else(PoisonError::into_inner);
+            let room = (MAX_OUTPUT_BYTES + 1).saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    });
+
+    let start = Instant::now();
+    let end = loop {
+        if let Some(status) = child.try_wait().map_err(err)? {
+            break format!("[exit {}]", status.code().unwrap_or(-1));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            kill_tree(&mut child);
+            break "[cancelled]".into();
+        }
+        if start.elapsed() >= timeout {
+            kill_tree(&mut child);
+            break format!("[timed out after {}s]", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Bounded wait: a background process the command left behind keeps the pipe open.
+    let _ = done.recv_timeout(Duration::from_millis(500));
+
+    let bytes = output.lock().unwrap_or_else(PoisonError::into_inner);
+    let text = String::from_utf8_lossy(&bytes);
+    let mark = if text.len() > MAX_OUTPUT_BYTES {
+        "\n[output cut]"
+    } else {
+        ""
+    };
+    Ok(format!("{}{mark}\n{end}", cut(&text, MAX_OUTPUT_BYTES)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    fn ws() -> (tempfile::TempDir, Workspace) {
+        let d = tempfile::tempdir().unwrap();
+        let w = Workspace::new(d.path()).unwrap();
+        (d, w)
+    }
+
+    fn put(w: &Workspace, path: &str, text: &str) {
+        let p = w.root().join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    fn run(w: &Workspace, cmd: &str) -> String {
+        run_command(w, cmd, COMMAND_TIMEOUT, &AtomicBool::new(false), &[]).unwrap()
+    }
+
+    const SLEEP: &str = if cfg!(windows) {
+        "ping -n 30 127.0.0.1"
+    } else {
+        "sleep 30"
+    };
+
+    #[test]
+    fn specs_name_six_tools() {
+        let specs = specs();
+        let names: Vec<_> = specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "read_file",
+                "list_dir",
+                "search",
+                "edit_file",
+                "write_file",
+                "run_command"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_dir_marks_dirs() {
+        let (_d, w) = ws();
+        put(&w, "b.txt", "");
+        put(&w, "a/x", "");
+        assert_eq!(list_dir(&w, ".").unwrap(), "a/\nb.txt");
+        assert!(list_dir(&w, "..").is_err());
+    }
+
+    #[test]
+    fn edit_unique_ok() {
+        let (_d, w) = ws();
+        put(&w, "f", "one two three");
+        let e = plan_edit(&w, "f", "two", "2").unwrap();
+        assert_eq!(e.after, "one 2 three");
+        assert_eq!(fs::read_to_string(&e.path).unwrap(), "one two three");
+        apply(&w, &e).unwrap();
+        assert_eq!(fs::read_to_string(&e.path).unwrap(), "one 2 three");
+    }
+
+    #[test]
+    fn edit_missing_and_ambiguous() {
+        let (_d, w) = ws();
+        put(&w, "f", "x x");
+        assert!(
+            plan_edit(&w, "f", "y", "z")
+                .err()
+                .unwrap()
+                .contains("not found")
+        );
+        assert!(
+            plan_edit(&w, "f", "x", "z")
+                .err()
+                .unwrap()
+                .contains("2 times")
+        );
+        assert!(plan_edit(&w, "f", "", "z").is_err());
+    }
+
+    #[test]
+    fn edit_matches_lf_text_in_crlf_file() {
+        let (_d, w) = ws();
+        put(&w, "f", "a\r\nb\r\nc\r\n");
+        assert_eq!(
+            plan_edit(&w, "f", "a\nb", "a\nB").unwrap().after,
+            "a\r\nB\r\nc\r\n"
+        );
+    }
+
+    #[test]
+    fn edit_refuses_non_utf8() {
+        let (_d, w) = ws();
+        fs::write(w.root().join("f"), b"ab\xff").unwrap();
+        assert!(plan_edit(&w, "f", "ab", "c").is_err());
+        assert!(plan_write(&w, "f", "c").is_err());
+        assert!(read_file(&w, "f").unwrap().starts_with("ab"));
+    }
+
+    #[test]
+    fn write_new_file_creates_dirs() {
+        let (_d, w) = ws();
+        let e = plan_write(&w, "d/e/f.txt", "hi").unwrap();
+        assert_eq!(e.before, "");
+        apply(&w, &e).unwrap();
+        assert_eq!(
+            fs::read_to_string(w.root().join("d/e/f.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn apply_refuses_stale_edit() {
+        let (_d, w) = ws();
+        put(&w, "f", "one");
+        let e = plan_edit(&w, "f", "one", "two").unwrap();
+        put(&w, "f", "changed");
+        assert_eq!(
+            apply(&w, &e).unwrap_err(),
+            "File changed since the edit was proposed"
+        );
+        assert_eq!(fs::read_to_string(&e.path).unwrap(), "changed");
+
+        let e = plan_write(&w, "new", "mine").unwrap();
+        put(&w, "new", "theirs");
+        assert!(apply(&w, &e).is_err());
+        assert_eq!(fs::read_to_string(&e.path).unwrap(), "theirs");
+
+        let e = plan_edit(&w, "f", "changed", "x").unwrap();
+        fs::remove_file(&e.path).unwrap();
+        assert!(apply(&w, &e).is_err());
+        assert!(!e.path.exists());
+    }
+
+    #[test]
+    fn apply_refuses_path_outside_root() {
+        let (_d, w) = ws();
+        let other = tempfile::tempdir().unwrap();
+        let e = Edit {
+            path: other.path().join("x"),
+            before: String::new(),
+            after: "no".into(),
+        };
+        assert!(apply(&w, &e).is_err());
+        assert!(!e.path.exists());
+    }
+
+    #[test]
+    fn write_under_dot_git_refused() {
+        let (_d, w) = ws();
+        put(&w, ".git/config", "a");
+        for p in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".GIT/x",
+            "sub/.git/x",
+            ".git",
+        ] {
+            assert!(plan_write(&w, p, "b").is_err(), "{p}");
+        }
+        assert!(plan_edit(&w, ".git/config", "a", "b").is_err());
+        let e = Edit {
+            path: w.root().join(".git").join("config"),
+            before: "a".into(),
+            after: "b".into(),
+        };
+        assert!(apply(&w, &e).is_err());
+        assert!(plan_write(&w, ".gitignore", "x").is_ok());
+        if crate::workspace::tests::link_dir(&w.root().join(".git"), &w.root().join("g")) {
+            assert!(plan_write(&w, "g/config", "b").is_err());
+        }
+    }
+
+    #[test]
+    fn read_refuses_binary() {
+        let (_d, w) = ws();
+        put(&w, "bin", "a\0b");
+        assert!(read_file(&w, "bin").is_err());
+    }
+
+    #[test]
+    fn read_refuses_too_large_and_cuts_long() {
+        let (_d, w) = ws();
+        fs::File::create(w.root().join("huge"))
+            .unwrap()
+            .set_len(MAX_READ_BYTES + 1)
+            .unwrap();
+        assert!(read_file(&w, "huge").is_err());
+        put(&w, "long", &"é".repeat(60_000));
+        let out = read_file(&w, "long").unwrap();
+        assert!(
+            out.ends_with("\n[file cut: 100000 of 120000 bytes]"),
+            "{}",
+            &out[out.len() - 60..]
+        );
+        put(&w, "odd", &format!("a{}", "é".repeat(60_000)));
+        assert!(
+            read_file(&w, "odd")
+                .unwrap()
+                .contains("[file cut: 99999 of 120001 bytes]")
+        );
+    }
+
+    #[test]
+    fn search_respects_gitignore() {
+        let (_d, w) = ws();
+        put(&w, ".gitignore", "ignored/\n");
+        put(&w, "src/a.txt", "needle\n");
+        put(&w, "ignored/b.txt", "needle\n");
+        put(&w, ".git/c.txt", "needle\n");
+        assert_eq!(search(&w, "needle").unwrap(), "src/a.txt:1: needle");
+        put(&w, ".hidden", "other\n");
+        assert_eq!(search(&w, "other").unwrap(), ".hidden:1: other");
+    }
+
+    #[test]
+    fn search_is_bounded() {
+        let (_d, w) = ws();
+        put(&w, "f", &format!("{}\n", "q".repeat(1000)).repeat(500));
+        let out = search(&w, "q").unwrap();
+        assert!(out.len() <= MAX_OUTPUT_BYTES + 200);
+        put(&w, "g", &"z\n".repeat(500));
+        assert_eq!(
+            search(&w, "z")
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("g:"))
+                .count(),
+            MAX_SEARCH_HITS
+        );
+    }
+
+    #[test]
+    fn command_output_and_exit() {
+        let (_d, w) = ws();
+        let out = run(&w, "echo hi");
+        assert!(out.contains("hi") && out.contains("[exit 0]"), "{out}");
+        let out = run(&w, "echo err 1>&2&& exit 3");
+        assert!(out.contains("err") && out.contains("[exit 3]"), "{out}");
+    }
+
+    #[test]
+    fn command_runs_in_root() {
+        let (_d, w) = ws();
+        let out = run(&w, if cfg!(windows) { "cd" } else { "pwd" });
+        let name = w.root().file_name().unwrap().to_str().unwrap();
+        assert!(out.contains(name), "{out}");
+    }
+
+    #[test]
+    fn command_keeps_quotes() {
+        let (_d, w) = ws();
+        let out = run(&w, "echo \"a b\"");
+        assert!(out.contains("a b") && !out.contains('\\'), "{out}");
+    }
+
+    #[test]
+    fn command_env_is_scrubbed() {
+        let (_d, w) = ws();
+        // Set by cargo for every test process, so no set_var is needed.
+        let cmd = if cfg!(windows) {
+            "echo [%CARGO_MANIFEST_DIR%]"
+        } else {
+            "echo \"[$CARGO_MANIFEST_DIR]\""
+        };
+        assert!(run(&w, cmd).contains("openide-agent"));
+        let scrub = ["CARGO_MANIFEST_DIR".to_string()];
+        let out = run_command(&w, cmd, COMMAND_TIMEOUT, &AtomicBool::new(false), &scrub).unwrap();
+        assert!(!out.contains("openide-agent"), "{out}");
+    }
+
+    #[test]
+    fn command_timeout_kills() {
+        let (_d, w) = ws();
+        let t = Instant::now();
+        let out = run_command(
+            &w,
+            SLEEP,
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+            &[],
+        )
+        .unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(out.ends_with("[timed out after 1s]"), "{out}");
+    }
+
+    #[test]
+    fn command_cancel_kills() {
+        let (_d, w) = ws();
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_command(&w, SLEEP, COMMAND_TIMEOUT, &cancel, &[]).unwrap()
+        });
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(out.ends_with("[cancelled]"), "{out}");
+        assert!(run_command(&w, "echo hi", COMMAND_TIMEOUT, &cancel, &[]).is_err());
+    }
+
+    #[test]
+    fn command_output_is_cut() {
+        let (_d, w) = ws();
+        let cmd = if cfg!(windows) {
+            "for /L %i in (1,1,20000) do @echo xxxxxxxxxx"
+        } else {
+            "yes xxxxxxxxxx | head -n 20000"
+        };
+        let out = run(&w, cmd);
+        assert!(out.len() <= MAX_OUTPUT_BYTES + 200, "{}", out.len());
+        assert!(out.contains("[output cut]") && out.contains("[exit 0]"));
+    }
+}
