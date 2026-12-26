@@ -146,7 +146,7 @@ fn notice_bar(notice: &str, k: &Kit) -> El {
             text(notice.to_owned())
                 .font(k.ty.ui)
                 .color(k.c.text_base)
-                .wrap()
+                .wrap_anywhere()
                 .grow(1.0)
                 .min_w(0.0),
         )

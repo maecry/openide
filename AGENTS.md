@@ -62,6 +62,8 @@ App::new(AppSpec {
   `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
 - Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
   closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
+- `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
+- `on_layout` reports only changes: state that holds a size must keep it when the rest is made anew (`AgentPanel::new_chat`).
 - Nothing tells state that the system theme changed; read `cx.system_dark()` in the view.
 - Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.

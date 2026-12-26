@@ -8,17 +8,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use openide_agent::llm::{Llm, LlmError, Message, Request};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::diff::FileDiff;
+use rune_kit::diff::{DiffState, FileDiff};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, Kit, Placement, Popover, ScrollBar,
     ScrollBarStyle, Spinner, TextInput,
 };
 
-use crate::agent_panel::{visible_texts, was_split};
+use crate::agent_panel::{FOLDED, MANY_ROWS, TOO_SOON, split_at_columns, visible_texts, was_split};
 use crate::app::{Effect, Ide, Overlay, name, new_diff, run_command};
 use crate::doc::normalise;
 use crate::settings;
@@ -28,19 +28,10 @@ const OPEN_SETTINGS: &str = "workbench.action.openSettings";
 /// A higher diff scrolls.
 const MAX_DIFF: f32 = 320.0;
 
-/// A diff with more rows than this surely scrolls, and only what is in view gets built.
-const MANY_ROWS: usize = 40;
-
 const MAX_WIDTH: f32 = 640.0;
 
 /// As much of a file as the agent reads at once.
 const MAX_SELECTION: usize = 100_000;
-
-/// A key pressed this soon after the review appeared was meant for what was there before.
-const TOO_SOON: Duration = Duration::from_millis(500);
-
-/// Marks a split line, as `visible_texts` does, which spells out one that is in the text itself.
-const SPLIT: char = '\u{21b5}';
 
 pub struct InlineEdit {
     path: PathBuf,
@@ -329,7 +320,7 @@ impl Ide {
         };
         let columns = edit.columns.get();
         let [old, shown] =
-            visible_texts(edit.selection(), &new).map(|t| split_to_rows(&t, columns));
+            visible_texts(edit.selection(), &new).map(|t| split_at_columns(&t, columns));
         let split = was_split(&old) || was_split(&shown);
         let file = FileDiff::from_texts(self.tab_id(&edit.path), &old, &shown);
         // Not a new `DiffState`: that starts its `rev` over, and Rune would keep drawing old rows.
@@ -405,40 +396,24 @@ fn columns(width: f32) -> usize {
     ((width - 170.0) / 8.0).max(8.0) as usize
 }
 
-/// The columns that `c` takes, or more.
-fn char_width(c: char) -> usize {
-    match c {
-        '\t' => 4,
-        _ if c.is_ascii() => 1,
-        _ => 2,
-    }
-}
-
-/// Splits every line that does not fit in a row. Wrapping is not relied on: where it may break a
-/// line is up to Rune, and a line that it cannot break hides its end.
-fn split_to_rows(text: &str, columns: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut taken = 0;
-    for c in text.chars() {
-        if matches!(c, '\n' | SPLIT) {
-            taken = 0;
-        } else {
-            // One column is left for the mark.
-            if taken + char_width(c) >= columns {
-                out.extend([SPLIT, '\n']);
-                taken = 0;
-            }
-            taken += char_width(c);
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Whether the box hides rows of the diff. Before the first layout it is an estimate: 20 points
 /// per row, and the header.
 fn rows_hidden(rows: usize, cut: Option<bool>) -> bool {
     rows > MANY_ROWS || cut.unwrap_or(rows as f32 * 20.0 + 48.0 > MAX_DIFF)
+}
+
+/// What the user must know before accepting.
+fn review_hint(diff: &DiffState, split: bool, cut: Option<bool>) -> String {
+    let hint = [
+        if diff.collapsed(0) {
+            Some(FOLDED.trim_start())
+        } else {
+            rows_hidden(diff.row_count(), cut).then_some("Scroll to see all of it.")
+        },
+        split.then_some("Long lines are split at \u{21b5} in this view only."),
+        Some("Enter accepts, Escape rejects."),
+    ];
+    hint.into_iter().flatten().collect::<Vec<_>>().join(" ")
 }
 
 /// The diff, as tall as it is up to `MAX_DIFF`. Rune tells after the layout whether all of it shows.
@@ -539,12 +514,7 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
             if shown_at.get().is_none() {
                 shown_at.set(Some(Instant::now()));
             }
-            let hint = [
-                rows_hidden(s.inline_diff.row_count(), *cut).then_some("Scroll to see all of it."),
-                split.then_some("Long lines are split at \u{21b5} in this view only."),
-                Some("Enter accepts, Escape rejects."),
-            ];
-            let hint = hint.into_iter().flatten().collect::<Vec<_>>().join(" ");
+            let hint = review_hint(&s.inline_diff, *split, *cut);
             let accept = "openide.inlineEdit.accept";
             let contrast = ButtonVariant::Contrast;
             // In a low window the diff gives way, not the buttons.
@@ -584,12 +554,14 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_panel::SPLIT;
     use crate::app::poll;
     use crate::commands::Commands;
     use openide_agent::agent::ScriptedLlm;
     use openide_agent::config::{ActiveModel, Provider};
     use openide_agent::llm::Role;
     use std::fs;
+    use std::time::Duration;
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -913,7 +885,8 @@ mod tests {
     fn the_review_hides_nothing_and_accept_inserts_the_reply() {
         let long = format!("x=\"{}\"", "a".repeat(300));
         let one_run = format!("{} ;{}", "a".repeat(46), "b".repeat(35));
-        for start in [long, one_run, "( ".repeat(150), "a b\t".repeat(80)] {
+        let wide = "\u{1242b}".repeat(40); // up to 60 points each
+        for start in [long, one_run, "( ".repeat(150), "a b\t".repeat(80), wide] {
             let mut f = Fixture::new("one two", "two");
             let reply = format!("{start};tail()\u{202e}");
             f.ask_for(&reply);
@@ -930,7 +903,7 @@ mod tests {
                     .map(|l| l.text.to_string())
                     .collect();
                 let fits = columns((width - 16.0).min(MAX_WIDTH));
-                let wide = |l: &String| l.chars().map(char_width).sum::<usize>();
+                let wide = |l: &String| crate::agent_panel::row_width(l);
                 // The mark is one column wide, but counts as two.
                 assert!(lines.len() > 2 && lines.iter().all(|l| wide(l) <= fits + 1));
                 let shown = lines.concat().replace(SPLIT, "");
@@ -949,8 +922,19 @@ mod tests {
             ("( ( (", "( (\u{21b5}\n ("),
             ("\u{4e00}\u{4e00}", "\u{4e00}\u{21b5}\n\u{4e00}"),
         ] {
-            assert_eq!(split_to_rows(text, 4), rows);
+            assert_eq!(split_at_columns(text, 4), rows);
         }
+    }
+
+    #[test]
+    fn a_folded_review_says_so() {
+        let mut f = Fixture::new("one two", "two");
+        f.ask_for("2");
+        f.wait();
+        assert!(!review_hint(&f.ide.inline_diff, false, None).contains("folded"));
+        f.ide.inline_diff.set_collapsed(0, true);
+        let hint = review_hint(&f.ide.inline_diff, false, Some(true));
+        assert!(hint.starts_with("The change is folded away") && !hint.contains("Scroll"));
     }
 
     #[test]

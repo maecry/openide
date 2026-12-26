@@ -25,19 +25,23 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, Wake, new_diff, run_command};
+use crate::follow::first_changed_line;
 use crate::settings;
 
-/// A click this soon after a question appeared was meant for what was there before.
-const TOO_SOON: Duration = Duration::from_millis(400);
+/// A click or key this soon after a question appeared was meant for what was there before.
+pub(crate) const TOO_SOON: Duration = Duration::from_millis(500);
 
 /// `DiffView` cuts a line at 4096 bytes, after making up to four bytes of one to place tabs and
 /// line breaks. So longer lines than this are split before it gets them. It also marks the
 /// changed words only in lines of up to 1000.
 const MAX_LINE: usize = 990;
 /// A diff with more rows fills its box however they wrap, and only what is in view gets built.
-const MANY_ROWS: usize = 40;
+pub(crate) const MANY_ROWS: usize = 40;
+/// Said instead of the diff's length while its file is collapsed.
+pub(crate) const FOLDED: &str =
+    " The change is folded away: click the arrow by the file name to read it.";
 /// Ends a piece of a split line. `visible` spells out one that is in the text itself.
-const SPLIT: char = '\u{21b5}';
+pub(crate) const SPLIT: char = '\u{21b5}';
 
 pub enum Item {
     User(String),
@@ -69,6 +73,8 @@ pub struct AgentPanel {
     pub include_selection: bool,
     /// A tool ended since this was last cleared: files may have changed.
     pub tool_ended: bool,
+    /// Another model or server was chosen: what was allowed for the session ends with the next run.
+    pub forget_allows: bool,
     /// The edit asked about, for `DiffView`. Always the same one, with other files: a new one starts
     /// its `rev` over, by which Rune knows whether a row that it drew before is still right.
     diff: DiffState,
@@ -124,6 +130,7 @@ impl AgentPanel {
             running: false,
             include_selection: false,
             tool_ended: false,
+            forget_allows: false,
             diff: DiffState::default(),
             split: None,
             width: 320.0,
@@ -159,6 +166,9 @@ impl AgentPanel {
             None => Agent::new(model.clone(), &ws),
         };
         agent.model = model;
+        if std::mem::take(&mut self.forget_allows) {
+            agent.forget_allows();
+        }
         self.items.push(match &text {
             Some(t) => Item::User(t.clone()),
             // So that the new reply does not continue one that was stopped halfway.
@@ -232,9 +242,14 @@ impl AgentPanel {
     /// Forgets the conversation and what was allowed in it. What is typed stays.
     pub fn new_chat(&mut self) {
         let input = std::mem::take(&mut self.input);
+        let mut diff = std::mem::take(&mut self.diff);
+        diff.set_files(Vec::new());
+        let mut new = AgentPanel::new(self.wake.clone());
+        new.input = input;
+        new.diff = diff;
+        new.width = self.width; // Rune tells it only when it changes
         // Dropping the old one stops its run.
-        *self = AgentPanel::new(self.wake.clone());
-        self.input = input;
+        *self = new;
     }
 
     /// Only when the conversation waits for the model: a provider may refuse one that ends with
@@ -336,7 +351,7 @@ impl AgentPanel {
             let (diff, split) = diff(edit, &self.shown_path(edit), self.width);
             self.diff.set_shared_files(diff.shared_files());
             self.diff.set_wrap(true); // nothing may hide to the right
-            self.split = split.then(|| first_change(&edit.before, &edit.after));
+            self.split = split.then(|| first_changed_line(&edit.before, &edit.after) + 1);
             self.diff_width = self.width;
         }
     }
@@ -475,7 +490,7 @@ fn diff_columns(panel: f32, digits: u32) -> usize {
 /// The columns that `text` takes in a row of the diff, or more. Rune gives one or two columns to
 /// characters of some scripts (`cluster_cell_count`), and those of the others keep their width: up
 /// to 60 points, which is under 8 columns.
-fn row_width(text: &str) -> usize {
+pub(crate) fn row_width(text: &str) -> usize {
     let of = |c: char| match c {
         '\t' => 4,
         _ if c.is_ascii() => 1,
@@ -520,7 +535,7 @@ fn split_to_rows(texts: &[String; 2], panel: f32) -> [String; 2] {
     }
 }
 
-fn split_at_columns(text: &str, columns: usize) -> String {
+pub(crate) fn split_at_columns(text: &str, columns: usize) -> String {
     let room = columns - 1; // the mark takes one
     let mut out = String::with_capacity(text.len());
     let mut taken = 0;
@@ -536,7 +551,7 @@ fn split_at_columns(text: &str, columns: usize) -> String {
         if matches!(c, '\n' | SPLIT) {
             taken = 0;
         } else {
-            if taken + row_width(piece) > room {
+            if taken > 0 && taken + row_width(piece) > room {
                 out.extend([SPLIT, '\n']);
                 taken = 0;
             }
@@ -571,12 +586,6 @@ pub(crate) fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
 pub(crate) fn command_is_long(shown: &str, panel: f32) -> bool {
     let columns = columns(panel, 64.0);
     shown.lines().map(|l| rows(l, columns)).sum::<usize>() > 10
-}
-
-/// The number of the first line that differs.
-fn first_change(before: &str, after: &str) -> usize {
-    let lines = before.split('\n').zip(after.split('\n'));
-    lines.take_while(|(old, new)| old == new).count() + 1
 }
 
 // shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
@@ -982,7 +991,7 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
                 None => String::new(),
             };
             let hint = if diff.collapsed(0) {
-                " The change is folded away: click the arrow by the file name to read it."
+                FOLDED
             } else {
                 scroll_hint(rows_hidden(diff.row_count(), s.agent.cut, || {
                     diff_is_long(diff, panel)
@@ -1337,6 +1346,54 @@ mod tests {
     }
 
     #[test]
+    fn a_new_chat_keeps_the_diff_state_and_the_width() {
+        let mut p = panel();
+        let ask = |after: &str| {
+            UiEvent::Ask(Approval::Edit(Edit {
+                path: "a".into(),
+                before: String::new(),
+                after: after.into(),
+            }))
+        };
+        // Rune tells the width only when it changes, and lines are split to fit in it.
+        p.width = 240.0;
+        p.apply_event(ask("one"));
+        let rev = p.diff.rev();
+        p.new_chat();
+        assert!(p.diff.rev() > rev && p.diff.files().is_empty());
+        let rev = p.diff.rev();
+        p.apply_event(ask(&"a".repeat(40)));
+        assert!(p.diff.rev() > rev);
+        assert_eq!(p.diff.files()[0].hunks[0].lines.len(), 6);
+    }
+
+    #[test]
+    fn another_model_is_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        let ws = Workspace::new(ide.folder.as_ref().unwrap()).unwrap();
+        let mut asked = Vec::new();
+        for (provider, model) in [("A", "m"), ("A", "m"), ("B", "m"), ("B", "n")] {
+            ide.use_model(provider, model);
+            let args = r#"{"path":"a.txt","content":"x"}"#;
+            let replies = vec![call("write_file", args), Ok(Message::assistant("ok"))];
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let go = Some("go".into());
+            ide.agent
+                .send(llm, model.into(), ws.clone(), Vec::new(), go);
+            let before = ide.agent.items.len();
+            until(|| {
+                ide.agent.pump();
+                ide.agent.answer(Decision::AllowSession);
+                !ide.agent.running
+            });
+            let new = &ide.agent.items[before..];
+            asked.push(new.iter().any(|i| matches!(i, Item::Ask { .. })));
+        }
+        assert_eq!(asked, [true, false, true, true]);
+    }
+
+    #[test]
     fn a_new_chat_stops_a_reply_that_is_streaming() {
         let mut f = Fixture::new();
         f.send_to(Arc::new(SlowLlm), Some("go"));
@@ -1513,6 +1570,10 @@ mod tests {
         }
         // Rune lets characters of most scripts be as wide as they are.
         assert_eq!(
+            split_at_columns("\u{1242b}a\n\u{1242b}", 6), // no row has room for it
+            "\u{1242b}\u{21b5}\na\n\u{1242b}"
+        );
+        assert_eq!(
             split_at_columns("\u{1242b}\u{1242b}\u{1242b}abcdefghijk", 18),
             "\u{1242b}\u{1242b}\u{21b5}\n\u{1242b}abcdefghi\u{21b5}\njk"
         );
@@ -1533,15 +1594,16 @@ mod tests {
 
     #[test]
     fn the_first_changed_line_is_told() {
-        for (before, after, line) in [
-            ("", "a", 1),
-            ("a\nb\nc\n", "a\nX\nc\n", 2),
-            ("a\nb\n", "a\nb\nc\n", 3),
-            ("a\nb\n", "a\n", 2),
-            ("a\nb", "a\nb\n", 3),
-            ("a\nb\n", "a\nb\r\n", 2),
-        ] {
-            assert_eq!(first_change(before, after), line, "{before:?} {after:?}");
+        let mut p = panel();
+        let tail = "x".repeat(200);
+        for (before, after, line) in [("a\nb", "a\nb\n", 2), ("a\nb\n", "a\nb\r\n", 2)] {
+            p.apply_event(UiEvent::Ask(Approval::Edit(Edit {
+                path: "a".into(),
+                before: before.replace('b', &tail),
+                after: after.replace('b', &tail),
+            })));
+            assert_eq!(p.split, Some(line), "{before:?} {after:?}");
+            p.answer(Decision::Deny);
         }
     }
 

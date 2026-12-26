@@ -319,6 +319,18 @@ mod tests {
         commands.register(noop("a"));
     }
 
+    /// Only a click on the question may approve what the agent wants to do.
+    #[test]
+    fn no_key_and_no_list_approves_an_agent_action() {
+        let commands = Commands::default_set();
+        for id in ["openide.agent.allow", "openide.agent.allowSession"] {
+            let command = commands.all().iter().find(|c| c.id == id).unwrap();
+            assert_eq!(command.title, "", "{id}");
+            assert_eq!(commands.keys_for(id), None);
+            assert!(!stays_with_app(id, true));
+        }
+    }
+
     #[test]
     fn default_bindings_parse_and_name_a_command() {
         let commands = Commands::default_set();

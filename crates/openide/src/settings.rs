@@ -264,8 +264,20 @@ impl Ide {
         }
         if new != old {
             self.stop_request(&old.name);
+            let moved = server(&old.base_url) != server(&new.base_url);
             self.cfg.providers[i] = new;
             self.save_cfg();
+            if moved {
+                self.agent.forget_allows = true;
+                if self.settings.has_key.get(&old.name) == Some(&true) {
+                    self.notice = Some(format!(
+                        "The saved key for {} was for the old server, so it was removed. Paste the \
+                         key for the new one.",
+                        old.name
+                    ));
+                }
+                self.delete_key_of(old.name);
+            }
         }
     }
 
@@ -490,10 +502,12 @@ impl Ide {
     }
 
     pub fn use_model(&mut self, provider: &str, model: &str) {
-        self.cfg.active = Some(ActiveModel {
+        let chosen = Some(ActiveModel {
             provider: provider.to_owned(),
             model: model.to_owned(),
         });
+        self.agent.forget_allows |= self.cfg.active != chosen;
+        self.cfg.active = chosen;
         self.save_cfg();
     }
 
@@ -620,6 +634,13 @@ fn check_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// The part of a base URL that says who gets the key: scheme, host and port.
+fn server(url: &str) -> String {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let end = url[host..].find('/').map_or(url.len(), |i| host + i);
+    url[..end].to_ascii_lowercase()
+}
+
 fn clean_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
@@ -716,6 +737,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
         right = right.child(
             Callout::danger()
                 .title(notice.clone())
+                .wrap_anywhere()
                 .on_close_tx(|s: &mut Ide, tx: &mut Tx| {
                     run_command(s, "notifications.clearAll", tx)
                 })
@@ -1521,6 +1543,47 @@ mod tests {
             Some((_, Status::Working))
         ));
         assert_eq!(rt.state.cfg, cfg);
+    }
+
+    #[test]
+    fn another_server_does_not_get_the_saved_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "moves".into();
+        let p = cfg.providers[0].clone();
+        keys::set_key(&p.name, "for a").unwrap();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        drain_keys(&mut ide);
+        for same_server in ["https://a/v2", "https://A/v2"] {
+            ide.settings.url = TextEdit::new(same_server);
+            ide.commit_fields();
+            drain_keys(&mut ide);
+            assert_eq!(ide.cfg.providers[0].base_url, same_server);
+            assert_eq!(keys::get_key(&p).as_deref(), Some("for a"));
+            assert_eq!(ide.notice, None);
+        }
+        let mut key = Some("for a");
+        for other in ["https://b/v1", "http://b/v1", "http://b:81/v1"] {
+            keys::set_key(&p.name, key.unwrap()).unwrap();
+            ide.settings.has_key.insert(p.name.clone(), true);
+            ide.settings.url = TextEdit::new(other);
+            ide.commit_fields();
+            let notice = ide.notice.take().unwrap();
+            assert!(notice.contains("removed"), "{notice}");
+            assert!(!notice.contains(key.unwrap()));
+            drain_keys(&mut ide);
+            assert_eq!(keys::get_key(&p), None, "{other}");
+            assert!(!ide.settings.has_key[&p.name]);
+            key = Some("again");
+        }
+        // Without a saved key there is nothing to say, and a key typed along with it is saved.
+        ide.settings.url = TextEdit::new("https://c/v1");
+        ide.settings.key.replace("for c");
+        run(&mut ide, "openide.provider.saveKey");
+        drain_keys(&mut ide);
+        assert_eq!(ide.notice, None);
+        assert_eq!(keys::get_key(&p).as_deref(), Some("for c"));
     }
 
     #[test]
