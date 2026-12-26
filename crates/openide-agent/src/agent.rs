@@ -148,12 +148,18 @@ impl Agent {
                 messages: &self.history,
                 tools: Some(&specs),
             };
-            let reply = llm.stream(
+            let mut reply = llm.stream(
                 &request,
                 &mut |text| host.emit(Event::Text(text.to_string())),
                 cancel,
             )?;
             let calls = reply.tool_calls.clone();
+            // Some servers parse old arguments and reject the whole request.
+            for c in &mut reply.tool_calls {
+                if serde_json::from_str::<serde_json::Map<String, Value>>(&c.arguments).is_err() {
+                    c.arguments = "{}".into();
+                }
+            }
             self.history.push(reply);
             if calls.is_empty() {
                 return Ok(());
@@ -600,6 +606,9 @@ mod tests {
         f.run(&script(vec![call("read_file", r#"{"path":"#), text("ok")]));
         assert!(f.results()[0].starts_with("Invalid arguments: "));
         assert_eq!(f.agent.history.last().unwrap().content, "ok");
+        // What gets sent back to the server must still be a JSON object.
+        let stored = &f.agent.history[2].tool_calls[0].arguments;
+        assert!(serde_json::from_str::<serde_json::Map<String, Value>>(stored).is_ok());
     }
 
     #[test]
