@@ -373,26 +373,42 @@ impl Ide {
     }
 
     pub fn toggle_side_bar(&mut self) {
-        if self.sidebar.is_open() {
-            self.drop_typed_name();
+        if self.sidebar.is_open() && self.drop_typed_name() {
+            self.focus_editor();
         }
         self.sidebar.toggle();
     }
 
-    /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it
-    /// before the field loses the keyboard, which would create or rename the file.
-    fn drop_typed_name(&mut self) {
-        if let Some(id) = self.files.cancel_edit() {
-            self.rename(&id, "");
-        }
+    /// Shows a view of the side bar and gives it the keyboard.
+    pub fn go_to_side(&mut self, side: Side) {
+        self.show_side(side);
+        self.effects.push(Effect::Focus(match side {
+            Side::Explorer => "explorer/tree",
+            Side::Search => "search/query",
+            Side::Scm => return, // Task 13 has its key
+        }));
     }
 
-    /// For the activity bar: the button of the view that shows closes the side bar.
+    /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it
+    /// before the field loses the keyboard, which would create or rename the file. False if none
+    /// was typed.
+    fn drop_typed_name(&mut self) -> bool {
+        let id = self.files.cancel_edit();
+        if let Some(id) = &id {
+            self.rename(id, "");
+        }
+        id.is_some()
+    }
+
+    /// For the activity bar: the button of the view that shows closes the side bar. The button
+    /// leaves the keyboard where it was, so this moves it.
     pub fn press_side(&mut self, side: Side) {
         if self.side == side && self.sidebar.is_open() {
-            self.toggle_side_bar();
+            self.drop_typed_name();
+            self.sidebar.set_open(false);
+            self.focus_editor();
         } else {
-            self.show_side(side);
+            self.go_to_side(side);
         }
     }
 
@@ -1344,13 +1360,24 @@ mod tests {
 
     #[test]
     fn pressing_the_view_that_shows_closes_the_side_bar() {
-        let mut f = Fixture::new(&[]);
+        let mut f = Fixture::new(&["a.txt"]);
+        let effects = |f: &mut Fixture| std::mem::take(&mut f.ide.effects);
         f.ide.press_side(Side::Explorer);
         assert!(!f.ide.sidebar.is_open());
+        // No document to give the keyboard to.
+        assert_eq!(effects(&mut f), [Effect::Blur]);
         f.ide.press_side(Side::Search);
         assert!(f.ide.sidebar.is_open() && f.ide.side == Side::Search);
+        // What is typed next is the query, not text for the file.
+        assert_eq!(effects(&mut f), [Effect::Focus("search/query")]);
+        f.ide.press_side(Side::Explorer);
+        assert_eq!(effects(&mut f), [Effect::Focus("explorer/tree")]);
+        f.ide.press_side(Side::Search);
+        f.open("a.txt");
+        effects(&mut f);
         f.ide.press_side(Side::Search);
         assert!(!f.ide.sidebar.is_open());
+        assert_eq!(effects(&mut f), [Effect::Focus("editor/code")]);
         f.ide.show_side(Side::Search);
         assert!(f.ide.sidebar.is_open());
     }
@@ -1376,27 +1403,36 @@ mod tests {
     #[test]
     fn a_name_half_typed_is_dropped_when_the_side_bar_closes() {
         let mut f = Fixture::new(&["a.txt"]);
-        let closers: [fn(&mut Fixture); 3] = [
-            |f| f.run("workbench.action.toggleSidebarVisibility"),
-            |f| f.run("openide.side.explorer"),
-            |f| f.run("openide.side.search"),
+        f.open("a.txt");
+        let closers: [(fn(&mut Fixture), _); 3] = [
+            (
+                |f| f.run("workbench.action.toggleSidebarVisibility"),
+                "editor/code",
+            ),
+            (|f| f.run("openide.side.explorer"), "editor/code"),
+            (|f| f.run("openide.side.search"), "search/query"),
         ];
-        for close in closers {
+        for (close, focus) in closers {
             for id in ["explorer.newFile", "renameFile"] {
                 f.ide.files.select("a.txt");
                 f.run(id);
                 f.ide.files.editor_mut().unwrap().insert("half");
+                f.ide.effects.clear();
                 close(&mut f);
+                assert_eq!(f.ide.effects, [Effect::Focus(focus)], "{id}");
                 assert!(f.ide.files.editing().is_none(), "{id}");
                 let rows: Vec<_> = f.ide.files.children(None).collect();
                 assert_eq!(rows, ["a.txt"], "{id}");
                 assert!(f.path("a.txt").exists() && !f.path("half").exists());
             }
         }
-        // Opening it drops nothing.
+        // Without a name to drop, the keyboard stays where it is.
         f.ide.sidebar.set_open(false);
+        f.ide.effects.clear();
         f.run("workbench.action.toggleSidebarVisibility");
         assert!(f.ide.sidebar.is_open());
+        f.run("workbench.action.toggleSidebarVisibility");
+        assert!(f.ide.effects.is_empty());
     }
 
     #[test]

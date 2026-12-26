@@ -81,8 +81,7 @@ impl Commands {
             Ide::toggle_side_bar,
         );
         add("workbench.view.explorer", "Show Explorer", |s| {
-            s.show_side(Side::Explorer);
-            s.effects.push(Effect::Focus("explorer/tree"));
+            s.go_to_side(Side::Explorer)
         });
         add("openide.side.explorer", "", |s| {
             s.press_side(Side::Explorer)
