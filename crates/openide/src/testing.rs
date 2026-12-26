@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::{Ide, Overlay, name, poll};
 use crate::commands::{Commands, Place};
+use crate::git::{self, GitError, Limit, Repo};
 
 /// The app with the folder `work` open, and its settings beside that folder.
 pub(crate) struct Fixture {
@@ -131,4 +132,42 @@ pub(crate) fn link_dir(target: &Path, link: &Path) -> bool {
         .args([link, target])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// A new repository with settings of its own, so that those of the machine do not matter. `None`
+/// if there is no git.
+pub(crate) fn repo() -> Option<(tempfile::TempDir, Repo)> {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo {
+        root: dir.path().to_owned(),
+        scrub_env: Vec::new(),
+    };
+    if run_git(&repo, &["init", "-b", "main"]) == Err(GitError::Missing) {
+        println!("git is missing: not tested");
+        return None;
+    }
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+        ("core.hooksPath", ".git/hooks"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    Some((dir, repo))
+}
+
+fn run_git(repo: &Repo, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let limit = Limit {
+        time: Duration::from_secs(30),
+        bytes: 1 << 20,
+    };
+    git::run(repo, args, b"", limit)
+}
+
+/// What git prints. For a test's own commits.
+pub(crate) fn git(repo: &Repo, args: &[&str]) -> String {
+    let out = run_git(repo, args).unwrap_or_else(|e| panic!("{args:?}: {e:?}"));
+    String::from_utf8(out).unwrap()
 }

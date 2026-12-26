@@ -7,10 +7,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +23,7 @@ use crate::agent_panel::visible_texts;
 use crate::app::{Effect, Ide, Overlay, Wake, name, new_diff, run_command};
 use crate::bulk::BUSY;
 use crate::doc::{Doc, Eol, Opened, denormalise, normalise};
+use crate::git::{self, GitError, Repo};
 use crate::procs::agent_under;
 use crate::watch::Changes;
 use crate::{editor, explorer};
@@ -40,7 +39,7 @@ pub const DEFAULT_AGENTS: &[&str] = &[
 ];
 
 /// Files with more text are not followed, and saves of them not remembered.
-const MAX_TEXT: usize = 512 * 1024;
+pub(crate) const MAX_TEXT: usize = 512 * 1024;
 /// Text kept for baselines, and again for the session.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BASELINES: usize = 256;
@@ -52,7 +51,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const OWN: Duration = Duration::from_secs(3);
 const UNKNOWN: &str = "its earlier text is not known";
 const SCAN: Duration = Duration::from_secs(1);
-const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const WAKE: WakeKey = WakeKey::new(0x666f_6c6c_6f77);
 /// The key of the highlight on the first changed line, for scrolling to it.
 pub const FIRST_LINE: &str = "follow/line";
@@ -864,40 +862,18 @@ fn git_head(
     Ok(Some((text, eol)))
 }
 
-/// What git prints, if it succeeds and that is text. An error is a git that hangs, or one whose
-/// answer got lost.
+/// What git prints, if it succeeds and that is text. An error is a git that hangs. Only for what
+/// starts no other program: git gets the app's whole environment.
 fn git(root: &Path, args: &[&str]) -> Result<Option<String>, RecvTimeoutError> {
-    let mut git = Command::new("git");
-    git.args(args)
-        .current_dir(root)
-        // Never asks a server for a file that a partial clone lacks.
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut git, 0x0800_0000); // no window
-    let Ok(mut child) = git.spawn() else {
-        return Ok(None);
+    let repo = Repo {
+        root: root.to_owned(),
+        scrub_env: Vec::new(),
     };
-    let (tx, rx) = channel();
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let read = out.take(MAX_TEXT as u64 + 1).read_to_end(&mut bytes);
-            tx.send(read.is_ok().then_some(bytes)).ok();
-        });
+    match git::run(&repo, args, b"", git::BLOB) {
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+        Err(GitError::Timeout) => Err(RecvTimeoutError::Timeout),
+        Err(_) => Ok(None),
     }
-    let got = rx.recv_timeout(GIT_TIMEOUT);
-    let whole = |b: &Vec<u8>| b.len() <= MAX_TEXT;
-    let text = got.map(|b| b.filter(whole).and_then(|b| String::from_utf8(b).ok()));
-    // It has ended, or hangs, or writes more than is wanted.
-    let ended = text.is_ok() && matches!(&text, Ok(Some(_)));
-    if !ended {
-        child.kill().ok();
-    }
-    let worked = child.wait().is_ok_and(|s| s.success());
-    text.map(|t| t.filter(|_| worked))
 }
 
 impl Ide {
@@ -1604,6 +1580,7 @@ fn question(change: &Change, k: &Kit, layer: &mut Vec<El>) {
 mod tests {
     use super::*;
     use crate::testing;
+    use std::process::{Command, Stdio};
 
     fn none() -> Option<(String, Eol)> {
         None

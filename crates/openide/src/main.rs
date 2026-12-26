@@ -14,6 +14,8 @@ mod explorer;
 mod file_ops;
 mod find;
 mod follow;
+#[allow(dead_code)] // Task 13 uses it
+mod git;
 mod inline_edit;
 mod keymap;
 mod keys;

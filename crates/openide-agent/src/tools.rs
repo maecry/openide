@@ -312,21 +312,30 @@ fn shell(cmd: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd");
         // raw_arg: cmd.exe does not understand the backslash quoting that `args` applies.
-        c.raw_arg(format!("/S /C \"{cmd}\""))
-            .creation_flags(CREATE_NO_WINDOW);
+        c.raw_arg(format!("/S /C \"{cmd}\""));
         // Else a git.bat in the (untrusted) project runs when the user approves `git status`.
         c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
-        c.args(["-c", cmd]).process_group(0);
+        c.args(["-c", cmd]);
         c
+    }
+}
+
+/// For every program the app starts: no window, a process group for `kill_tree`, and without the
+/// variables in `scrub_env`, which hold API keys.
+pub fn prepare(command: &mut Command, scrub_env: &[String]) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(not(windows))]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    for name in scrub_env.iter().filter(|n| !n.is_empty()) {
+        command.env_remove(name);
     }
 }
 
@@ -336,9 +345,10 @@ fn is_network_root(root: &Path) -> bool {
     root.as_os_str().as_encoded_bytes().starts_with(br"\\")
 }
 
+/// Ends a child started after `prepare`, with all that runs below it.
 // shortcut: a grandchild whose parent already exited escapes taskkill; use a job object if
 // that turns out to happen (needs windows-sys).
-fn kill_tree(child: &mut Child) {
+pub fn kill_tree(child: &mut Child) {
     let pid = child.id();
     let mut killer = if cfg!(windows) {
         let mut c = Command::new("taskkill");
@@ -390,9 +400,7 @@ pub fn run_command(
     command
         .stdout(writer.try_clone().map_err(err)?)
         .stderr(writer);
-    for name in scrub_env.iter().filter(|n| !n.is_empty()) {
-        command.env_remove(name);
-    }
+    prepare(&mut command, scrub_env);
     let mut child = command.spawn().map_err(err)?;
     drop(command); // closes our copies of the write end, so the reader can see EOF
 
