@@ -17,7 +17,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::commands::{Commands, stays_with_app};
+use crate::commands::{Commands, Place};
 use crate::doc::{Doc, Opened};
 use crate::find;
 use crate::follow::{self, Follow, Following};
@@ -51,6 +51,8 @@ pub struct Ide {
     /// What commands asked of the window, until `run_effects`.
     pub effects: Vec<Effect>,
     pub sidebar: PaneState,
+    /// What the side bar shows while it is open.
+    pub side: Side,
     pub right: PaneState,
     pub tab_drag: TabDragState,
     /// Where the explorer's context menu is open.
@@ -80,6 +82,17 @@ pub struct Ide {
     /// Part of a row the wheel has turned.
     pub wheel_rest: f32,
     waker: Arc<OnceLock<Waker>>,
+}
+
+/// The views of the side bar.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Side {
+    #[default]
+    Explorer,
+    #[allow(dead_code)] // Task 3 uses it
+    Search,
+    #[allow(dead_code)] // Task 13 uses it
+    Scm,
 }
 
 pub enum Overlay {
@@ -157,6 +170,7 @@ impl Ide {
             overlay: Overlay::None,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
+            side: Side::default(),
             right: PaneState::new(320.0).range(240.0, 560.0),
             tab_drag: TabDragState::new(),
             menu: None,
@@ -336,6 +350,40 @@ impl Ide {
         self.docs.iter().position(|d| self.tab_id(&d.path) == id)
     }
 
+    /// Opens the side bar if need be.
+    pub fn show_side(&mut self, side: Side) {
+        self.side = side;
+        self.sidebar.set_open(true);
+    }
+
+    /// For the activity bar: the button of the view that shows closes the side bar.
+    pub fn press_side(&mut self, side: Side) {
+        if self.side == side && self.sidebar.is_open() {
+            self.sidebar.set_open(false);
+        } else {
+            self.show_side(side);
+        }
+    }
+
+    /// The key as the focused editor has it. Every place that reads a key of the editor asks here.
+    pub fn editor_key(&self, key: &'static str) -> &'static str {
+        key
+    }
+
+    /// What has the keyboard, given whether it is inside the element with a key.
+    pub fn place(&self, focus_within: impl Fn(&str) -> bool) -> Place {
+        if focus_within(terminal_view::VIEW) {
+            Place::Terminal
+        } else if focus_within(self.editor_key("editor/code")) {
+            Place::Editor
+        } else if focus_within("explorer/tree") && self.files.editing().is_none() {
+            Place::Explorer
+        } else {
+            // Also a name being typed in the tree: the tree's own keys belong to its field.
+            Place::Elsewhere
+        }
+    }
+
     /// Saves, or asks first if the file changed on disk since it was read.
     pub fn save_active(&mut self) {
         let Some(i) = self.active else { return };
@@ -502,15 +550,17 @@ impl Ide {
                     self.shut_down();
                     tx.close_window()
                 }
-                Effect::Focus(key) => tx.focus(key, false),
+                Effect::Focus(key) => tx.focus(self.editor_key(key), false),
                 Effect::Blur => tx.blur(),
                 Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
-                Effect::ShowMatch => {
-                    tx.scroll_center_unless_visible_in("editor/body", find::CURRENT)
-                }
-                Effect::ShowFollowed => {
-                    tx.scroll_center_unless_visible_in("editor/body", follow::FIRST_LINE)
-                }
+                Effect::ShowMatch => tx.scroll_center_unless_visible_in(
+                    self.editor_key("editor/body"),
+                    self.editor_key(find::CURRENT),
+                ),
+                Effect::ShowFollowed => tx.scroll_center_unless_visible_in(
+                    self.editor_key("editor/body"),
+                    self.editor_key(follow::FIRST_LINE),
+                ),
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::Copy(text) => tx.copy(text),
                 Effect::PasteIntoTerminal(id) => {
@@ -587,12 +637,10 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
         return false;
     }
-    let Some(id) = s.commands.for_event(ev, tx) else {
+    let place = s.place(|key| tx.focus_within(key));
+    let Some(id) = s.commands.for_event(ev, tx, place) else {
         return false;
     };
-    if !stays_with_app(id, tx.focus_within(terminal_view::VIEW)) {
-        return false;
-    }
     run_command(s, id, tx);
     true
 }
@@ -647,12 +695,13 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
     .on_change(|s: &mut Ide, share| s.panel_split = share)
     .build(k);
+    let (side_label, side) = match s.side {
+        Side::Explorer => ("Explorer", explorer::view(s, k, &mut layer)),
+        Side::Search => ("Search", col()),
+        Side::Scm => ("Source Control", col()),
+    };
     let panes = SplitView::new(main)
-        .sidebar(
-            &s.sidebar,
-            |s: &mut Ide| &mut s.sidebar,
-            explorer::view(s, k, &mut layer),
-        )
+        .sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side)
         .inspector(
             &s.right,
             |s: &mut Ide| &mut s.right,
@@ -661,7 +710,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .titlebar(false)
         .flat_main(true)
         .sidebar_padding(0.0, 0.0)
-        .region_labels("Explorer", "Agent")
+        .region_labels(side_label, "Agent")
         .build(k);
     let middle = row()
         .w_full()
@@ -675,7 +724,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     quick_open::view(s, k, &mut layer);
     settings::view(s, k, &mut layer);
     follow::view(s, k, &mut layer);
-    let width = cx.layout_size("editor/top").map(|z| z[0]);
+    let width = cx.layout_size(s.editor_key("editor/top")).map(|z| z[0]);
     inline_edit::view(s, width, k, &mut layer);
     let mut status = follow::status(s, k);
     status.extend([
@@ -696,11 +745,12 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
 }
 
 fn activity_bar(s: &Ide, k: &Kit) -> El {
-    let button = |icon, open, key, id: &'static str| {
+    // `title` is the command that gives the label: an answer such as `openide.side.explorer` has none.
+    let button = |icon, open, key, id: &'static str, title: &str| {
         IconButton::new(icon)
             .control_size(ControlSize::Large)
             .variant(IconButtonVariant::GhostMuted)
-            .label(s.commands.title(id))
+            .label(s.commands.title(title))
             .expanded(open)
             .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
             .build(k)
@@ -714,14 +764,16 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
         .items_center()
         .child(button(
             &icons::FILE_TREE,
-            s.sidebar.is_open(),
+            s.sidebar.is_open() && s.side == Side::Explorer,
             "activity/explorer",
-            "workbench.action.toggleSidebarVisibility",
+            "openide.side.explorer",
+            "workbench.view.explorer",
         ))
         .child(button(
             &icons::SPEECH_BUBBLE,
             s.right.is_open(),
             "activity/agent",
+            "workbench.action.toggleAuxiliaryBar",
             "workbench.action.toggleAuxiliaryBar",
         ))
         .child(button(
@@ -729,12 +781,14 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             s.panel_open,
             "activity/terminal",
             "workbench.action.terminal.toggleTerminal",
+            "workbench.action.terminal.toggleTerminal",
         ))
         .child(col().grow(1.0))
         .child(button(
             &icons::SETTINGS_GEAR,
             matches!(s.overlay, Overlay::Settings),
             "activity/settings",
+            "workbench.action.openSettings",
             "workbench.action.openSettings",
         ))
 }
@@ -774,61 +828,9 @@ fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Fixture, poll_until};
     use rune_kit::diff::FileDiff;
     use std::fs;
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-        ide: Ide,
-    }
-
-    impl Fixture {
-        fn new(files: &[&str]) -> Fixture {
-            let dir = tempfile::tempdir().unwrap();
-            fs::create_dir(dir.path().join("work")).unwrap();
-            for f in files {
-                fs::write(dir.path().join("work").join(f), "text\n").unwrap();
-            }
-            let mut ide = Ide::new(dir.path().join("cfg/config.json"));
-            ide.open_folder(dir.path().join("work"));
-            Fixture { dir, ide }
-        }
-
-        fn path(&self, f: &str) -> PathBuf {
-            self.dir.path().join("work").join(f)
-        }
-
-        fn open(&mut self, f: &str) {
-            self.ide.open_file(&self.path(f));
-        }
-
-        fn edit(&mut self) {
-            let i = self.ide.active.unwrap();
-            self.ide.docs[i].text.insert("new ");
-        }
-
-        fn run(&mut self, id: &str) {
-            assert!(Commands::run(&mut self.ide, id));
-        }
-
-        fn asks(&self) -> bool {
-            matches!(self.ide.overlay, Overlay::Confirm(_))
-        }
-
-        /// Presses a button of the open question.
-        fn answer(&mut self, id: &str) {
-            let Overlay::Confirm(c) = std::mem::replace(&mut self.ide.overlay, Overlay::None)
-            else {
-                panic!("no question")
-            };
-            assert!(c.buttons.iter().any(|b| b.1 == id));
-            self.run(id);
-        }
-
-        fn names(&self) -> Vec<String> {
-            self.ide.docs.iter().map(|d| name(&d.path)).collect()
-        }
-    }
 
     /// Step 0: a diff. Step 1: nothing. Step 2: `filler` elements. Step 3: one more, whose size
     /// the view asks for, so that Rune lays out twice.
@@ -1067,16 +1069,6 @@ mod tests {
         assert!(f.ide.effects.is_empty() && f.ide.notice.is_none());
     }
 
-    /// Polls as the window does, until `done` or five seconds have passed.
-    fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
-        let start = std::time::Instant::now();
-        while !done(ide) {
-            assert!(start.elapsed().as_secs() < 5, "nothing arrived");
-            poll(ide);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn a_change_on_disk_reaches_tabs_tree_and_quick_open() {
         let mut f = Fixture::new(&["a.txt"]);
@@ -1269,5 +1261,51 @@ mod tests {
         assert!(!f.ide.docs[0].text.has_history());
         f.run("closeFindWidget");
         assert!(f.ide.find.is_none());
+    }
+
+    #[test]
+    fn pressing_the_view_that_shows_closes_the_side_bar() {
+        let mut f = Fixture::new(&[]);
+        f.ide.press_side(Side::Explorer);
+        assert!(!f.ide.sidebar.is_open());
+        f.ide.press_side(Side::Search);
+        assert!(f.ide.sidebar.is_open() && f.ide.side == Side::Search);
+        f.ide.press_side(Side::Search);
+        assert!(!f.ide.sidebar.is_open());
+        f.ide.show_side(Side::Search);
+        assert!(f.ide.sidebar.is_open());
+    }
+
+    #[test]
+    fn what_the_explorer_does_brings_its_view_back() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for id in ["workbench.view.explorer", "explorer.newFile", "renameFile"] {
+            f.ide.files.select("a.txt");
+            f.ide.show_side(Side::Search);
+            f.run(id);
+            assert_eq!(f.ide.side, Side::Explorer, "{id}");
+        }
+        f.ide.effects.clear();
+        // Unlike the button, the command never closes it.
+        f.run("workbench.view.explorer");
+        assert!(f.ide.sidebar.is_open());
+        assert_eq!(f.ide.effects, [Effect::Focus("explorer/tree")]);
+    }
+
+    #[test]
+    fn the_place_is_what_has_the_keyboard() {
+        let mut f = Fixture::new(&["a.txt"]);
+        for (key, place) in [
+            (terminal_view::VIEW, Place::Terminal),
+            ("editor/code", Place::Editor),
+            ("explorer/tree", Place::Explorer),
+            ("find/query", Place::Elsewhere),
+        ] {
+            assert_eq!(f.ide.place(|k| k == key), place, "{key}");
+        }
+        f.ide.files.select("a.txt");
+        f.run("renameFile");
+        assert_eq!(f.ide.place(|k| k == "explorer/tree"), Place::Elsewhere);
+        assert_eq!(f.ide.place(|k| k == "editor/code"), Place::Editor);
     }
 }

@@ -19,6 +19,8 @@ mod settings;
 mod status;
 mod terminal;
 mod terminal_view;
+#[cfg(test)]
+mod testing;
 mod watch;
 
 use std::path::Path;

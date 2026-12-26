@@ -615,7 +615,7 @@ fn grid_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{Commands, stays_with_app};
+    use crate::commands::{Commands, Place, applies};
     use std::ffi::OsStr;
 
     fn key(key: Key, mods: Mods) -> KeyEvent {
@@ -629,7 +629,14 @@ mod tests {
             let id = c
                 .for_keys(keys)
                 .unwrap_or_else(|| panic!("{keys} is not bound"));
-            stays_with_app(id, in_terminal)
+            applies(
+                id,
+                if in_terminal {
+                    Place::Terminal
+                } else {
+                    Place::Editor
+                },
+            )
         };
         for keys in [
             "mod+w", "mod+b", "mod+o", "mod+s", "mod+p", "mod+k", "mod+f", "mod+g", "f3",

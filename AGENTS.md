@@ -34,6 +34,7 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
 `"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first; it types about 30 characters a second, and a step before it is done sends the rest elsewhere. `file-dialog` answers a dialog that is
 already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
 In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
+A closed `SplitView` pane stays in `elements` (opacity 0, no width, not focusable); only `accessibility` shows that it is gone.
 Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
 
 ## App, state, background threads
@@ -69,7 +70,7 @@ App::new(AppSpec {
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
 
 ## Keys and commands
-In OpenIDE keys, menus and buttons only call `app::run_command(s, id, tx)`. A command (`commands.rs`) is `fn(&mut Ide)`; for what needs a
+In OpenIDE keys, menus and buttons only call `app::run_command(s, id, tx)`. Where a key works: `commands::applies(id, Place)`. A command (`commands.rs`) is `fn(&mut Ide)`; for what needs a
 `Tx` it pushes an `app::Effect`. The pattern under it:
 ```rust
 fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_capture; true consumes the key
@@ -165,7 +166,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 ## Terminal
 - `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user
   runs in it is a descendant. `terminal.rs` is the model without Rune types, `terminal_view.rs` the panel, its commands and input.
-- A focused terminal gets every key except those `commands::stays_with_app` keeps (Ctrl+`, Ctrl+1, Ctrl+Shift+C, Ctrl+Shift+V). Add to that list with care.
+- A focused terminal gets every key except those `commands::applies` allows in `Place::Terminal` (Ctrl+`, Ctrl+1, Ctrl+Shift+C, Ctrl+Shift+V). Add to that list with care.
 - The whole screen is one element: `grid(cols, cell_w, cell_h, rows: Vec<Rc<GridRow>>)`, made by Rune for terminals. A `GridRow` is a line with spans,
   `.fill(from, to, color)` behind it, and `.cell_rich(col, width, ..)` for glyphs that must keep their column (wide ones, those from a fallback font).
   `.grid_caret_color` draws over the character, so the cursor is a fill. Colours: `rune_kit::AnsiPalette::from_kit(k)`.

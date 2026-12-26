@@ -11,7 +11,7 @@ use openide_agent::tools::in_git_repo;
 use rune::{El, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
 
-use crate::app::{Confirm, Effect, Ide, Overlay, entry_path, name, run_command};
+use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
 
 /// Ends the id of the row a new file's name is typed in. A real path never holds `//`.
 const NEW: &str = "//new";
@@ -207,7 +207,7 @@ impl Ide {
         insert(&mut self.files, dir.as_deref(), node);
         self.files.sort_by(order);
         self.files.begin_edit(&row, "");
-        self.sidebar.set_open(true);
+        self.show_side(Side::Explorer);
         self.effects.push(Effect::ShowRow(row));
     }
 
@@ -217,7 +217,7 @@ impl Ide {
             return;
         };
         self.files.begin_edit_stem(&id, name);
-        self.sidebar.set_open(true);
+        self.show_side(Side::Explorer);
         self.effects.push(Effect::ShowRow(id));
     }
 

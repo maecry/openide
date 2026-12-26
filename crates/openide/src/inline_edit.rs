@@ -533,14 +533,14 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
         }
     };
     Popover::new("inline/box")
-        .anchor_key("editor/top")
+        .anchor_key(s.editor_key("editor/top"))
         .placement(Placement::Bottom)
-        .boundary("editor/pane")
+        .boundary(s.editor_key("editor/pane"))
         .width(width)
         .label("Edit selection")
         .open(true)
         .close_on_escape(false) // `body` does that
-        .focus_return_key("editor/code")
+        .focus_return_key(s.editor_key("editor/code"))
         // A press outside. It must not throw away a reply.
         .on_close_tx(move |s: &mut Ide, tx: &mut Tx| {
             if matches!(&s.overlay, Overlay::InlineEdit(e) if matches!(e.stage, Stage::Ask(_))) {

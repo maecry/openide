@@ -1129,7 +1129,7 @@ pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
     let stage = |s: &Ide| s.following.stage.as_ref().map(|x| x.number);
     let before = stage(s);
-    let hit = s.follow_step(now, tx.focus_within("editor/pane"));
+    let hit = s.follow_step(now, tx.focus_within(s.editor_key("editor/pane")));
     if stage(s) != before {
         // Else Rune shows at once what no input caused.
         tx.animated();

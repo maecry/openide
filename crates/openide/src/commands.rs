@@ -3,7 +3,7 @@
 use openide_agent::agent::Decision;
 use rune::{Chord, KeyEvent, Tx};
 
-use crate::app::{Effect, Ide, Overlay};
+use crate::app::{Effect, Ide, Overlay, Side};
 use crate::terminal_view::KILL;
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
@@ -11,13 +11,30 @@ const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
 const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
 
+/// What has the keyboard, as far as key bindings care.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    Editor,
+    Explorer,
+    Terminal,
+    Elsewhere,
+}
+
+const PLACES: [Place; 4] = [
+    Place::Editor,
+    Place::Explorer,
+    Place::Terminal,
+    Place::Elsewhere,
+];
+
 /// Whether a bound key runs its command, or goes on to what has the keyboard. A terminal gets
 /// every key but these few: the programs in it have their own use for the rest.
-pub fn stays_with_app(id: &str, in_terminal: bool) -> bool {
+pub fn applies(id: &str, place: Place) -> bool {
     match id {
-        COPY | PASTE => in_terminal,
+        COPY | PASTE => place == Place::Terminal,
         TOGGLE_TERMINAL | FOCUS_EDITOR => true,
-        _ => !in_terminal,
+        "renameFile" | "deleteFile" => place == Place::Explorer,
+        _ => place != Place::Terminal,
     }
 }
 
@@ -63,6 +80,13 @@ impl Commands {
             "Toggle Side Bar",
             |s| s.sidebar.toggle(),
         );
+        add("workbench.view.explorer", "Show Explorer", |s| {
+            s.show_side(Side::Explorer);
+            s.effects.push(Effect::Focus("explorer/tree"));
+        });
+        add("openide.side.explorer", "", |s| {
+            s.press_side(Side::Explorer)
+        });
         add(
             "workbench.action.toggleAuxiliaryBar",
             "Toggle Agent Panel",
@@ -190,6 +214,7 @@ impl Commands {
         c.bind("mod+w", "workbench.action.closeActiveEditor");
         c.bind("mod+shift+w", "workbench.action.closeWindow");
         c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
+        c.bind("mod+shift+e", "workbench.view.explorer");
         c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
         c.bind("mod+p", "workbench.action.quickOpen");
         c.bind("mod+shift+p", "workbench.action.showCommands");
@@ -217,9 +242,14 @@ impl Commands {
     }
 
     /// `keys` as `rune::Chord` reads them: "mod+shift+p", where `mod` is Ctrl, or Cmd on a Mac.
-    /// Panics if they are bound already.
+    /// Panics if they are bound already to a command that applies in one of the same places.
     pub fn bind(&mut self, keys: &'static str, id: &'static str) {
-        assert!(self.for_keys(keys).is_none(), "{keys} bound twice");
+        let clash = |other| PLACES.iter().any(|&p| applies(id, p) && applies(other, p));
+        let taken = self
+            .keys
+            .iter()
+            .any(|&(k, other)| k == keys && clash(other));
+        assert!(!taken, "{keys} bound twice");
         self.keys.push((keys, id));
     }
 
@@ -239,6 +269,7 @@ impl Commands {
         true
     }
 
+    #[allow(dead_code)] // only tests use it now
     pub fn for_keys(&self, keys: &str) -> Option<&'static str> {
         self.keys
             .iter()
@@ -251,9 +282,11 @@ impl Commands {
         self.keys.iter().find(|(_, x)| *x == id).map(|(k, _)| *k)
     }
 
-    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx) -> Option<&'static str> {
+    /// The first command bound to this key that applies in `place`.
+    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx, place: Place) -> Option<&'static str> {
         self.keys
             .iter()
+            .filter(|(_, id)| applies(id, place))
             .find(|(k, _)| Chord::parse(k).is_ok_and(|c| c.matches_tx(ev, tx)))
             .map(|(_, id)| *id)
     }
@@ -327,7 +360,7 @@ mod tests {
             let command = commands.all().iter().find(|c| c.id == id).unwrap();
             assert_eq!(command.title, "", "{id}");
             assert_eq!(commands.keys_for(id), None);
-            assert!(!stays_with_app(id, true));
+            assert!(!applies(id, Place::Terminal));
         }
     }
 
@@ -338,5 +371,41 @@ mod tests {
             assert!(Chord::parse(keys).is_ok(), "{keys}");
             assert!(commands.all().iter().any(|c| c.id == *id), "{id}");
         }
+    }
+
+    #[test]
+    fn keys_apply_by_place() {
+        use Place::*;
+        let save = "workbench.action.files.save";
+        assert!(!applies(save, Terminal));
+        assert!(
+            [Editor, Explorer, Elsewhere]
+                .iter()
+                .all(|p| applies(save, *p))
+        );
+        // From the find field too.
+        assert!(applies("editor.action.nextMatchFindAction", Elsewhere));
+        assert!(applies(TOGGLE_TERMINAL, Terminal));
+        assert!(applies(COPY, Terminal) && !applies(COPY, Editor));
+        for id in ["renameFile", "deleteFile"] {
+            assert!(applies(id, Explorer));
+            assert!(
+                [Editor, Terminal, Elsewhere]
+                    .iter()
+                    .all(|p| !applies(id, *p))
+            );
+        }
+    }
+
+    #[test]
+    fn one_key_for_two_places() {
+        let mut commands = Commands::default();
+        commands.bind("f2", "renameFile");
+        commands.bind("f2", COPY);
+        // Saving works in the explorer too.
+        let third = std::panic::AssertUnwindSafe(|| {
+            commands.bind("f2", "workbench.action.files.save");
+        });
+        assert!(std::panic::catch_unwind(third).is_err());
     }
 }

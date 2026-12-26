@@ -15,6 +15,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+F, F3, Shift+F3 | Find, next, previous |
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
 | Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
+| Ctrl+Shift+E | Go to the file tree |
 | Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
