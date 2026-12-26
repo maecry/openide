@@ -32,18 +32,19 @@ pub struct Config {
 }
 
 impl Config {
-    /// Missing or unreadable file gives the default. A file that does not
-    /// parse is renamed to `<name>.bad` first, so a later save cannot lose it.
-    pub fn load(path: &Path) -> Config {
-        let Ok(bytes) = fs::read(path) else {
-            return Config::default();
+    /// A missing file gives the default. After an error the caller must not `save` over the file,
+    /// which is still there with everything in it.
+    pub fn load(path: &Path) -> io::Result<Config> {
+        let bytes = match fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+            read => read?,
         };
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            let mut bad = path.as_os_str().to_owned();
-            bad.push(".bad");
-            // Nothing useful to do if this fails: the app still has to start.
-            let _ = fs::rename(path, bad);
-            Config::default()
+        // Some editors on Windows put a byte order mark in front.
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        serde_json::from_slice(json).map_err(|e| {
+            // Not serde's own words: they can quote a value, and a key may have been put there.
+            let at = format!("not valid at line {}, column {}", e.line(), e.column());
+            io::Error::new(io::ErrorKind::InvalidData, at)
         })
     }
 
@@ -126,24 +127,37 @@ mod tests {
     fn load_missing_is_default() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
-            Config::load(&tmp.path().join("nope.json")),
+            Config::load(&tmp.path().join("nope.json")).unwrap(),
             Config::default()
         );
     }
 
     #[test]
-    fn load_garbage_is_default() {
+    fn load_garbage_is_an_error_and_keeps_the_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
-        for garbage in [&b"{{{"[..], &b"\xff\xfe"[..]] {
+        for garbage in [
+            &b"{{{"[..],
+            b"\xff\xfe",
+            b"",
+            br#"{"providers": ["sk-secret"]}"#,
+        ] {
             fs::write(&path, garbage).unwrap();
-            assert_eq!(Config::load(&path), Config::default());
-            assert!(!path.exists());
-            assert_eq!(
-                fs::read(tmp.path().join("config.json.bad")).unwrap(),
-                garbage
-            );
+            let error = Config::load(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!error.to_string().contains("sk-secret"));
+            assert_eq!(fs::read(&path).unwrap(), garbage);
         }
+        // Not a file at all: there, but it cannot be read.
+        assert!(Config::load(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn load_skips_a_byte_order_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, b"\xef\xbb\xbf{\"dark\": true}").unwrap();
+        assert_eq!(Config::load(&path).unwrap().dark, Some(true));
     }
 
     #[test]
@@ -153,7 +167,7 @@ mod tests {
         sample().save(&path).unwrap();
         // A second save must replace the existing file.
         sample().save(&path).unwrap();
-        assert_eq!(Config::load(&path), sample());
+        assert_eq!(Config::load(&path).unwrap(), sample());
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
@@ -175,7 +189,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         fs::write(&path, r#"{"future": 1, "dark": false}"#).unwrap();
-        assert_eq!(Config::load(&path).dark, Some(false));
+        assert_eq!(Config::load(&path).unwrap().dark, Some(false));
     }
 
     #[test]

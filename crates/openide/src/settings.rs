@@ -183,6 +183,10 @@ impl Ide {
         if !self.settings.adding {
             return;
         }
+        if self.cfg_error.is_some() {
+            // It could not be kept, and below, the key of a provider in the unread file would go.
+            return self.save_cfg();
+        }
         let p = Provider {
             name: self.settings.name.text.trim().to_owned(),
             base_url: clean_base_url(&self.settings.url.text),
@@ -497,7 +501,6 @@ impl Ide {
     /// the key is read from the credential store by the first request, on the caller's thread, so
     /// call `stream` off the UI thread. The client keeps that key and server for its life, so ask
     /// for a new one for each run.
-    #[allow(dead_code)] // shortcut: for the agent panel, remove when that calls it
     pub fn active_llm(&self) -> Option<(Arc<dyn Llm>, String)> {
         if cfg!(debug_assertions)
             && let Some(llm) = fake_llm(std::env::var("OPENIDE_FAKE_LLM").ok())
@@ -1114,7 +1117,7 @@ mod tests {
     }
 
     fn saved(dir: &Path) -> Config {
-        Config::load(&dir.join("config.json"))
+        Config::load(&dir.join("config.json")).unwrap()
     }
 
     fn run(ide: &mut Ide, id: &str) {
@@ -1601,6 +1604,25 @@ mod tests {
         poll_until(&mut ide, |s| s.settings.has_key.contains_key("Mistral"));
         assert!(!ide.settings.has_key["Mistral"]);
         assert_eq!(keys::get_key(&ide.cfg.providers[0]), None);
+    }
+
+    #[test]
+    fn no_provider_is_added_and_no_key_deleted_while_the_settings_are_unread() {
+        keys::set_key("unread", "stored").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), "{").unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        run(&mut ide, "workbench.action.openSettings");
+        ide.notice = None;
+        ide.settings.name = TextEdit::new("unread");
+        ide.settings.url = TextEdit::new("https://h/v1");
+        run(&mut ide, "openide.provider.confirmAdd");
+        drain_keys(&mut ide);
+        assert!(ide.cfg.providers.is_empty() && ide.notice == ide.cfg_error);
+        assert_eq!(
+            keys::get_key(&provider("unread", "", &[])).as_deref(),
+            Some("stored")
+        );
     }
 
     #[test]

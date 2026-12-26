@@ -35,6 +35,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Ide {
     cfg_path: PathBuf,
+    /// Why the settings file could not be read. While set, nothing is saved over it.
+    pub cfg_error: Option<String>,
     pub cfg: Config,
     pub commands: Commands,
     pub folder: Option<PathBuf>,
@@ -129,9 +131,20 @@ pub enum Effect {
 impl Ide {
     pub fn new(cfg_path: PathBuf) -> Ide {
         let waker = Arc::default();
+        let (cfg, cfg_error) = match Config::load(&cfg_path) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => {
+                let why = format!(
+                    "Could not read {}: {e}. The file is kept, and settings are not saved until it \
+                     can be read. Correct it or move it away, then start OpenIDE again.",
+                    cfg_path.display()
+                );
+                (Config::default(), Some(why))
+            }
+        };
         Ide {
             agent: AgentPanel::new(wake_with(&waker)),
-            cfg: Config::load(&cfg_path),
+            cfg,
             cfg_path,
             commands: Commands::default_set(),
             folder: None,
@@ -139,7 +152,8 @@ impl Ide {
             docs: Vec::new(),
             active: None,
             target: None,
-            notice: None,
+            notice: cfg_error.clone(),
+            cfg_error,
             overlay: Overlay::None,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
@@ -189,6 +203,10 @@ impl Ide {
                     if let Some(i) = self.active {
                         self.docs[i].text.focused = true;
                     }
+                    // Opening a file took it away.
+                    if self.notice.is_none() {
+                        self.notice.clone_from(&self.cfg_error);
+                    }
                 }
                 Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
             },
@@ -235,6 +253,10 @@ impl Ide {
 
     /// Writes `cfg`; on failure `notice` says why.
     pub fn save_cfg(&mut self) {
+        if self.cfg_error.is_some() {
+            self.notice.clone_from(&self.cfg_error);
+            return;
+        }
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.notice = Some(format!("Could not save the settings: {e}"));
         }
@@ -847,6 +869,47 @@ mod tests {
         assert_eq!(again.folder, f.ide.folder);
         assert!(again.folder.is_some() && again.files.contains("a.txt"));
         assert!(!again.folder.unwrap().to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    /// Starts with `cfg/config.json` as it is and does what saves the settings.
+    fn start_and_save(f: &Fixture) -> Ide {
+        let mut ide = Ide::new(f.dir.path().join("cfg/config.json"));
+        ide.open_start(Some(&f.path("a.txt")));
+        assert!(ide.notice.as_ref().unwrap().contains("not saved"));
+        ide.notice = None;
+        ide.use_model("P", "m");
+        assert!(ide.notice.as_ref().unwrap().contains("not saved"));
+        ide
+    }
+
+    #[test]
+    fn settings_that_do_not_parse_are_kept() {
+        let f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/config.json");
+        for bad in [r#"{"providers": ["sk-secret"]}"#, "{", ""] {
+            fs::write(&path, bad).unwrap();
+            let ide = start_and_save(&f);
+            assert!(!ide.notice.unwrap().contains("sk-secret"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_that_were_locked_at_start_are_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/config.json");
+        let mut own = Ide::new(path.clone());
+        own.cfg.dark = Some(true);
+        own.save_cfg();
+        let before = fs::read(&path).unwrap();
+        let lock = fs::File::options().read(true).share_mode(0).open(&path);
+        let mut ide = Ide::new(path.clone());
+        drop(lock.unwrap());
+        ide.open_folder(f.path(""));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(ide.notice.unwrap().contains("not saved"));
     }
 
     #[test]
