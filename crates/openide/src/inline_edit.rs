@@ -11,10 +11,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use openide_agent::llm::{Llm, LlmError, Message, Request};
-use rune::{El, TextEdit, Tx, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::diff::{DiffState, DiffView, FileDiff};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, Kit, Placement, Popover, Spinner, TextInput,
+    Button, ButtonVariant, Callout, ControlSize, Kit, Placement, Popover, ScrollBar,
+    ScrollBarStyle, Spinner, TextInput,
 };
 
 use crate::agent_panel::{visible_texts, was_split};
@@ -26,6 +27,9 @@ const OPEN_SETTINGS: &str = "workbench.action.openSettings";
 
 /// A higher diff scrolls.
 const MAX_DIFF: f32 = 320.0;
+
+/// A diff with more rows than this surely scrolls, and only what is in view gets built.
+const MANY_ROWS: usize = 40;
 
 const MAX_WIDTH: f32 = 640.0;
 
@@ -64,6 +68,8 @@ enum Stage {
         columns: usize,
         /// The diff has lines that were split.
         split: bool,
+        /// Whether the box ever hid rows of the diff. `None` until it was laid out.
+        cut: Option<bool>,
     },
 }
 
@@ -136,17 +142,35 @@ pub fn strip_fence(reply: &str) -> &str {
     }
 }
 
+/// The inside of a fence that says it is Markdown and encloses the whole reply. The blocks inside
+/// often have as many backticks, so that `first_block` ends at the wrong one.
+fn markdown_inside(reply: &str) -> Option<&str> {
+    let (first, rest) = reply.trim().split_once('\n')?;
+    let (inside, last) = rest.rsplit_once('\n')?;
+    let info = first.trim_start_matches('`');
+    let fence = &first[..first.len() - info.len()];
+    let whole = fence.len() >= 3 && last.trim() == fence;
+    (whole && matches!(info.trim(), "md" | "markdown")).then_some(inside)
+}
+
 /// What takes the place of `selection`. It ends in a line break if the selection does: models drop
 /// or add the last one, which would join two lines or split one.
-fn replacement(selection: &str, reply: &str) -> String {
+fn replacement(language: &str, selection: &str, reply: &str) -> String {
     // The diff shows neither a lone carriage return nor any text with a NUL.
     let reply = normalise(reply).0.replace(['\r', '\0'], "");
-    let blank = |a: &str, b: &str| a.trim().is_empty() && b.trim().is_empty();
-    let new = match (first_block(selection), first_block(&reply)) {
-        (None, _) => strip_fence(&reply),
-        // The selection has fences of its own: only one more, around everything, is not text.
-        (Some((a, _, b)), Some((c, body, d))) if !blank(a, b) && blank(c, d) => body,
-        _ => &reply,
+    let is_block = |(before, _, after): (&str, &str, &str)| {
+        before.trim().is_empty() && after.trim().is_empty()
+    };
+    let selected = first_block(selection);
+    let new = if selected.is_none() && !matches!(language, "markdown" | "text") {
+        strip_fence(&reply)
+    } else if selected.is_some_and(is_block) {
+        &reply
+    } else {
+        // Fenced blocks belong to such a text. Only one around everything does not.
+        markdown_inside(&reply)
+            .or_else(|| first_block(&reply).filter(|b| is_block(*b)).map(|b| b.1))
+            .unwrap_or(&reply)
     };
     let mut new = new.to_owned();
     if !selection.ends_with('\n') {
@@ -255,10 +279,11 @@ impl Ide {
                 new,
                 shown_at,
                 columns,
+                cut,
                 ..
             } if *columns != edit.columns.get() => {
-                let (new, shown_at) = (new.clone(), shown_at.clone());
-                self.review(new, shown_at);
+                let (new, shown_at, cut) = (new.clone(), shown_at.clone(), *cut);
+                self.review(new, shown_at, cut);
                 return true;
             }
             _ => return false,
@@ -273,7 +298,7 @@ impl Ide {
         let old = edit.selection();
         let new = got
             .map_err(|e| settings::error_text(&e))
-            .map(|m| replacement(old, &m.content))
+            .map(|m| replacement(edit.language, old, &m.content))
             .and_then(|new| match () {
                 _ if new.trim().is_empty() => Err("The model returned no text.".into()),
                 _ if new == old => Err("The model made no change.".into()),
@@ -281,7 +306,7 @@ impl Ide {
             });
         let focus = match new {
             Ok(new) => {
-                self.review(new, Cell::new(None));
+                self.review(new, Cell::new(None), None);
                 "inline/accept"
             }
             Err(e) => {
@@ -296,15 +321,15 @@ impl Ide {
     }
 
     /// Shows the change as the user must see it: what is invisible is spelled out, and nothing
-    /// hides to the right. `visible_texts` splits the lines that are too long for `DiffView`; what
-    /// has no space to wrap at is split here.
-    fn review(&mut self, new: String, shown_at: Cell<Option<Instant>>) {
+    /// hides to the right. `visible_texts` splits the lines that are too long for `DiffView`, and
+    /// this the rest that do not fit in a row.
+    fn review(&mut self, new: String, shown_at: Cell<Option<Instant>>, cut: Option<bool>) {
         let Overlay::InlineEdit(edit) = &self.overlay else {
             return;
         };
         let columns = edit.columns.get();
         let [old, shown] =
-            visible_texts(edit.selection(), &new).map(|t| split_long_words(&t, columns));
+            visible_texts(edit.selection(), &new).map(|t| split_to_rows(&t, columns));
         let split = was_split(&old) || was_split(&shown);
         let file = FileDiff::from_texts(self.tab_id(&edit.path), &old, &shown);
         self.inline_diff = DiffState::new(vec![file]);
@@ -315,6 +340,7 @@ impl Ide {
                 shown_at,
                 columns,
                 split,
+                cut,
             };
         }
     }
@@ -387,12 +413,13 @@ fn char_width(c: char) -> usize {
     }
 }
 
-/// Splits what is too long for a row and has no space to wrap at.
-fn split_long_words(text: &str, columns: usize) -> String {
+/// Splits every line that does not fit in a row. Wrapping is not relied on: where it may break a
+/// line is up to Rune, and a line that it cannot break hides its end.
+fn split_to_rows(text: &str, columns: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut taken = 0;
     for c in text.chars() {
-        if matches!(c, ' ' | '\t' | '\n' | SPLIT) {
+        if matches!(c, '\n' | SPLIT) {
             taken = 0;
         } else {
             // One column is left for the mark.
@@ -407,21 +434,37 @@ fn split_long_words(text: &str, columns: usize) -> String {
     out
 }
 
-/// The height that surely shows a whole diff, at 20 points per row, or one above `MAX_DIFF`.
-fn diff_height(diff: &DiffState, columns: usize) -> f32 {
-    let mut total = diff.row_count();
-    let hunks = diff.files().iter().flat_map(|f| &f.hunks);
-    for line in hunks.flat_map(|h| &h.lines) {
-        if total as f32 * 20.0 > MAX_DIFF {
-            break;
-        }
-        let width: usize = line.text.chars().map(char_width).sum();
-        if width > columns {
-            // No word is wider than a row, so any two rows together hold more than one full row.
-            total += (2 * width).div_ceil(columns) - 1;
-        }
+/// Whether the box hides rows of the diff. Before the first layout it is an estimate: 20 points
+/// per row, and the header.
+fn rows_hidden(rows: usize, cut: Option<bool>) -> bool {
+    rows > MANY_ROWS || cut.unwrap_or(rows as f32 * 20.0 + 48.0 > MAX_DIFF)
+}
+
+/// The diff, as tall as it is up to `MAX_DIFF`. Rune tells after the layout whether all of it shows.
+fn diff_box(s: &Ide, k: &Kit) -> El {
+    let view = DiffView::new(|s: &Ide| &s.inline_diff, |s: &mut Ide| &mut s.inline_diff)
+        .key("inline/diff");
+    if s.inline_diff.row_count() > MANY_ROWS {
+        let view = view.scroll_bar(true).build(s, k);
+        return col().w_full().h(MAX_DIFF).child(view);
     }
-    total as f32 * 20.0 + 48.0
+    let all = col()
+        .key("inline/diff-scroll")
+        .w_full()
+        .max_h(MAX_DIFF)
+        .scroll(ScrollSpec::default())
+        .on_at_bottom(|s: &mut Ide, at_end| {
+            if let Overlay::InlineEdit(InlineEdit {
+                stage: Stage::Review { cut, .. },
+                ..
+            }) = &mut s.overlay
+            {
+                // Stays once true: scrolling to the end does not take the words away.
+                *cut = Some(!at_end || *cut == Some(true));
+            }
+        })
+        .child(view.whole(true).build(s, k));
+    ScrollBar::scroll_bar_styled(all, ScrollBarStyle::from_kit(k))
 }
 
 /// Draws the box at the top of the editor. `width` is what `editor/top` measured last frame.
@@ -487,29 +530,26 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
             )
         }
         Stage::Review {
-            shown_at, split, ..
+            shown_at,
+            split,
+            cut,
+            ..
         } => {
             if shown_at.get().is_none() {
                 shown_at.set(Some(Instant::now()));
             }
-            let height = diff_height(&s.inline_diff, columns(width));
             let hint = [
-                (height > MAX_DIFF).then_some("Scroll to see all of it."),
+                rows_hidden(s.inline_diff.row_count(), *cut).then_some("Scroll to see all of it."),
                 split.then_some("Long lines are split at \u{21b5} in this view only."),
                 Some("Enter accepts, Escape rejects."),
             ];
             let hint = hint.into_iter().flatten().collect::<Vec<_>>().join(" ");
-            let diff = DiffView::new(|s: &Ide| &s.inline_diff, |s: &mut Ide| &mut s.inline_diff)
-                .key("inline/diff")
-                .scroll_bar(true)
-                .build(s, k);
             let accept = "openide.inlineEdit.accept";
             let contrast = ButtonVariant::Contrast;
-            let diff = col().w_full().h(height.min(MAX_DIFF)).child(diff);
             // In a low window the diff gives way, not the buttons.
             body.shrink()
                 .min_h(0.0)
-                .child(diff.shrink().min_h(0.0))
+                .child(diff_box(s, k).shrink().min_h(0.0))
                 .child(row().w_full().child(line(&hint)))
                 .child(
                     row()
@@ -704,14 +744,20 @@ mod tests {
 
     #[test]
     fn replacement_ends_as_the_selection_did() {
-        assert_eq!(replacement("a\n", "```\nb\n```"), "b\n");
-        assert_eq!(replacement("a", "b\r\nc\n"), "b\nc");
-        assert_eq!(replacement("  a\n", "  b\n"), "  b\n");
+        assert_eq!(replacement("rust", "a\n", "```\nb\n```"), "b\n");
+        assert_eq!(replacement("rust", "a", "b\r\nc\n"), "b\nc");
+        assert_eq!(replacement("rust", "  a\n", "  b\n"), "  b\n");
         // The selection is itself a fenced block, so the fence belongs to the text.
-        assert_eq!(replacement("```\na\n```", "```\nb\n```"), "```\nb\n```");
+        assert_eq!(
+            replacement("rust", "```\na\n```", "```\nb\n```"),
+            "```\nb\n```"
+        );
         let two = "```\na\n```\nor\n```\nb\n```";
-        assert_eq!(replacement(two, two), two);
-        assert_eq!(replacement(two, &format!("````md\n{two}\n````")), two);
+        assert_eq!(replacement("rust", two, two), two);
+        assert_eq!(
+            replacement("rust", two, &format!("````md\n{two}\n````")),
+            two
+        );
     }
 
     #[test]
@@ -864,54 +910,70 @@ mod tests {
 
     #[test]
     fn the_review_hides_nothing_and_accept_inserts_the_reply() {
-        let mut f = Fixture::new("one two", "two");
-        let reply = format!("x=\"{}\";tail()\u{202e}", "a".repeat(300));
-        f.ask_for(&reply);
-        f.wait();
-        for width in [800.0, 300.0] {
-            f.draw(width);
-            poll(&mut f.ide); // takes in the new width
-            let hunks = f.ide.inline_diff.files().iter().flat_map(|f| &f.hunks);
-            let lines: Vec<_> = hunks
-                .flat_map(|h| &h.lines)
-                .map(|l| l.text.to_string())
-                .collect();
-            let fits = columns((width - 16.0).min(MAX_WIDTH));
-            assert!(lines.len() > 5 && lines.iter().all(|l| l.chars().count() <= fits));
-            assert!(
-                lines
-                    .concat()
-                    .replace(SPLIT, "")
-                    .contains(";tail()<U+202E>")
-            );
+        let long = format!("x=\"{}\"", "a".repeat(300));
+        let one_run = format!("{} ;{}", "a".repeat(46), "b".repeat(35));
+        for start in [long, one_run, "( ".repeat(150), "a b\t".repeat(80)] {
+            let mut f = Fixture::new("one two", "two");
+            let reply = format!("{start};tail()\u{202e}");
+            f.ask_for(&reply);
+            f.wait();
+            for width in [800.0, 300.0] {
+                f.draw(width);
+                poll(&mut f.ide); // takes in the new width
+                let hunks = f.ide.inline_diff.files().iter().flat_map(|f| &f.hunks);
+                let lines: Vec<_> = hunks
+                    .flat_map(|h| &h.lines)
+                    .map(|l| l.text.to_string())
+                    .collect();
+                let fits = columns((width - 16.0).min(MAX_WIDTH));
+                let wide = |l: &String| l.chars().map(char_width).sum::<usize>();
+                // The mark is one column wide, but counts as two.
+                assert!(lines.len() > 2 && lines.iter().all(|l| wide(l) <= fits + 1));
+                let shown = lines.concat().replace(SPLIT, "");
+                assert!(shown.contains(";tail()<U+202E>"));
+            }
+            f.accept();
+            assert_eq!(f.text(), format!("one {reply}"));
         }
-        f.accept();
-        assert_eq!(f.text(), format!("one {reply}"));
     }
 
     #[test]
-    fn words_are_split_and_spaces_are_not() {
-        assert_eq!(
-            split_long_words("ab cdefg\nabc", 4),
-            "ab cde\u{21b5}\nfg\nabc"
-        );
-        assert_eq!(
-            split_long_words("\u{4e00}\u{4e00}", 4),
-            "\u{4e00}\u{21b5}\n\u{4e00}"
-        );
+    fn lines_are_split_to_rows() {
+        for (text, rows) in [
+            ("ab cdefg\nabc", "ab \u{21b5}\ncde\u{21b5}\nfg\nabc"),
+            ("ab ;cd", "ab \u{21b5}\n;cd"),
+            ("( ( (", "( (\u{21b5}\n ("),
+            ("\u{4e00}\u{4e00}", "\u{4e00}\u{21b5}\n\u{4e00}"),
+        ] {
+            assert_eq!(split_to_rows(text, 4), rows);
+        }
     }
 
     #[test]
-    fn diff_height_is_never_too_low() {
-        let height = |new: &str| {
-            let diff = DiffState::new(vec![FileDiff::from_texts("a", "a\n", new)]);
-            diff_height(&diff, 50)
-        };
-        assert_eq!(height("b\n"), 108.0); // with the file's name, which counts as a row
-        // Three words that take a row each, though their characters would fit in two.
-        assert!(height(&format!("{0} {0} {0}\n", "x".repeat(30))) >= 148.0);
-        assert!(height(&"\u{4e00}".repeat(60)) >= 148.0);
-        assert!(height(&"b\n".repeat(20)) > MAX_DIFF);
+    fn hidden_rows_are_always_known() {
+        for (rows, cut, hidden) in [
+            (MANY_ROWS + 1, Some(false), true),
+            (3, None, false),
+            (14, None, true),
+            (3, Some(true), true), // a low window
+            (14, Some(false), false),
+        ] {
+            assert_eq!(rows_hidden(rows, cut), hidden, "{rows} {cut:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_in_a_markdown_reply_are_text() {
+        let examples = "Run it:\n```sh\na\n```\nor\n```sh\nb\n```\nDone.";
+        let bare = "# T\n```\na\n```";
+        assert_eq!(rune_kit::syntax::lang_for_path("a.md"), Some("markdown"));
+        for language in ["markdown", "text"] {
+            assert_eq!(replacement(language, "Run it", examples), examples);
+            let wrapped = format!("```markdown\n{bare}\n```");
+            assert_eq!(replacement(language, "# T", &wrapped), bare);
+            assert_eq!(replacement(language, "# T", "```\n# U\n```"), "# U");
+        }
+        assert_eq!(replacement("rust", "Run it", examples), "a");
     }
 
     #[test]
