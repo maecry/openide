@@ -7,7 +7,8 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    /// Returns the payload of each `data:` line completed by these bytes, in order.
+    /// Returns the payload of each `data:` line completed by these bytes, in order. Empty ones say
+    /// nothing and are left out.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut payloads = Vec::new();
         for &byte in bytes {
@@ -16,7 +17,9 @@ impl SseParser {
                 continue;
             }
             let line = String::from_utf8_lossy(&self.line);
-            if let Some(data) = line.trim_end_matches('\r').strip_prefix("data:") {
+            if let Some(data) = line.trim_end_matches('\r').strip_prefix("data:")
+                && !data.trim().is_empty()
+            {
                 payloads.push(data.strip_prefix(' ').unwrap_or(data).to_string());
             }
             self.line.clear();
@@ -41,6 +44,12 @@ mod tests {
     fn sse_handles_crlf_and_comments() {
         let mut p = SseParser::default();
         assert_eq!(p.feed(b": ping\r\ndata: x\r\n\r\n"), ["x"]);
+    }
+
+    #[test]
+    fn sse_skips_empty_payloads() {
+        let mut p = SseParser::default();
+        assert_eq!(p.feed(b"data:\ndata: \r\ndata: x\n"), ["x"]);
     }
 
     #[test]

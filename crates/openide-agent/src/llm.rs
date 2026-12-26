@@ -133,6 +133,8 @@ pub fn to_wire(req: &Request) -> Value {
 pub struct Accumulator {
     content: String,
     calls: BTreeMap<u64, ToolCall>,
+    /// Where in `calls` the last call sent with an `index` is, if not there.
+    moved: BTreeMap<u64, u64>,
     finished: bool,
 }
 
@@ -158,15 +160,26 @@ impl Accumulator {
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let id = call["id"].as_str().unwrap_or_default();
-            // Some providers omit `index`: a new id then means a new call.
-            let index =
-                call["index"]
-                    .as_u64()
-                    .unwrap_or_else(|| match self.calls.last_key_value() {
-                        Some((&i, last)) if !id.is_empty() && last.id != id => i + 1,
-                        Some((&i, _)) => i,
-                        None => 0,
-                    });
+            let last = self.calls.last_key_value();
+            let index = match call["index"].as_u64() {
+                Some(sent) => {
+                    let mut at = self.moved.get(&sent).copied().unwrap_or(sent);
+                    let taken = |c: &ToolCall| !c.id.is_empty() && !id.is_empty() && c.id != id;
+                    // Some providers give every call the same `index`: another id is another call.
+                    if self.calls.get(&at).is_some_and(taken) {
+                        let known = self.calls.iter().find(|(_, c)| c.id == id);
+                        at = known.map_or_else(|| last.map_or(0, |(&i, _)| i + 1), |(&i, _)| i);
+                        self.moved.insert(sent, at);
+                    }
+                    at
+                }
+                // Some omit it: a new id then means a new call.
+                None => match last {
+                    Some((&i, last)) if !id.is_empty() && last.id != id => i + 1,
+                    Some((&i, _)) => i,
+                    None => 0,
+                },
+            };
             let slot = self.calls.entry(index).or_insert_with(|| ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -193,6 +206,9 @@ impl Accumulator {
                 // Tool results are matched by id, so one must exist.
                 if call.id.is_empty() {
                     call.id = format!("call_{index}");
+                }
+                if call.arguments.trim().is_empty() {
+                    call.arguments = "{}".into();
                 }
                 call
             })
@@ -319,13 +335,20 @@ fn read_reply(
     let mut parser = SseParser::default();
     let mut reply = Accumulator::default();
     let mut chunk = [0; 8192];
-    loop {
+    let mut ended = false;
+    while !ended {
         let read = reader.read(&mut chunk);
         if cancel.load(Ordering::Relaxed) {
             return Err(LlmError::Cancelled);
         }
         let len = match read {
-            Ok(0) => break,
+            Ok(0) if reply.finished => break,
+            Ok(0) => {
+                // The last line may lack its line end.
+                ended = true;
+                chunk[0] = b'\n';
+                1
+            }
             Ok(len) => len,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             // The reply was already complete; a sloppy close does not matter.
@@ -558,6 +581,41 @@ mod tests {
     }
 
     #[test]
+    fn calls_that_share_an_index_stay_separate() {
+        let deltas = [
+            call_delta(
+                json!({"index":0,"id":"a","function":{"name":"read","arguments":"{\"p\":1}"}}),
+            ),
+            call_delta(json!({"index":0,"id":"b","function":{"name":"list","arguments":"{"}})),
+            // More of the second, with and without its id.
+            call_delta(json!({"index":0,"id":"b","function":{"arguments":"\"q\""}})),
+            call_delta(json!({"index":0,"function":{"arguments":":2}"}})),
+            call_delta(json!({"index":1,"id":"c","function":{"name":"find","arguments":"{"}})),
+            call_delta(json!({"index":1,"function":{"arguments":"}"}})),
+        ];
+        let (msg, _) = push_all(&deltas.iter().map(String::as_str).collect::<Vec<_>>());
+        let got: Vec<_> = msg
+            .tool_calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "read", "{\"p\":1}"),
+                ("b", "list", "{\"q\":2}"),
+                ("c", "find", "{}")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_without_arguments_gets_an_empty_object() {
+        let delta = call_delta(json!({"index":0,"id":"a","function":{"name":"x","arguments":""}}));
+        assert_eq!(push_all(&[&delta]).0.tool_calls[0].arguments, "{}");
+    }
+
+    #[test]
     fn sse_error_payload_is_an_error() {
         let err = Accumulator::default().push(r#"{"error":{"message":"overloaded"}}"#, &mut |_| {});
         assert_eq!(err, Err(LlmError::Other("overloaded".into())));
@@ -642,6 +700,12 @@ mod tests {
         let finished = format!("{DELTA}{FINISH}");
         assert_eq!(read(finished.as_bytes()).unwrap().content, "yo");
         assert!(matches!(read(DELTA.as_bytes()), Err(LlmError::Stream(_))));
+        // An empty payload says nothing, and the last line may lack its line end.
+        let sloppy = format!("data:\n\ndata: \n\n{DELTA}{}", FINISH.trim_end());
+        assert_eq!(read(sloppy.as_bytes()).unwrap().content, "yo");
+        // Part of a line after the end of the reply does no harm.
+        let cut = format!("{finished}data: {{\"cho");
+        assert_eq!(read(cut.as_bytes()).unwrap().content, "yo");
         assert_eq!(
             read(finished.as_bytes().chain(Broken)).unwrap().content,
             "yo"
