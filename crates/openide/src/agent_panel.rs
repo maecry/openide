@@ -72,8 +72,8 @@ pub struct AgentPanel {
     /// The edit asked about, for `DiffView`. Always the same one, with other files: a new one starts
     /// its `rev` over, by which Rune knows whether a row that it drew before is still right.
     diff: DiffState,
-    /// Some of its lines were split.
-    split: bool,
+    /// The line of the file with the first change, if lines of `diff` were split.
+    split: Option<usize>,
     /// Of the panel, in points, as laid out. The lines of `diff` are split to fit in it.
     width: f32,
     /// The `width` that `diff` was made for.
@@ -125,7 +125,7 @@ impl AgentPanel {
             include_selection: false,
             tool_ended: false,
             diff: DiffState::default(),
-            split: false,
+            split: None,
             width: 320.0,
             diff_width: 320.0,
             cut: None,
@@ -336,7 +336,7 @@ impl AgentPanel {
             let (diff, split) = diff(edit, &self.shown_path(edit), self.width);
             self.diff.set_shared_files(diff.shared_files());
             self.diff.set_wrap(true); // nothing may hide to the right
-            self.split = split;
+            self.split = split.then(|| first_change(&edit.before, &edit.after));
             self.diff_width = self.width;
         }
     }
@@ -472,6 +472,37 @@ fn diff_columns(panel: f32, digits: u32) -> usize {
     ((panel - 170.0) / 8.0 - 2.0 * (digits as f32 - 3.0)).max(6.0) as usize
 }
 
+/// The columns that `text` takes in a row of the diff, or more. Rune gives one or two columns to
+/// characters of some scripts (`cluster_cell_count`), and those of the others keep their width: up
+/// to 60 points, which is under 8 columns.
+fn row_width(text: &str) -> usize {
+    let of = |c: char| match c {
+        '\t' => 4,
+        _ if c.is_ascii() => 1,
+        '\u{a0}'..='\u{2e9}' // Latin
+        | '\u{300}'..='\u{377}' // marks, Greek
+        | '\u{37a}'..='\u{3e1}'
+        | '\u{3f0}'..='\u{482}' // Cyrillic
+        | '\u{48a}'..='\u{52f}'
+        | '\u{1100}'..='\u{115f}' // Hangul
+        | '\u{1e00}'..='\u{1fff}' // Latin, Greek
+        | '\u{2010}'..='\u{20cf}' // punctuation, symbols, Braille
+        | '\u{2100}'..='\u{2bff}'
+        | '\u{2e80}'..='\u{a4cf}' // Chinese, Japanese, Yi
+        | '\u{ac00}'..='\u{d7a3}' // Hangul
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe00}'..='\u{fe0f}' // variation selectors
+        | '\u{fe30}'..='\u{fe6f}'
+        | '\u{ff01}'..='\u{ffee}' // full and half width
+        | '\u{fffd}'
+        | '\u{1d400}'..='\u{1d7ff}' // mathematical letters
+        | '\u{1f000}'..='\u{1fbff}' // emoji
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 8,
+    };
+    text.chars().map(of).sum()
+}
+
 /// Splits every line that does not fit in a row of the diff. Wrapping is not relied on: a line
 /// that Rune finds no break in hides its end.
 fn split_to_rows(texts: &[String; 2], panel: f32) -> [String; 2] {
@@ -505,11 +536,11 @@ fn split_at_columns(text: &str, columns: usize) -> String {
         if matches!(c, '\n' | SPLIT) {
             taken = 0;
         } else {
-            if taken + width(piece) > room {
+            if taken + row_width(piece) > room {
                 out.extend([SPLIT, '\n']);
                 taken = 0;
             }
-            taken += width(piece);
+            taken += row_width(piece);
         }
         out.push_str(piece);
         rest = after;
@@ -542,6 +573,12 @@ pub(crate) fn command_is_long(shown: &str, panel: f32) -> bool {
     shown.lines().map(|l| rows(l, columns)).sum::<usize>() > 10
 }
 
+/// The number of the first line that differs.
+fn first_change(before: &str, after: &str) -> usize {
+    let lines = before.split('\n').zip(after.split('\n'));
+    lines.take_while(|(old, new)| old == new).count() + 1
+}
+
 // shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
 /// For a panel this wide. With whether long lines were split.
 fn diff(edit: &Edit, path: &str, panel: f32) -> (DiffState, bool) {
@@ -553,7 +590,8 @@ fn diff(edit: &Edit, path: &str, panel: f32) -> (DiffState, bool) {
 impl Ide {
     pub fn pump_agent(&mut self) -> bool {
         let mut hit = self.agent.pump();
-        if self.agent.width != self.agent.diff_width {
+        let columns = |panel| diff_columns(panel, 3);
+        if columns(self.agent.width) != columns(self.agent.diff_width) {
             self.agent.diff_width = self.agent.width;
             self.agent.make_diff();
             hit = true;
@@ -937,7 +975,13 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
     let (title, all_of, shown) = match approval {
         Approval::Edit(edit) => {
             let diff = &s.agent.diff;
-            let split = split_hint(s.agent.split);
+            let split = match s.agent.split {
+                Some(line) => {
+                    let hint = split_hint(true);
+                    format!("{hint} First change at line {line} of the file.")
+                }
+                None => String::new(),
+            };
             let hint = if diff.collapsed(0) {
                 " The change is folded away: click the arrow by the file name to read it."
             } else {
@@ -1417,6 +1461,7 @@ mod tests {
             format!("{} ){}TAIL\n", "a".repeat(18), " ".repeat(200)),
             "\t\u{6f22}x".repeat(50) + "TAIL",
             "a\u{202e}".repeat(20) + "TAIL",
+            "\u{1242b}".repeat(7) + "=eval(...);TAIL",
             "0123456789abcdef\n".repeat(1200) + "TAIL", // line numbers of 4 digits
         ];
         for (text, panel) in texts
@@ -1439,7 +1484,16 @@ mod tests {
                     Some(code) => (code, "."),
                     None => (&*line.text, "\n"),
                 };
-                let columns = width(code) + usize::from(mark == ".");
+                let columns = code.chars().map(|c| match c {
+                    '\t' => 4,
+                    '\u{1242b}' => 8, // 60.3 points
+                    '\u{6f22}' => 2,
+                    _ => {
+                        assert!(c.is_ascii());
+                        1
+                    }
+                });
+                let columns = columns.sum::<usize>() + usize::from(mark == ".");
                 assert!(
                     columns as f32 * 7.8 <= room,
                     "{columns} columns at {panel}: {code}"
@@ -1458,8 +1512,38 @@ mod tests {
             let text = visible(&format!("{}\u{202e}b", "a".repeat(before)));
             assert!(split_at_columns(&text, 18).contains("<U+202E>"));
         }
+        // Rune lets characters of most scripts be as wide as they are.
+        assert_eq!(
+            split_at_columns("\u{1242b}\u{1242b}\u{1242b}abcdefghijk", 18),
+            "\u{1242b}\u{1242b}\u{21b5}\n\u{1242b}abcdefghi\u{21b5}\njk"
+        );
+        for (text, columns) in [
+            ("a\t", 5),
+            ("\u{e9}\u{436}\u{3b1}\u{2014}", 8),
+            ("\u{6f22}\u{ac00}\u{1f600}", 6),
+            ("\u{102a}", 8),
+            ("\u{bf5}", 8),
+            ("\u{fdfd}", 8),
+            ("\u{e000}", 8),
+        ] {
+            assert_eq!(row_width(text), columns, "{text}");
+        }
         // Nothing to split.
         assert_eq!(split_at_columns("fn f() {}\n\tx\n", 18), "fn f() {}\n\tx\n");
+    }
+
+    #[test]
+    fn the_first_changed_line_is_told() {
+        for (before, after, line) in [
+            ("", "a", 1),
+            ("a\nb\nc\n", "a\nX\nc\n", 2),
+            ("a\nb\n", "a\nb\nc\n", 3),
+            ("a\nb\n", "a\n", 2),
+            ("a\nb", "a\nb\n", 3),
+            ("a\nb\n", "a\nb\r\n", 2),
+        ] {
+            assert_eq!(first_change(before, after), line, "{before:?} {after:?}");
+        }
     }
 
     #[test]
@@ -1479,8 +1563,13 @@ mod tests {
         ide.agent.width = 240.0;
         assert!(ide.pump_agent() && ide.agent.diff.rev() > rev);
         assert_eq!(rows(&ide), 6);
+        assert_eq!(ide.agent.split, Some(1));
+        // As many columns as before.
+        let rev = ide.agent.diff.rev();
+        ide.agent.width = 241.0;
+        assert!(!ide.pump_agent() && ide.agent.diff.rev() == rev);
         ide.agent.width = 560.0;
-        assert!(ide.pump_agent() && !ide.agent.split);
+        assert!(ide.pump_agent() && ide.agent.split.is_none());
         assert_eq!(rows(&ide), 1);
         assert!(!ide.pump_agent());
         let rev = ide.agent.diff.rev();
