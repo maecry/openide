@@ -13,6 +13,9 @@ cargo build -p openide
 # one run: replay a script, then write the picture and the element tree
 ./target/debug/openide.exe --script s.json --realtime --at 3 --settle --size 1200x760 --theme dark --snap target/snap/x.png --tree target/snap/x.json
 ```
+- Agent without a provider: `OPENIDE_FAKE_LLM=<file>`, a JSON array of `{"role":"assistant","content":"..","tool_calls":[{"id","name","arguments":"<JSON text>"}]}`.
+  Each message sent starts the file again.
+- If a test run lists too few tests, another checkout built into the same `target`: touch the sources.
 - Set `OPENIDE_CONFIG_DIR` to a temp dir and open a temp folder. Look at the PNG (it is 2x), and at `warnings` in the tree.
 - Debug builds only. No window opens. Flags Rune does not know come back from `rune::extra_args()`; `rune::is_headless()` tells.
 - **`WGPU_VALIDATION=0`**: debug builds turn on the D3D12 debug layer. If Windows' optional "Graphics Tools" is older than
@@ -107,7 +110,13 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
 // FindBar draws the query field, count and buttons; rune_kit::search::Fold::default().find(text, query) gives the byte ranges.
 // Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
-Markdown::new(text).key("agent/message-0").build(k)
+// `DiffView` never shows a difference in \r or a file with a NUL (`agent_panel::visible_texts` spells them out). Long lines hide to the right unless
+// `state.set_wrap(true)`. Scroll bars are hidden while idle: say so if something important may be cut.
+Markdown::new(text).key("agent/message-0").build(k)     // loads no images; links do nothing without .on_link
+TextArea::new(&s.input).width(None).auto_grow(2, 8).on_edit(..).on_submit(|s: &mut Ide, tx| ..)   // Enter submits, Shift+Enter is a new line
+Collapsible::new("title", open).key("agent/tool-0").on_toggle(|s: &mut Ide| ..).child(body).build(k)  // the header's key becomes "agent/tool-0-trigger"
+AnsiLogView::new(&AnsiLog::parse(output)).wrap_anywhere(true).max_height(240.0).scroll_bar().build(k).key("agent/output-0")
+col().key("agent/chat").grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom())  // follows new content until the user scrolls up
 TextInput::new(&s.input).placeholder("Ask").on_edit(|s: &mut Ide| &mut s.input).on_submit(|s: &mut Ide, _| ..).build(k).key("agent/input")
 // Panes. State: sidebar: PaneState::new(260.0).range(180.0, 480.0)
 SplitView::new(main).sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side).titlebar(false).build(k)
@@ -136,6 +145,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
   Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process; **`cargo test` does not**, so `keys.rs` has its own under `cfg(test)`. A 3000-byte secret fails (`Invalid`).
 - **In OpenIDE** use `keys.rs`, and `Ide::active_llm()` for the chosen model: it is cheap, its `stream` reads the key, so call that on a thread.
+- Agent: `ide.agent` (`agent_panel.rs`) is the chat and the bridge to the agent's thread. Every approval goes through `AgentPanel::answer`; only the
+  buttons of the question call `Ide::answer_agent` with an allow. Never bind keys to `openide.agent.allow*` or give them a title.
 - Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`; use native separators. Checked in a real window. Headless **and
   under `--window-script`** nothing is deleted and the callback never runs.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.

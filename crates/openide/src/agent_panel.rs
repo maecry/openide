@@ -1,0 +1,1221 @@
+//! The agent panel: the chat, what the agent does, and the questions it has to ask first.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use openide_agent::agent::{Agent, Approval, Decision, Event, Host};
+use openide_agent::llm::{Llm, LlmError, Role};
+use openide_agent::tools::Edit;
+use openide_agent::workspace::Workspace;
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune_kit::diff::{DiffState, DiffView, FileDiff};
+use rune_kit::{
+    AnsiLog, AnsiLogView, Button, ButtonVariant, Callout, Checkbox, Collapsible, ControlSize,
+    IconButton, IconButtonVariant, Kit, Markdown, MissingImage, TextArea,
+};
+use rune_theme_opencode::icons;
+
+use crate::app::{Effect, Ide, Wake, run_command};
+use crate::settings;
+
+/// A click this soon after a question appeared was meant for what was there before.
+const TOO_SOON: Duration = Duration::from_millis(400);
+
+pub enum Item {
+    User(String),
+    Assistant(String),
+    Tool {
+        name: String,
+        summary: String,
+        /// `None` while it runs.
+        output: Option<String>,
+        ok: bool,
+    },
+    Ask {
+        approval: Approval,
+        answered: Option<Decision>,
+    },
+    Error(String),
+}
+
+pub enum UiEvent {
+    Agent(Event),
+    Ask(Approval),
+}
+
+pub struct AgentPanel {
+    pub items: Vec<Item>,
+    pub input: TextEdit,
+    /// From `send` until the agent's `Done`.
+    pub running: bool,
+    pub include_selection: bool,
+    /// A tool ended since this was last cleared: files may have changed.
+    pub tool_ended: bool,
+    /// The edit asked about, for `DiffView`.
+    diff: DiffState,
+    asked_at: Option<Instant>,
+    /// The outputs shown, by item.
+    open: HashMap<usize, AnsiLog>,
+    root: PathBuf,
+    /// Here between runs; the thread has it during one.
+    agent: Option<Agent>,
+    thread: Option<JoinHandle<Option<Agent>>>,
+    cancel: Arc<AtomicBool>,
+    events: Option<Receiver<UiEvent>>,
+    /// The agent waits for exactly one reply per question. Dropping this answers `Deny`.
+    reply: Option<Sender<Decision>>,
+    wake: Wake,
+}
+
+/// The agent's side of the panel, on the agent's thread.
+struct Bridge {
+    events: Sender<UiEvent>,
+    replies: Receiver<Decision>,
+    wake: Wake,
+}
+
+impl Host for Bridge {
+    fn emit(&mut self, e: Event) {
+        self.events.send(UiEvent::Agent(e)).ok();
+        (self.wake)();
+    }
+
+    fn approve(&mut self, a: &Approval) -> Decision {
+        self.events.send(UiEvent::Ask(a.clone())).ok();
+        (self.wake)();
+        self.replies.recv().unwrap_or(Decision::Deny)
+    }
+}
+
+impl AgentPanel {
+    pub fn new(wake: Wake) -> AgentPanel {
+        AgentPanel {
+            items: Vec::new(),
+            input: TextEdit::default(),
+            running: false,
+            include_selection: false,
+            tool_ended: false,
+            diff: DiffState::default(),
+            asked_at: None,
+            open: HashMap::new(),
+            root: PathBuf::new(),
+            agent: None,
+            thread: None,
+            cancel: Arc::default(),
+            events: None,
+            reply: None,
+            wake,
+        }
+    }
+
+    /// Starts a run on its own thread; does nothing during one. `None` continues the conversation
+    /// where it broke off. `scrub_env` names the variables that commands must not see.
+    pub fn send(
+        &mut self,
+        llm: Arc<dyn Llm>,
+        model: String,
+        ws: Workspace,
+        scrub_env: Vec<String>,
+        text: Option<String>,
+    ) {
+        if self.running {
+            return;
+        }
+        let mut agent = match self.agent.take() {
+            Some(agent) => agent,
+            None => Agent::new(model.clone(), &ws),
+        };
+        agent.model = model;
+        self.items.push(match &text {
+            Some(t) => Item::User(t.clone()),
+            // So that the new reply does not continue one that was stopped halfway.
+            None => Item::Assistant(String::new()),
+        });
+        let (events, from_agent) = channel();
+        let (reply, replies) = channel();
+        self.running = true;
+        self.root = ws.root().to_owned();
+        self.cancel = Arc::default();
+        self.events = Some(from_agent);
+        self.reply = Some(reply);
+        let cancel = self.cancel.clone();
+        let mut host = Bridge {
+            events,
+            replies,
+            wake: self.wake.clone(),
+        };
+        self.thread = Some(std::thread::spawn(move || {
+            let run = || agent.run(&*llm, &ws, &mut host, text, &scrub_env, &cancel);
+            let ended: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(run));
+            if ended.is_err() {
+                // Its history may lack an answer that providers insist on, so it is not kept.
+                let e = "The agent failed. The next message starts a new conversation.";
+                host.emit(Event::Error(LlmError::Other(e.into())));
+                host.emit(Event::Done);
+                return None;
+            }
+            Some(agent)
+        }));
+    }
+
+    /// Ends the run soon; it still ends with `Done`. A pending question is answered `Deny`.
+    pub fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.answer(Decision::Deny);
+    }
+
+    /// `stop`, and a moment for the thread to end a command it runs, before the app exits.
+    pub fn shut_down(&mut self) {
+        self.stop();
+        let start = Instant::now();
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished())
+            && start.elapsed() < Duration::from_secs(1)
+        {
+            self.pump(); // a question on its way needs its answer
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the agent waits for an answer. It sends nothing more until it has one.
+    pub fn asking(&self) -> bool {
+        matches!(self.items.last(), Some(Item::Ask { answered: None, .. }))
+    }
+
+    /// Answers the pending question, if there is one.
+    pub fn answer(&mut self, d: Decision) {
+        if let Some(Item::Ask {
+            answered: answered @ None,
+            ..
+        }) = self.items.last_mut()
+        {
+            *answered = Some(d);
+            self.diff = DiffState::default();
+            if let Some(reply) = &self.reply {
+                reply.send(d).ok();
+            }
+        }
+    }
+
+    /// Forgets the conversation and what was allowed in it. What is typed stays.
+    pub fn new_chat(&mut self) {
+        let input = std::mem::take(&mut self.input);
+        // Dropping the old one stops its run.
+        *self = AgentPanel::new(self.wake.clone());
+        self.input = input;
+    }
+
+    /// Only when the conversation waits for the model: a provider may refuse one that ends with
+    /// the model's own reply.
+    pub fn can_retry(&self) -> bool {
+        let last = self.agent.as_ref().and_then(|a| a.history.last());
+        !self.running && last.is_some_and(|m| matches!(m.role, Role::User | Role::Tool))
+    }
+
+    pub fn status(&self) -> &'static str {
+        match (self.running, self.asking()) {
+            (false, _) => "Idle",
+            (true, false) => "Working",
+            (true, true) => "Waiting for approval",
+        }
+    }
+
+    /// Takes in what the agent sent. True if anything came.
+    pub fn pump(&mut self) -> bool {
+        let mut hit = false;
+        while let Some(e) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.apply_event(e);
+            hit = true;
+        }
+        hit
+    }
+
+    pub fn apply_event(&mut self, e: UiEvent) {
+        match e {
+            UiEvent::Agent(Event::Text(t)) => match self.items.last_mut() {
+                Some(Item::Assistant(all)) => all.push_str(&t),
+                _ => self.items.push(Item::Assistant(t)),
+            },
+            UiEvent::Agent(Event::ToolStart { name, summary }) => self.items.push(Item::Tool {
+                name,
+                summary,
+                output: None,
+                ok: true,
+            }),
+            UiEvent::Agent(Event::ToolEnd {
+                name: ended,
+                ok: worked,
+                output: got,
+            }) => {
+                let started = self.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tool {
+                        name, output, ok, ..
+                    } if output.is_none() && *name == ended => Some((output, ok)),
+                    _ => None,
+                });
+                if let Some((output, ok)) = started {
+                    *output = Some(got);
+                    *ok = worked;
+                }
+                self.tool_ended = true;
+            }
+            UiEvent::Agent(Event::Error(e)) => {
+                self.items.push(Item::Error(settings::error_text(&e)));
+            }
+            UiEvent::Agent(Event::Done) => {
+                self.running = false;
+                // `Done` is the last thing the thread does, so this does not wait.
+                if let Some(thread) = self.thread.take() {
+                    self.agent = thread.join().ok().flatten();
+                }
+            }
+            UiEvent::Ask(approval) => {
+                if let Approval::Edit(edit) = &approval {
+                    self.diff = diff(edit, &self.shown_path(edit));
+                }
+                self.items.push(Item::Ask {
+                    approval,
+                    answered: None,
+                });
+                self.asked_at = Some(Instant::now());
+                // Asked just before Stop was pressed.
+                if self.cancel.load(Ordering::Relaxed) {
+                    self.answer(Decision::Deny);
+                }
+            }
+        }
+    }
+
+    fn shown_path(&self, edit: &Edit) -> String {
+        let path = edit.path.strip_prefix(&self.root).unwrap_or(&edit.path);
+        visible(&path.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn toggle_output(&mut self, i: usize) {
+        if self.open.remove(&i).is_none()
+            && let Some(Item::Tool {
+                output: Some(output),
+                ..
+            }) = self.items.get(i)
+        {
+            self.open.insert(i, AnsiLog::parse(output));
+        }
+    }
+}
+
+impl Drop for AgentPanel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// `text` with the characters that do not show, or that change how others show, spelled out.
+/// Line ends and tabs stay.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' | ' ' => out.push(c),
+            '\0'..='\x1f' => out.extend(char::from_u32(0x2400 + c as u32)),
+            '\x7f' => out.push('\u{2421}'),
+            _ if c.is_control()
+                || c.is_whitespace()
+                || matches!(c,
+                    // Unicode's Default_Ignorable_Code_Point, with the bidi controls.
+                    '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
+                    | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e0fff}') =>
+            {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A command as the user must see it: line ends are marked, as they separate commands.
+fn visible_command(command: &str) -> String {
+    visible(command).replace('\n', "\u{240a}\n")
+}
+
+/// The two texts for the diff. Carriage returns are marked, unless every line of both ends in
+/// CRLF: the diff itself shows no difference between line ends.
+fn visible_texts(before: &str, after: &str) -> [String; 2] {
+    let crlf = |t: &str| t.matches('\n').count() == t.matches("\r\n").count();
+    let same = crlf(before) && crlf(after);
+    [before, after].map(|t| match same {
+        true => visible(&t.replace("\r\n", "\n")),
+        false => visible(t),
+    })
+}
+
+// shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
+fn diff(edit: &Edit, path: &str) -> DiffState {
+    let [before, after] = visible_texts(&edit.before, &edit.after);
+    let mut diff = DiffState::new(vec![FileDiff::from_texts(path, &before, &after)]);
+    diff.set_wrap(true); // nothing may hide to the right
+    diff
+}
+
+impl Ide {
+    pub fn pump_agent(&mut self) -> bool {
+        let hit = self.agent.pump();
+        if std::mem::take(&mut self.agent.tool_ended) {
+            self.reload_clean_docs();
+        }
+        hit
+    }
+
+    /// Sends what is typed. It stays in the field if it cannot be sent now.
+    pub fn send_to_agent(&mut self) {
+        let typed = self.agent.input.text.trim();
+        if typed.is_empty() {
+            return;
+        }
+        let message = self.agent_context() + typed;
+        if self.run_agent(Some(message)) {
+            self.agent.input = TextEdit::default();
+            self.agent.include_selection = false;
+        }
+    }
+
+    pub fn retry_agent(&mut self) {
+        if self.agent.can_retry() {
+            self.run_agent(None);
+        }
+    }
+
+    /// An answer given by a click on the question.
+    pub fn answer_agent(&mut self, d: Decision) {
+        let seen = |at: Instant| at.elapsed() >= TOO_SOON;
+        if d == Decision::Deny || self.agent.asked_at.is_some_and(seen) {
+            self.agent.answer(d);
+        }
+    }
+
+    /// False if nothing was started.
+    fn run_agent(&mut self, text: Option<String>) -> bool {
+        let Some(folder) = self.folder.as_ref().filter(|_| !self.agent.running) else {
+            return false;
+        };
+        let ws = match Workspace::new(folder) {
+            Ok(ws) => ws,
+            Err(e) => {
+                self.notice = Some(format!("Could not open {}: {e}", folder.display()));
+                return false;
+            }
+        };
+        // One client per run, so that a change of provider counts from the next message.
+        let Some((llm, model)) = self.active_llm() else {
+            return false;
+        };
+        let providers = self.cfg.providers.iter();
+        let scrub_env = providers.filter_map(|p| p.key_env.clone()).collect();
+        self.agent.send(llm, model, ws, scrub_env, text);
+        self.effects.push(Effect::ShowChatEnd);
+        true
+    }
+
+    /// What the model is told before the message: the open file, and the selection if ticked.
+    fn agent_context(&self) -> String {
+        let Some(doc) = self.active_doc() else {
+            return String::new();
+        };
+        let mut context = format!("Open file: {}\n\n", self.tab_id(&doc.path));
+        if let Some(selected) = self
+            .selected_text()
+            .filter(|_| self.agent.include_selection)
+        {
+            // Longer than any run of backticks inside, so that the text cannot end the block.
+            let inside = selected.split(|c| c != '`').map(str::len).max();
+            let fence = "`".repeat(inside.unwrap_or(0).max(2) + 1);
+            context += &format!(
+                "Selected text:\n{fence}{}\n{}\n{fence}\n\n",
+                doc.language(),
+                selected.trim_end_matches('\n')
+            );
+        }
+        context
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let edit = &self.active_doc()?.text;
+        let (a, b) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+        Some(&edit.text[a..b]).filter(|t| !t.is_empty())
+    }
+}
+
+/// Runs a command for a click in the panel. The keyboard goes to the input: the button may be
+/// gone, or another question's button may take its place.
+fn press(id: &'static str) -> impl Fn(&mut Ide, &mut Tx) + 'static {
+    move |s: &mut Ide, tx: &mut Tx| {
+        s.effects.push(Effect::Focus("agent/input"));
+        run_command(s, id, tx);
+    }
+}
+
+fn button(label: &str, key: &str, id: &'static str, variant: ButtonVariant, k: &Kit) -> El {
+    Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Small)
+        .on_press(press(id))
+        .build(k)
+        .key(key)
+}
+
+pub fn view(s: &Ide, k: &Kit) -> El {
+    let new = IconButton::new(&icons::NEW_SESSION)
+        .variant(IconButtonVariant::GhostMuted)
+        .label(s.commands.title("openide.agent.newChat"))
+        .on_press(press("openide.agent.newChat"))
+        .build(k)
+        .key("agent/new");
+    let panel = col().key("agent/panel").w_full().h_full().min_w(0.0).child(
+        row()
+            .w_full()
+            .h(40.0)
+            .px(12.0)
+            .center_y()
+            .child(
+                text("Agent")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
+            )
+            .child(new),
+    );
+    if s.folder.is_none() {
+        return panel.child(need(
+            "Open a folder first. The agent works inside it.",
+            "agent/open-folder",
+            "workbench.action.files.openFolder",
+            s,
+            k,
+        ));
+    }
+    let items = s.agent.items.iter().enumerate();
+    let mut chat = col()
+        .key("agent/chat")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .children(items.filter_map(|(i, item)| {
+            Some(item_view(s, i, item, k)?.key(format!("agent/item-{i}")))
+        }));
+    if s.agent.can_retry() {
+        let id = "openide.agent.retry";
+        chat = chat.child(row().key("agent/again").child(button(
+            "Retry",
+            "agent/retry",
+            id,
+            ButtonVariant::Neutral,
+            k,
+        )));
+    }
+    let mut panel = panel.child(chat);
+    if s.active_llm().is_none() {
+        panel = panel.child(need(
+            "Add a model in Settings",
+            "agent/settings",
+            "workbench.action.openSettings",
+            s,
+            k,
+        ));
+    }
+    panel.child(composer(s, k))
+}
+
+/// What is missing before the agent can work, and the command that helps.
+fn need(why: &str, key: &str, id: &'static str, s: &Ide, k: &Kit) -> El {
+    let button = Button::new(s.commands.title(id))
+        .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+        .build(k)
+        .key(key);
+    col()
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .items_start()
+        .child(
+            text(why.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(button)
+}
+
+fn composer(s: &Ide, k: &Kit) -> El {
+    let input = TextArea::new(&s.agent.input)
+        .width(None)
+        .auto_grow(2, 8)
+        .scroll_bar(true)
+        .placeholder("Ask the agent")
+        .label("Message to the agent")
+        .on_edit(|s: &mut Ide| &mut s.agent.input)
+        .on_submit(press("openide.agent.send"))
+        .build(k)
+        .key("agent/input");
+    let mut composer = col().w_full().padding(12.0).gap(8.0).child(input);
+    if s.selected_text().is_some() {
+        composer = composer.child(
+            Checkbox::new(s.agent.include_selection)
+                .label("Include selection")
+                .on_toggle_tx(|s: &mut Ide, tx: &mut Tx| {
+                    run_command(s, "openide.agent.toggleSelection", tx)
+                })
+                .build(k)
+                .key("agent/include-selection"),
+        );
+    }
+    let action = if s.agent.running {
+        let id = "openide.agent.stop";
+        button("Stop", "agent/stop", id, ButtonVariant::Neutral, k)
+    } else {
+        let id = "openide.agent.send";
+        button("Send", "agent/send", id, ButtonVariant::Contrast, k)
+    };
+    composer.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(settings::model_picker(s, "agent/model", k)),
+            )
+            .child(action),
+    )
+}
+
+fn item_view(s: &Ide, i: usize, item: &Item, k: &Kit) -> Option<El> {
+    let body = |t: String| {
+        text(t)
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .selectable(true)
+    };
+    Some(match item {
+        Item::User(t) => row().w_full().justify_end().child(
+            col()
+                .shrink()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .child(body(t.clone())),
+        ),
+        Item::Assistant(t) if t.is_empty() => return None,
+        Item::Assistant(t) => col().w_full().child(
+            Markdown::new(t.as_str())
+                .key(format!("agent/message-{i}"))
+                .missing_image(MissingImage::AltText)
+                .build(k),
+        ),
+        Item::Tool {
+            summary,
+            output,
+            ok,
+            ..
+        } => {
+            // One line, whatever the model put in it.
+            let line = visible(summary).replace(['\n', '\t'], " ");
+            let line = match (output, ok) {
+                (None, _) => format!("{line} \u{2026}"),
+                (Some(_), true) => line,
+                (Some(_), false) => format!("Failed: {line}"),
+            };
+            let color = if *ok { k.c.text_muted } else { k.c.danger.fg };
+            let mut tool = Collapsible::new(line.clone(), s.agent.open.contains_key(&i))
+                .key(format!("agent/tool-{i}"))
+                .control_size(ControlSize::Small)
+                .arrow_start()
+                .arrow_always()
+                .grow_header()
+                .title_with(move |font, _| text(line).font(font).color(color).truncate().min_w(0.0))
+                .on_toggle(move |s: &mut Ide| s.agent.toggle_output(i));
+            if let Some(log) = s.agent.open.get(&i) {
+                tool = tool.child(
+                    AnsiLogView::new(log)
+                        .wrap_anywhere(true)
+                        .max_height(240.0)
+                        .scroll_bar()
+                        .label("Output")
+                        .build(k)
+                        .key(format!("agent/output-{i}")),
+                );
+            }
+            tool.build(k)
+        }
+        Item::Ask {
+            approval,
+            answered: Some(d),
+        } => {
+            let what = match approval {
+                Approval::Edit(edit) => s.agent.shown_path(edit),
+                Approval::Command(c) => visible_command(c).replace('\n', " "),
+            };
+            let answer = match d {
+                Decision::Allow => "Allowed",
+                Decision::AllowSession => "Allowed for this session",
+                Decision::Deny => "Denied",
+            };
+            text(format!("{answer}: {what}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate()
+                .w_full()
+        }
+        Item::Ask { approval, .. } => question(s, approval, k),
+        Item::Error(e) => Callout::danger()
+            .description(e.as_str())
+            .wrap_anywhere()
+            .build(k),
+    })
+}
+
+/// Scroll bars hide when idle, so a cut text says that there is more.
+fn scroll_hint(long: bool) -> &'static str {
+    if long {
+        " It is long: scroll to read all of it."
+    } else {
+        ""
+    }
+}
+
+/// The pending question. It shows everything that will happen if the user agrees.
+fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
+    let (title, all_of, shown) = match approval {
+        Approval::Edit(edit) => (
+            format!(
+                "Change {}?{}",
+                s.agent.shown_path(edit),
+                scroll_hint(s.agent.diff.row_count() > 10)
+            ),
+            "Allow all changes for this session",
+            {
+                // One line of 20 points per row; longer ones wrap, and the rest scrolls.
+                let height = s.agent.diff.row_count() as f32 * 20.0 + 48.0;
+                col().w_full().h(height.min(320.0)).child(
+                    DiffView::new(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff)
+                        .key("agent/diff")
+                        .scroll_bar(true)
+                        .build(s, k),
+                )
+            },
+        ),
+        Approval::Command(command) => {
+            let shown = visible_command(command);
+            (
+                format!(
+                    "Run this command?{}",
+                    scroll_hint(shown.chars().count() > 300 || shown.lines().count() > 8)
+                ),
+                "Allow all commands for this session",
+                AnsiLogView::new(&AnsiLog::parse(&shown))
+                    .wrap_anywhere(true)
+                    .max_height(240.0)
+                    .scroll_bar()
+                    .label("Command")
+                    .build(k)
+                    .key("agent/command"),
+            )
+        }
+    };
+    let answer = |label, key, id| button(label, key, id, ButtonVariant::Neutral, k);
+    col()
+        .w_full()
+        .padding(10.0)
+        .gap(10.0)
+        .radius(8.0)
+        .border(1.0, k.c.border_strong)
+        .child(
+            text(title)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .w_full(),
+        )
+        .child(shown)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(answer("Allow", "agent/allow", "openide.agent.allow"))
+                .child(
+                    Button::new("Allow for session")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .help(all_of)
+                        .on_press(press("openide.agent.allowSession"))
+                        .build(k)
+                        .key("agent/allow-session"),
+                )
+                .child(answer("Deny", "agent/deny", "openide.agent.deny")),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::poll;
+    use crate::commands::Commands;
+    use openide_agent::agent::ScriptedLlm;
+    use openide_agent::config::{ActiveModel, Provider};
+    use openide_agent::llm::{Message, Request, ToolCall};
+    use std::fs;
+
+    type Reply = Result<Message, LlmError>;
+
+    fn panel() -> AgentPanel {
+        AgentPanel::new(Arc::new(|| {}))
+    }
+
+    fn agent(e: Event) -> UiEvent {
+        UiEvent::Agent(e)
+    }
+
+    fn call(name: &str, args: &str) -> Reply {
+        let mut message = Message::assistant("");
+        message.tool_calls = vec![ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: args.into(),
+        }];
+        Ok(message)
+    }
+
+    fn edit_call() -> Reply {
+        call(
+            "edit_file",
+            r#"{"path":"a.txt","old_string":"hello","new_string":"bye"}"#,
+        )
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        ws: Workspace,
+        panel: AgentPanel,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = Workspace::new(dir.path()).unwrap();
+            fs::write(ws.root().join("a.txt"), "hello world").unwrap();
+            Fixture {
+                _dir: dir,
+                ws,
+                panel: panel(),
+            }
+        }
+
+        fn send(&mut self, replies: Vec<Reply>, text: Option<&str>) {
+            self.send_to(Arc::new(ScriptedLlm::new(replies)), text);
+        }
+
+        fn send_to(&mut self, llm: Arc<dyn Llm>, text: Option<&str>) {
+            let text = text.map(str::to_owned);
+            self.panel
+                .send(llm, "m".into(), self.ws.clone(), Vec::new(), text);
+        }
+
+        fn pump_until(&mut self, done: impl Fn(&AgentPanel) -> bool) {
+            until(|| {
+                self.panel.pump();
+                done(&self.panel)
+            });
+        }
+
+        fn finish(&mut self) {
+            self.pump_until(|p| !p.running);
+        }
+
+        fn file(&self) -> String {
+            fs::read_to_string(self.ws.root().join("a.txt")).unwrap()
+        }
+    }
+
+    fn until(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Streams "part" and then waits for the cancel, as a slow server does.
+    struct SlowLlm;
+
+    impl Llm for SlowLlm {
+        fn stream(&self, _: &Request, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Reply {
+            on_text("part");
+            until(|| cancel.load(Ordering::Relaxed));
+            Err(LlmError::Cancelled)
+        }
+    }
+
+    #[test]
+    fn text_is_one_item_until_something_else_comes() {
+        let mut p = panel();
+        for t in ["a", "b"] {
+            p.apply_event(agent(Event::Text(t.into())));
+        }
+        p.apply_event(agent(Event::ToolStart {
+            name: "search".into(),
+            summary: "search x".into(),
+        }));
+        p.apply_event(agent(Event::Text("c".into())));
+        assert!(matches!(
+            &p.items[..],
+            [Item::Assistant(ab), Item::Tool { .. }, Item::Assistant(c)] if ab == "ab" && c == "c"
+        ));
+    }
+
+    #[test]
+    fn a_tool_is_one_item_with_its_output() {
+        let mut p = panel();
+        p.apply_event(agent(Event::ToolStart {
+            name: "edit_file".into(),
+            summary: "edit_file a".into(),
+        }));
+        p.apply_event(UiEvent::Ask(Approval::Command("x".into())));
+        p.answer(Decision::Allow);
+        p.apply_event(agent(Event::ToolEnd {
+            name: "edit_file".into(),
+            ok: false,
+            output: "no".into(),
+        }));
+        assert!(matches!(
+            &p.items[..],
+            [Item::Tool { output: Some(o), ok: false, .. }, Item::Ask { .. }] if o == "no"
+        ));
+        assert!(p.tool_ended);
+        p.toggle_output(0);
+        assert_eq!(p.open[&0].plain_text(), "no");
+        p.toggle_output(0);
+        assert!(p.open.is_empty());
+    }
+
+    #[test]
+    fn a_question_is_answered_once() {
+        let mut p = panel();
+        p.running = true;
+        p.apply_event(UiEvent::Ask(Approval::Command("ls".into())));
+        assert!(p.asking());
+        assert_eq!(p.status(), "Waiting for approval");
+        p.answer(Decision::Deny);
+        assert_eq!(p.status(), "Working");
+        p.answer(Decision::Allow);
+        assert!(matches!(
+            &p.items[..],
+            [Item::Ask {
+                answered: Some(Decision::Deny),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn errors_and_done() {
+        let mut p = panel();
+        p.running = true;
+        p.apply_event(agent(Event::Error(LlmError::Auth("x".into()))));
+        assert!(matches!(&p.items[..], [Item::Error(e)] if e.contains('x')));
+        p.apply_event(agent(Event::Done));
+        assert!(!p.running && !p.can_retry());
+        assert_eq!(p.status(), "Idle");
+    }
+
+    #[test]
+    fn an_allowed_edit_changes_the_file() {
+        let mut f = Fixture::new();
+        f.send(vec![edit_call(), Ok(Message::assistant("ok"))], Some("go"));
+        f.pump_until(AgentPanel::asking);
+        assert_eq!(f.file(), "hello world");
+        assert_eq!(f.panel.diff.files()[0].path(), "a.txt");
+        f.panel.answer(Decision::Allow);
+        f.finish();
+        assert_eq!(f.file(), "bye world");
+        // The agent is back, and a finished reply has nothing to retry.
+        assert_eq!(f.panel.agent.as_ref().unwrap().history.len(), 5);
+        assert!(!f.panel.can_retry());
+    }
+
+    #[test]
+    fn stop_denies_the_pending_question() {
+        let mut f = Fixture::new();
+        f.send(vec![edit_call()], Some("go"));
+        f.pump_until(AgentPanel::asking);
+        f.panel.stop();
+        f.finish();
+        assert_eq!(f.file(), "hello world");
+        assert!(f.panel.can_retry());
+    }
+
+    #[test]
+    fn stop_denies_a_question_that_is_on_its_way() {
+        let mut f = Fixture::new();
+        f.send(vec![edit_call()], Some("go"));
+        // Sent, but not taken in yet: the second event is the question.
+        let rx = f.panel.events.take().unwrap();
+        let first = [rx.recv().unwrap(), rx.recv().unwrap()];
+        f.panel.events = Some(rx);
+        f.panel.stop();
+        for e in first {
+            f.panel.apply_event(e);
+        }
+        f.finish();
+        assert_eq!(f.file(), "hello world");
+    }
+
+    #[test]
+    fn stop_ends_a_reply_and_retry_starts_a_new_one() {
+        let mut f = Fixture::new();
+        f.send_to(Arc::new(SlowLlm), Some("go"));
+        f.pump_until(|p| p.items.len() == 2);
+        f.send(vec![], Some("ignored while running"));
+        f.panel.stop();
+        f.finish();
+        assert!(f.panel.can_retry());
+        f.send(vec![Ok(Message::assistant("whole"))], None);
+        f.finish();
+        assert!(matches!(
+            &f.panel.items[..],
+            [Item::User(_), Item::Assistant(a), Item::Assistant(b)] if a == "part" && b == "whole"
+        ));
+        assert_eq!(f.panel.agent.as_ref().unwrap().history.len(), 3);
+    }
+
+    #[test]
+    fn stop_ends_a_running_command() {
+        let mut f = Fixture::new();
+        let slow = if cfg!(windows) {
+            r#"{"command":"ping -n 60 127.0.0.1"}"#
+        } else {
+            r#"{"command":"sleep 60"}"#
+        };
+        f.send(vec![call("run_command", slow)], Some("go"));
+        f.pump_until(AgentPanel::asking);
+        f.panel.answer(Decision::Allow);
+        std::thread::sleep(Duration::from_millis(100));
+        f.panel.stop();
+        f.finish(); // gives up long before the command would end
+    }
+
+    #[test]
+    fn closing_the_window_ends_the_thread() {
+        let mut f = Fixture::new();
+        f.send(vec![edit_call()], Some("go"));
+        // Whether the question has arrived or not.
+        f.panel.shut_down();
+        assert!(f.panel.thread.as_ref().is_none_or(|t| t.is_finished()));
+        assert_eq!(f.file(), "hello world");
+    }
+
+    #[test]
+    fn an_error_can_be_retried() {
+        let mut f = Fixture::new();
+        f.send(vec![Err(LlmError::Other("down".into()))], Some("go"));
+        f.finish();
+        assert!(f.panel.can_retry());
+    }
+
+    #[test]
+    fn a_new_chat_ends_the_thread_and_changes_nothing() {
+        let mut f = Fixture::new();
+        f.send(vec![edit_call()], Some("go"));
+        f.pump_until(AgentPanel::asking);
+        let thread = f.panel.thread.take().unwrap();
+        f.panel.input = TextEdit::new("draft");
+        f.panel.new_chat();
+        thread.join().unwrap();
+        assert_eq!(f.file(), "hello world");
+        assert!(f.panel.items.is_empty() && !f.panel.running && f.panel.agent.is_none());
+        assert_eq!(f.panel.input.text, "draft");
+    }
+
+    #[test]
+    fn a_new_chat_stops_a_reply_that_is_streaming() {
+        let mut f = Fixture::new();
+        f.send_to(Arc::new(SlowLlm), Some("go"));
+        f.pump_until(|p| p.items.len() == 2);
+        let thread = f.panel.thread.take().unwrap();
+        f.panel.new_chat();
+        until(|| thread.is_finished());
+    }
+
+    #[test]
+    fn a_failed_thread_is_reported() {
+        struct Broken;
+        impl Llm for Broken {
+            fn stream(&self, _: &Request, _: &mut dyn FnMut(&str), _: &AtomicBool) -> Reply {
+                panic!("broken on purpose")
+            }
+        }
+        let mut f = Fixture::new();
+        f.send_to(Arc::new(Broken), Some("go"));
+        f.finish();
+        assert!(matches!(f.panel.items.last(), Some(Item::Error(_))));
+        assert!(f.panel.agent.is_none() && !f.panel.can_retry());
+    }
+
+    #[test]
+    fn hidden_characters_are_spelled_out() {
+        assert_eq!(visible("a b\tc\n\u{e9}"), "a b\tc\n\u{e9}");
+        assert_eq!(
+            visible("\u{1b}[8m\r\0\u{7f}\u{202e}\u{a0}\u{200b}"),
+            "\u{241b}[8m\u{240d}\u{2400}\u{2421}<U+202E><U+00A0><U+200B>"
+        );
+        assert_eq!(visible_command("a\nrm b"), "a\u{240a}\nrm b");
+    }
+
+    #[test]
+    fn changed_line_ends_show_in_the_diff() {
+        let edit = |before: &str, after: &str| {
+            let edit = Edit {
+                path: "a".into(),
+                before: before.into(),
+                after: after.into(),
+            };
+            let d = diff(&edit, "a");
+            (d.files()[0].deletions(), d.files()[0].additions())
+        };
+        assert_eq!(edit("a\r\nb\r\n", "a\r\nc\r\n"), (1, 1));
+        assert_eq!(edit("a\r\nb\r\n", "a\nb\n"), (2, 2));
+        assert_eq!(edit("", "a\0b"), (0, 1)); // else shown as binary, without its text
+    }
+
+    fn ide(dir: &tempfile::TempDir) -> Ide {
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("a.txt"), "one ``` two\n").unwrap();
+        let mut ide = Ide::new(dir.path().join("cfg/config.json"));
+        ide.open_folder(work);
+        ide
+    }
+
+    #[test]
+    fn nothing_is_sent_without_a_model_and_the_text_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        ide.agent.input = TextEdit::new("hi");
+        assert!(Commands::run(&mut ide, "openide.agent.send"));
+        assert!(ide.agent.items.is_empty() && !ide.agent.running);
+        assert_eq!(ide.agent.input.text, "hi");
+    }
+
+    #[test]
+    fn a_message_names_the_open_file_and_its_error_reaches_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        // Nothing listens there: the run ends with an error and no network is used.
+        ide.cfg.providers = vec![Provider {
+            name: "agent panel test".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            key_env: None,
+            models: vec!["m".into()],
+        }];
+        ide.cfg.active = Some(ActiveModel {
+            provider: "agent panel test".into(),
+            model: "m".into(),
+        });
+        let path = ide.folder.clone().unwrap().join("a.txt");
+        ide.open_file(&path);
+        ide.docs[0].text.set_selection(4, 11);
+        ide.agent.input = TextEdit::new(" hi ");
+        assert!(Commands::run(&mut ide, "openide.agent.toggleSelection"));
+        assert!(Commands::run(&mut ide, "openide.agent.send"));
+        assert!(ide.agent.input.text.is_empty() && !ide.agent.include_selection);
+        let Item::User(sent) = &ide.agent.items[0] else {
+            panic!("no message")
+        };
+        assert_eq!(
+            sent,
+            "Open file: a.txt\n\nSelected text:\n````text\n``` two\n````\n\nhi"
+        );
+        until(|| {
+            poll(&mut ide);
+            !ide.agent.running
+        });
+        assert!(matches!(ide.agent.items.last(), Some(Item::Error(_))));
+        assert!(ide.agent.can_retry());
+
+        // Another folder is another conversation.
+        let folder = ide.folder.clone().unwrap();
+        ide.open_folder(folder);
+        assert!(ide.agent.items.is_empty() && !ide.agent.can_retry());
+    }
+
+    #[test]
+    fn a_finished_tool_reloads_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        ide.watch = None; // the panel alone must do it
+        let path = ide.folder.clone().unwrap().join("a.txt");
+        ide.open_file(&path);
+        fs::write(&path, "written by the agent").unwrap();
+        let (tx, rx) = channel();
+        ide.agent.events = Some(rx);
+        tx.send(agent(Event::ToolEnd {
+            name: "edit_file".into(),
+            ok: true,
+            output: String::new(),
+        }))
+        .unwrap();
+        assert!(ide.pump_agent());
+        assert_eq!(ide.docs[0].text.text, "written by the agent");
+        assert!(ide.effects.is_empty());
+    }
+
+    #[test]
+    fn after_picking_a_model_typing_does_not_reach_the_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        for close in ["workbench.action.closeQuickOpen", ""] {
+            assert!(Commands::run(&mut ide, "openide.model.pick"));
+            ide.effects.clear();
+            if close.is_empty() {
+                crate::quick_open::choose(&mut ide, "0");
+            } else {
+                assert!(Commands::run(&mut ide, close));
+            }
+            assert_eq!(ide.effects, [Effect::Focus("agent/input")]);
+        }
+    }
+
+    #[test]
+    fn a_click_just_after_a_question_appears_does_not_allow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        let ask = || UiEvent::Ask(Approval::Command("ls".into()));
+        ide.agent.apply_event(ask());
+        assert!(Commands::run(&mut ide, "openide.agent.allow"));
+        assert!(ide.agent.asking());
+        ide.agent.asked_at = Instant::now().checked_sub(TOO_SOON);
+        assert!(Commands::run(&mut ide, "openide.agent.allow"));
+        assert!(!ide.agent.asking());
+        ide.agent.apply_event(ask());
+        assert!(Commands::run(&mut ide, "openide.agent.deny"));
+        assert!(!ide.agent.asking());
+    }
+}

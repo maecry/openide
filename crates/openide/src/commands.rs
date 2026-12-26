@@ -1,5 +1,6 @@
 //! Every user action, by id. Keys, menus and buttons run commands and nothing else.
 
+use openide_agent::agent::Decision;
 use rune::{Chord, KeyEvent, Tx};
 
 use crate::app::{Effect, Ide, Overlay};
@@ -89,6 +90,24 @@ impl Commands {
         add("openide.model.pick", "Select Model", |s| {
             s.show_picker(Overlay::Models)
         });
+        // The panel also sends what is typed on Enter. Only a click runs an answer: no key is bound
+        // to one, and without a title no list offers it.
+        add("openide.agent.send", "", Ide::send_to_agent);
+        add("openide.agent.stop", "Stop Agent", |s| s.agent.stop());
+        add("openide.agent.retry", "Retry Agent", Ide::retry_agent);
+        add("openide.agent.newChat", "New Agent Chat", |s| {
+            s.agent.new_chat()
+        });
+        add("openide.agent.toggleSelection", "", |s| {
+            s.agent.include_selection ^= true
+        });
+        add("openide.agent.allow", "", |s| {
+            s.answer_agent(Decision::Allow)
+        });
+        add("openide.agent.allowSession", "", |s| {
+            s.answer_agent(Decision::AllowSession)
+        });
+        add("openide.agent.deny", "", |s| s.answer_agent(Decision::Deny));
         add("openide.provider.add", "Add Model Provider", Ide::start_add);
         add("openide.provider.confirmAdd", "", Ide::confirm_add);
         add("openide.provider.cancelAdd", "", Ide::cancel_add);

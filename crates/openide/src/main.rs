@@ -1,5 +1,6 @@
 //! OpenIDE: a native IDE with a built-in coding agent.
 
+mod agent_panel;
 mod app;
 mod commands;
 mod doc;

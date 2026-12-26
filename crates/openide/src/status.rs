@@ -5,14 +5,15 @@ use rune_kit::Kit;
 
 use crate::app::{Ide, name};
 
+pub fn item(key: &str, t: String, k: &Kit) -> El {
+    text(t)
+        .key(format!("status/{key}"))
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+}
+
 /// `right` goes at the right end: what other parts of the app have to show.
 pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
-    let item = |key: &str, t: String| {
-        text(t)
-            .key(format!("status/{key}"))
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-    };
     let mut bar = row()
         .key("status/bar")
         .w_full()
@@ -23,13 +24,14 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
         .child(item(
             "folder",
             s.folder.as_deref().map(name).unwrap_or_default(),
+            k,
         ))
         .child(row().grow(1.0));
     if let Some(doc) = s.active_doc() {
         let (line, column) = place(&doc.text);
         bar = bar
-            .child(item("place", format!("Ln {line}, Col {column}")))
-            .child(item("language", doc.language().to_owned()));
+            .child(item("place", format!("Ln {line}, Col {column}"), k))
+            .child(item("language", doc.language().to_owned(), k));
     }
     bar.children(right)
 }

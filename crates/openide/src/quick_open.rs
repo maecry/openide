@@ -107,8 +107,21 @@ impl Ide {
     }
 
     pub fn close_picker(&mut self) {
+        let back = match self.overlay {
+            Overlay::Models(_) => self.after_model_pick(),
+            _ => "editor/code",
+        };
         self.overlay = Overlay::None;
-        self.effects.push(Effect::Focus("editor/code"));
+        self.effects.push(Effect::Focus(back));
+    }
+
+    /// Who picked a model goes on to write to the agent, not in the open file.
+    fn after_model_pick(&self) -> &'static str {
+        if self.right.is_open() {
+            "agent/input"
+        } else {
+            "editor/code"
+        }
     }
 
     /// Finds the rows for what is typed.
@@ -249,7 +262,7 @@ pub fn choose(s: &mut Ide, id: &str) {
             s.effects.push(Effect::Focus("editor/code"));
         }
         Overlay::Models(_) => {
-            s.effects.push(Effect::Focus("editor/code"));
+            s.effects.push(Effect::Focus(s.after_model_pick()));
             if id == OPEN_SETTINGS {
                 Commands::run(s, id);
             } else if let Ok(i) = id.parse() {

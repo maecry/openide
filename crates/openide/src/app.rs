@@ -9,18 +9,19 @@ use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
     CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx, Waker, col, el,
-    row, text,
+    row,
 };
 use rune_kit::shell::{PaneState, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
+use crate::agent_panel::{self, AgentPanel};
 use crate::commands::Commands;
 use crate::doc::{Doc, Opened};
 use crate::find;
 use crate::quick_open::{self, FileList, Picker};
 use crate::settings::{self, Settings};
-use crate::status::status_view;
+use crate::status::{item, status_view};
 use crate::watch::Watch;
 use crate::{editor, explorer};
 
@@ -54,6 +55,7 @@ pub struct Ide {
     /// Folders to read again in the explorer: ids, and "" for the root.
     pub stale_folders: HashSet<String>,
     pub settings: Settings,
+    pub agent: AgentPanel,
     waker: Arc<OnceLock<Waker>>,
 }
 
@@ -89,13 +91,17 @@ pub enum Effect {
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
     ShowMatch,
+    /// Scroll the agent panel to the newest message.
+    ShowChatEnd,
     /// Move a file or folder to the recycle bin.
     Trash(PathBuf),
 }
 
 impl Ide {
     pub fn new(cfg_path: PathBuf) -> Ide {
+        let waker = Arc::default();
         Ide {
+            agent: AgentPanel::new(wake_with(&waker)),
             cfg: Config::load(&cfg_path),
             cfg_path,
             commands: Commands::default_set(),
@@ -116,7 +122,7 @@ impl Ide {
             watch: None,
             stale_folders: HashSet::new(),
             settings: Settings::new(),
-            waker: Arc::default(),
+            waker,
         }
     }
 
@@ -127,12 +133,7 @@ impl Ide {
 
     /// For background threads. Does nothing until the window exists, which polls at once, and in tests.
     pub fn wake_handle(&self) -> Wake {
-        let waker = self.waker.clone();
-        Arc::new(move || {
-            if let Some(wake) = waker.get() {
-                wake();
-            }
-        })
+        wake_with(&self.waker)
     }
 
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
@@ -161,7 +162,7 @@ impl Ide {
         }
     }
 
-    /// Open documents stay open: they may hold unsaved text.
+    /// Open documents stay open: they may hold unsaved text. The agent stops and its chat goes.
     pub fn open_folder(&mut self, path: PathBuf) {
         let opened = Workspace::new(&path)
             .map_err(|e| e.to_string())
@@ -179,6 +180,7 @@ impl Ide {
         };
         self.files = files;
         self.folder = Some(root.clone());
+        self.agent.new_chat();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
@@ -415,13 +417,17 @@ impl Ide {
                         Err(e) => s.notice = Some(format!("Could not show the folder dialog: {e}")),
                     })
                 }
-                Effect::CloseWindow => tx.close_window(),
+                Effect::CloseWindow => {
+                    self.agent.shut_down();
+                    tx.close_window()
+                }
                 Effect::Focus(key) => tx.focus(key, false),
                 Effect::Blur => tx.blur(),
                 Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
                 Effect::ShowMatch => {
                     tx.scroll_center_unless_visible_in("editor/body", find::CURRENT)
                 }
+                Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::Trash(path) => {
                     let gone = path.clone();
                     let failed = |s: &mut Ide, e| {
@@ -438,6 +444,15 @@ impl Ide {
             }
         }
     }
+}
+
+fn wake_with(waker: &Arc<OnceLock<Waker>>) -> Wake {
+    let waker = waker.clone();
+    Arc::new(move || {
+        if let Some(wake) = waker.get() {
+            wake();
+        }
+    })
 }
 
 pub fn name(path: &Path) -> String {
@@ -463,7 +478,7 @@ pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
 /// Takes in what background threads sent. True if the state changed. Each part of the app that has
 /// a thread adds its pump here; `|`, not `||`, so that all of them run.
 pub fn poll(ide: &mut Ide) -> bool {
-    ide.pump_watch() | ide.pump_file_list() | ide.pump_settings()
+    ide.pump_watch() | ide.pump_file_list() | ide.pump_settings() | ide.pump_agent()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -490,6 +505,7 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
         run_command(s, "workbench.action.closeWindow", tx);
         CloseResponse::Defer
     } else {
+        s.agent.shut_down();
         CloseResponse::Close
     }
 }
@@ -509,7 +525,11 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             |s: &mut Ide| &mut s.sidebar,
             explorer::view(s, k, &mut layer),
         )
-        .inspector(&s.right, |s: &mut Ide| &mut s.right, right_panel(k))
+        .inspector(
+            &s.right,
+            |s: &mut Ide| &mut s.right,
+            agent_panel::view(s, k),
+        )
         .titlebar(false)
         .flat_main(true)
         .sidebar_padding(0.0, 0.0)
@@ -535,7 +555,10 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .child(middle)
             .child(status_view(
                 s,
-                vec![settings::model_picker(s, "status/model", k)],
+                vec![
+                    item("agent", s.agent.status().to_owned(), k),
+                    settings::model_picker(s, "status/model", k),
+                ],
                 k,
             )),
         layer,
@@ -578,15 +601,6 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             "activity/settings",
             "workbench.action.openSettings",
         ))
-}
-
-/// Placeholder until the agent panel exists.
-fn right_panel(k: &Kit) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .padding(10.0)
-        .child(text("Agent").font(k.ty.small_medium).color(k.c.text_muted))
 }
 
 fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
