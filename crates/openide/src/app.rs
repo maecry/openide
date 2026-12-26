@@ -19,7 +19,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::bulk::{BUSY, Bulk, count, is_kept, list};
+use crate::bulk::{BUSY, Bulk, count, damage, list};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
@@ -75,6 +75,9 @@ pub struct Ide {
     pub notice: Option<String>,
     /// What in `keybindings.json` does not count, below the notice.
     pub key_problems: Option<String>,
+    /// Files that a save or a Replace All left beside the real ones. The app hides them, so this
+    /// stays until the user takes it away.
+    pub kept: Vec<String>,
     /// The last notice about files that could not be saved, and which those are.
     not_saved: Option<(String, Vec<PathBuf>)>,
     pub overlay: Overlay,
@@ -218,6 +221,7 @@ impl Ide {
             target: None,
             notice: cfg_error.clone(),
             key_problems: None,
+            kept: Vec::new(),
             not_saved: None,
             cfg_error,
             overlay: Overlay::None,
@@ -737,6 +741,7 @@ impl Ide {
                 true => doc.save_to(doc.path.clone(), tidied),
                 false => doc.save(tidied),
             };
+            self.kept.append(&mut doc.kept);
             match saved {
                 Ok(()) => {
                     written.push(doc.path.clone());
@@ -763,13 +768,14 @@ impl Ide {
                 }
                 None
             }
-            [(_, e)] => Some(format!("Could not save {}: {e}", names[0])),
+            [(_, e)] => Some(not_saved(&names[0], e)),
             _ => {
                 let files = count(names.len(), "file");
                 let mut said = format!("Could not save {files}: {}.", list(&names));
-                // All of them: nobody else knows of the files they name.
-                for ((_, e), name) in failed.iter().zip(&names).filter(|((_, e), _)| is_kept(e)) {
-                    said += &format!(" {name}: {e}.");
+                for ((_, e), name) in failed.iter().zip(&names) {
+                    if damage(e).is_some() {
+                        said += &format!(" {name} may be damaged now: save it again.");
+                    }
                 }
                 Some(said)
             }
@@ -913,6 +919,7 @@ impl Ide {
     }
 
     pub fn save_all_and_quit(&mut self) {
+        let kept = self.kept.len();
         for i in 0..self.docs.len() {
             if self.docs[i].dirty() {
                 self.active = Some(i);
@@ -922,7 +929,10 @@ impl Ide {
                 }
             }
         }
-        self.effects.push(Effect::CloseWindow);
+        // Nobody would read of a file that stayed.
+        if self.kept.len() == kept {
+            self.effects.push(Effect::CloseWindow);
+        }
     }
 
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
@@ -1172,6 +1182,11 @@ pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
     } else {
         s.left_editor();
     }
+}
+
+pub fn not_saved(name: &str, e: &std::io::Error) -> String {
+    let again = damage(e).map_or("", |_| ". Save it again.");
+    format!("Could not save {name}: {e}{again}")
 }
 
 /// Every diff on the screen starts here.

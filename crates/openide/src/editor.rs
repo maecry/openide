@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit, file_icon};
 use rune_theme_opencode::icons;
@@ -41,6 +41,15 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
             "notifications.clearAll",
             k,
         ));
+    }
+    if !s.kept.is_empty() {
+        let id = "openide.kept.dismiss";
+        let mut said = s.kept.join("\n");
+        if s.kept.len() > 3 {
+            // Nothing else shows that there is more: scroll bars are hidden while idle.
+            said = format!("{} messages, scroll to see them all:\n{said}", s.kept.len());
+        }
+        pane = pane.child(notice_bar(&said, "notice/kept", id, k));
     }
     if let Some(said) = &s.key_problems {
         let id = "openide.keys.dismissProblems";
@@ -198,12 +207,21 @@ fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
         .center_y()
         .fill(k.c.layer_02)
         .child(
-            text(notice.to_owned())
-                .font(k.ty.ui)
-                .color(k.c.text_base)
-                .wrap_anywhere()
+            // It may name each file of a Replace All.
+            col()
+                .key(format!("{key}-text"))
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .max_h(140.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(notice.to_owned())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                ),
         )
         .child(
             IconButton::new(&icons::XMARK_SMALL)

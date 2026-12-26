@@ -285,7 +285,9 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Documents are written by `bulk::write_doc`: through `write_whole`, or in place where `must_stay` says that another file would not be the same or the
   system refuses. `write_whole` uses `ReplaceFileW`, never a rename over the file, which would give it the folder's rights and drop its streams.
 - `ReplaceFileW` always gets a backup name of ours (`<temp>-old<n>`): without one Windows moves the old file to `name~RF<hex>.TMP`, which every watcher
-  sees. Only `after_replace` decides whether the temp file and the backup may go; what may be the only copy stays and is named (`bulk::Kept`).
+  sees. Only `after_replace` decides whether the temp file and the backup may go; what may be the only copy stays and is named.
+  All that stays goes into `kept` (`Ide::kept`), a bar that only its Dismiss takes away; `Ide::notice` goes with the next tab or save. The new file gets
+  the rights of the old one, so `can_go` asks first whether that one can be deleted: else each save would leave a copy.
   Tests put a `bulk::System` in place of the system's calls. The prefix is `openide_agent::workspace::TEMP`; the agent's tools pass over such names.
 - In a test `window()` has no poll: set `rt.poll`. `tx.after_presented` waits until `answer_after_presented` is called (`save.rs`, `settle`).
 - The agent's `write_file` is refused for a file not read whole since it last changed (`Agent::seen`), before any question.

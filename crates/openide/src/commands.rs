@@ -169,6 +169,7 @@ impl Commands {
         add("notifications.clearAll", "Dismiss Notice", |s| {
             s.notice = None
         });
+        add("openide.kept.dismiss", "", |s| s.kept.clear());
         add("openide.keys.dismissProblems", "", |s| {
             s.key_problems = None
         });

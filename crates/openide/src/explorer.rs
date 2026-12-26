@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 use ignore::gitignore::Gitignore;
 use openide_agent::tools::in_git_repo;
-use openide_agent::workspace::Workspace;
+use openide_agent::workspace::{Workspace, is_temp};
 use rune::{DragPayload, El, PayloadHover, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
 
 use crate::agent_panel::visible;
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
-use crate::bulk::TEMP;
 use crate::doc::Doc;
 use crate::file_ops::rename_new;
 use crate::follow::moved_path;
@@ -55,7 +54,7 @@ fn walk(dir: &Path, git: bool) -> WalkBuilder {
 
 /// What the app never shows, by name: `.git`, and what a crash left of a `bulk::write_whole`.
 pub fn hidden(name: &OsStr) -> bool {
-    name == ".git" || name.to_string_lossy().starts_with(TEMP)
+    name == ".git" || is_temp(name)
 }
 
 /// The id of a path from the root.
@@ -662,6 +661,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
 mod tests {
     use super::*;
     use crate::testing::{Fixture, link_dir};
+    use openide_agent::workspace::TEMP;
     use std::fs;
 
     fn names(files: &Files, id: Option<&str>) -> Vec<String> {
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn what_a_crash_left_of_a_replacement_is_not_shown() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(format!("{TEMP}0")), "").unwrap();
+        fs::write(dir.path().join(format!("{TEMP}0").to_uppercase()), "").unwrap();
         fs::write(dir.path().join("a.txt"), "").unwrap();
         assert_eq!(names(&open(dir.path()).unwrap(), None), ["a.txt"]);
         let walked = walker(dir.path()).build().flatten();

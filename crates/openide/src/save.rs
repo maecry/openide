@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use openide_agent::config::AutoSave;
 use rune::Caret;
 
-use crate::app::{EDITOR, Effect, Ide, Overlay, canonical_file, entry_path, name};
+use crate::app::{EDITOR, Effect, Ide, Overlay, canonical_file, entry_path, name, not_saved};
 use crate::doc::{Doc, Tidied};
 
 /// What the user wanted when a document turned out to need a place first.
@@ -190,8 +190,10 @@ impl Ide {
             return;
         }
         let tidied = self.tidied(i);
-        if let Err(e) = self.docs[i].save_to(to.clone(), tidied) {
-            self.notice = Some(format!("Could not save {}: {e}", name(&to)));
+        let saved = self.docs[i].save_to(to.clone(), tidied);
+        self.kept.append(&mut self.docs[i].kept);
+        if let Err(e) = saved {
+            self.notice = Some(not_saved(&name(&to), &e));
             return;
         }
         self.notice = None;
@@ -995,6 +997,41 @@ mod tests {
         f.ide.overlay = Overlay::None;
         f.run("workbench.action.files.save");
         assert_eq!(disk(&f, "a.txt"), "from elsewhere");
+    }
+
+    #[test]
+    fn a_notice_of_a_kept_file_stays_until_it_is_dismissed() {
+        let (mut f, _) = auto(AutoSave::Off, &["a.txt", "b.txt"]);
+        let said = "OpenIDE left a copy of a.txt at x.";
+        f.ide.docs[0].kept.push(said.to_owned());
+        f.edit();
+        f.run("workbench.action.files.save");
+        f.ide.docs[1].kept.push("later".to_owned());
+        f.ide.active = Some(0);
+        f.edit();
+        f.run("workbench.action.files.save");
+        f.ide.show_tab(1);
+        f.edit();
+        f.run("workbench.action.files.save");
+        f.run("notifications.clearAll");
+        assert_eq!(f.ide.kept.len(), 2);
+        assert!(f.ide.kept.contains(&said.to_owned()) && f.ide.notice.is_none());
+        let mut rt = crate::testing::window(f.ide);
+        rt.frame(0.1);
+        assert!(rt.find("notice/kept").is_some());
+        crate::testing::click(&mut rt, "notice/kept-close");
+        rt.frame(0.1);
+        assert!(rt.state.kept.is_empty() && rt.find("notice/kept").is_none());
+    }
+
+    #[test]
+    fn the_window_stays_to_tell_of_a_kept_file() {
+        let (mut f, _) = auto(AutoSave::Off, &["a.txt"]);
+        f.ide.docs[0].kept.push("left".to_owned());
+        f.ide.save_all_and_quit();
+        assert!(!f.ide.docs[0].dirty() && !effects(&mut f).contains(&Effect::CloseWindow));
+        f.ide.save_all_and_quit();
+        assert!(effects(&mut f).contains(&Effect::CloseWindow));
     }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {

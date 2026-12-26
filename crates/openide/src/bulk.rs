@@ -16,7 +16,7 @@ pub use openide_agent::workspace::TEMP;
 use openide_agent::workspace::Workspace;
 
 use crate::agent_panel::visible;
-use crate::app::{Confirm, Effect, Ide, Overlay};
+use crate::app::{Confirm, Effect, Ide, Overlay, name};
 use crate::doc::{Eol, MAX_LEN, normalise};
 use crate::file_ops::rename_new;
 #[cfg(windows)]
@@ -52,7 +52,7 @@ pub struct Bulk {
 }
 
 struct Job {
-    done: Receiver<(PathBuf, Outcome)>,
+    done: Receiver<(PathBuf, Outcome, Vec<String>)>,
     thread: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
     began: Instant,
@@ -76,8 +76,8 @@ struct Written {
 pub enum Left {
     Changed,
     Failed(String),
-    /// The same, and files stay that the user must know of: see `Kept`.
-    Kept(String),
+    /// It was not: the writing broke off.
+    Damaged(String),
 }
 
 #[derive(Default)]
@@ -92,7 +92,7 @@ struct Tally {
     written: Vec<(PathBuf, u64)>,
     changed: Vec<String>,
     failed: Vec<String>,
-    kept: Vec<String>,
+    damaged: Vec<String>,
 }
 
 impl Tally {
@@ -100,7 +100,7 @@ impl Tally {
         match why {
             Left::Changed => self.changed.push(file),
             Left::Failed(why) => self.failed.push(format!("{file} ({})", visible(&why))),
-            Left::Kept(why) => self.kept.push(format!("{file}: {}", visible(&why))),
+            Left::Damaged(why) => self.damaged.push(format!("{file} ({})", visible(&why))),
         }
     }
 
@@ -116,6 +116,11 @@ impl Tally {
         } else {
             format!("Nothing was {}d.", what.to_lowercase())
         };
+        if !self.damaged.is_empty() {
+            let files = count(self.damaged.len(), "file");
+            // All of them: there is no other copy of the old text.
+            out += &format!(" {files} may be damaged now: {}.", self.damaged.join(", "));
+        }
         if self.skipped > 0 {
             let places = were(self.skipped, "place");
             out += &format!(" {places} passed over because the text there changed.");
@@ -136,10 +141,6 @@ impl Tally {
         if !self.failed.is_empty() {
             let files = count(self.failed.len(), "file");
             out += &format!(" {files} could not be changed: {}.", list(&self.failed));
-        }
-        // All of them: nobody else knows of these files.
-        for kept in &self.kept {
-            out += &format!(" {kept}.");
         }
         out
     }
@@ -194,12 +195,45 @@ pub struct System {
     copy_rights: fn(path: &Path, temp: &Path) -> io::Result<()>,
     /// Has `temp` take the place of `path`, which becomes `backup`.
     replace: fn(path: &Path, temp: &Path, backup: &Path) -> io::Result<()>,
+    fill: fn(&mut File, &[u8]) -> io::Result<()>,
+    remove: fn(&Path) -> io::Result<()>,
 }
 
 pub const SYSTEM: System = System {
     copy_rights,
     replace,
+    fill: |file, bytes| file.write_all(bytes),
+    remove: |path| fs::remove_file(path),
 };
+
+/// What a file that stays holds.
+const ALL: &str = "a copy";
+const PART: &str = "an incomplete copy";
+
+impl System {
+    /// Again, because a virus scanner may hold the file for a moment.
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        (self.remove)(path).or_else(|_| (self.remove)(path))
+    }
+
+    /// Removes `temp`, which holds `what` of `path`, or adds to `kept` that it stays.
+    fn discard(&self, temp: &Path, what: &str, path: &Path, kept: &mut Vec<String>) {
+        if self.remove(temp).is_err() && !gone(temp) {
+            kept.push(stays(&format!("OpenIDE left {what} of"), path, "at", temp));
+        }
+    }
+
+    /// Writes over what the file holds. An error is a `Damaged` if some of that may be gone.
+    fn write_here(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::create(path)?;
+        (self.fill)(&mut file, bytes).map_err(|e| io::Error::other(Damaged(e)))
+    }
+}
+
+fn stays(what: &str, path: &Path, is: &str, at: &Path) -> String {
+    let at = at.display().to_string();
+    format!("{what} {} {is} {}.", visible(&name(path)), visible(&at))
+}
 
 #[derive(Debug)]
 enum Whole {
@@ -210,39 +244,29 @@ enum Whole {
     Refused,
 }
 
-/// The file could not be replaced, and it is not known to be whole under its name. These files hold
-/// what it was and what it was to be, as far as they are there: nothing may delete them.
 #[derive(Debug)]
-pub struct Kept {
-    old: Option<PathBuf>,
-    new: Option<PathBuf>,
-    why: io::Error,
-}
+struct Damaged(io::Error);
 
-impl std::error::Error for Kept {}
+impl std::error::Error for Damaged {}
 
-impl fmt::Display for Kept {
+impl fmt::Display for Damaged {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "it could not be replaced ({})", self.why)?;
-        if let Some(old) = &self.old {
-            write!(f, "; the old file is now {}", old.display())?;
-        }
-        if let Some(new) = &self.new {
-            write!(f, "; the new text is in {}", new.display())?;
-        }
-        Ok(())
+        write!(f, "{}, and it may be damaged now", self.0)
     }
 }
 
-pub fn is_kept(e: &io::Error) -> bool {
-    e.get_ref().is_some_and(|e| e.is::<Kept>())
+/// Why the writing of a file broke off, if that is what the error is about.
+pub fn damage(e: &io::Error) -> Option<&io::Error> {
+    e.get_ref()?.downcast_ref::<Damaged>().map(|d| &d.0)
 }
 
-/// Best effort: a virus scanner may hold the file for a moment.
-fn discard(path: &Path) {
-    if fs::remove_file(path).is_err() {
-        fs::remove_file(path).ok();
-    }
+/// Whether a file with the same rights in the same folder can be deleted, and this one replaced.
+#[cfg(windows)]
+fn can_go(path: &Path) -> bool {
+    const DELETE: u32 = 0x10000;
+    let mut options = File::options();
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, DELETE);
+    options.open(path).is_ok()
 }
 
 fn gone(path: &Path) -> bool {
@@ -268,8 +292,21 @@ fn free_name(temp: &Path) -> io::Result<PathBuf> {
 
 /// Puts `bytes` in place of what the file holds: all of them, or on any failure none. The file keeps
 /// its rights, its creation time and on Windows its alternate data streams.
+///
+/// What stays beside it and the user must know of goes into `kept`, whatever this returns.
 // shortcut: other hard links to the file keep the old text.
-fn write_whole(system: &System, path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<Whole> {
+fn write_whole(
+    system: &System,
+    path: &Path,
+    bytes: &[u8],
+    stamp: Stamp,
+    kept: &mut Vec<String>,
+) -> io::Result<Whole> {
+    // Else a copy with these rights would stay after each save.
+    #[cfg(windows)]
+    if !can_go(path) {
+        return Ok(Whole::Refused);
+    }
     let dir = path.parent().unwrap_or(Path::new(""));
     let mut options = File::options();
     options.write(true).create_new(true);
@@ -280,12 +317,13 @@ fn write_whole(system: &System, path: &Path, bytes: &[u8], stamp: Stamp) -> io::
     // Before anything is in it: those of the folder may be wider.
     if (system.copy_rights)(path, &temp).is_err() {
         drop(file);
-        discard(&temp);
+        system.discard(&temp, PART, path, kept);
         return Ok(Whole::Refused);
     }
     // Else a power cut could leave an empty file in the place of a good one.
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = (system.fill)(&mut file, bytes).and_then(|()| file.sync_all());
     drop(file);
+    let what = if written.is_ok() { ALL } else { PART };
     // As late as can be: what another program writes from here on is lost.
     let ready = written.and_then(|()| match stamp_of(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -295,55 +333,62 @@ fn write_whole(system: &System, path: &Path, bytes: &[u8], stamp: Stamp) -> io::
     });
     if !matches!(ready, Ok(true)) {
         // The file was not touched.
-        discard(&temp);
+        system.discard(&temp, what, path, kept);
         return ready.map(|_| Whole::Changed);
     }
     let Ok(backup) = free_name(&temp) else {
-        discard(&temp);
+        system.discard(&temp, ALL, path, kept);
         return Ok(Whole::Refused);
     };
     let done = (system.replace)(path, &temp, &backup);
-    after_replace(path, &temp, &backup, bytes, done)
+    after_replace(system, path, &temp, &backup, bytes, done, kept)
 }
 
 /// Clears up after `System::replace`, by the state it left. Only here is it known whether `temp` and
 /// `backup` may go.
 fn after_replace(
+    system: &System,
     path: &Path,
     temp: &Path,
     backup: &Path,
     bytes: &[u8],
     done: io::Result<()>,
+    kept: &mut Vec<String>,
 ) -> io::Result<Whole> {
     /// The old file has the name of the backup, and the new one still its own.
     const UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
     let Err(why) = done else {
-        discard(backup);
+        // The save is done, and is not to be reported for this.
+        system.remove(backup).ok();
         return Ok(Whole::Done);
     };
     let moved = !gone(backup);
     // Never over what another program put there meanwhile.
     if moved && rename_new(backup, path).is_ok() {
-        discard(temp);
+        system.discard(temp, ALL, path, kept);
         return Ok(Whole::Refused);
     }
     if moved && fs::read(path).is_ok_and(|now| now == bytes) {
-        discard(backup);
-        discard(temp);
+        system.remove(backup).ok();
+        system.discard(temp, ALL, path, kept);
         return Ok(Whole::Done);
     }
     // After any other error both files have kept their names.
     let halfway = why.raw_os_error() == Some(UNABLE_TO_MOVE_REPLACEMENT_2);
     if !moved && !halfway && path.symlink_metadata().is_ok() {
-        discard(temp);
+        system.discard(temp, ALL, path, kept);
         return Ok(Whole::Refused);
     }
-    let there = |p: &Path| (!gone(p)).then(|| p.to_owned());
-    Err(io::Error::other(Kept {
-        old: there(backup),
-        new: there(temp),
-        why,
-    }))
+    // Not known to be whole under its name: nothing may delete these.
+    if moved {
+        kept.push(stays("The old text of", path, "is now in", backup));
+    }
+    if !gone(temp) {
+        kept.push(stays("The new text of", path, "is in", temp));
+    }
+    Err(io::Error::other(format!(
+        "it could not be replaced ({why})"
+    )))
 }
 
 #[cfg(windows)]
@@ -418,8 +463,14 @@ fn copy_rights(path: &Path, temp: &Path) -> io::Result<()> {
 
 /// `write_whole`, or in place if the system does not let another file take this one's. False, and
 /// nothing changed, if the file no longer has `stamp`.
-fn write_over(system: &System, path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> {
-    match write_whole(system, path, bytes, stamp) {
+fn write_over(
+    system: &System,
+    path: &Path,
+    bytes: &[u8],
+    stamp: Stamp,
+    kept: &mut Vec<String>,
+) -> io::Result<bool> {
+    match write_whole(system, path, bytes, stamp, kept) {
         Ok(Whole::Done) => return Ok(true),
         Ok(Whole::Changed) => return Ok(false),
         // A program holds it, or its rights could not be kept.
@@ -432,30 +483,32 @@ fn write_over(system: &System, path: &Path, bytes: &[u8], stamp: Stamp) -> io::R
     if stamp_of(path)? != stamp {
         return Ok(false);
     }
-    fs::write(path, bytes).map(|()| true)
+    system.write_here(path, bytes).map(|()| true)
 }
 
 /// Writes a document. Not over a file that lost `stamp`, if one is given; one that is not there is
-/// made. Whole or not at all where that is possible without taking anything from the file.
+/// made. Whole or not at all where that is possible without taking anything from the file. `kept`: see
+/// `write_whole`.
 pub fn write_doc(
     system: &System,
     path: &Path,
     bytes: &[u8],
     stamp: Option<Stamp>,
+    kept: &mut Vec<String>,
 ) -> io::Result<()> {
     let now = match stamp_of(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::write(path, bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return system.write_here(path, bytes),
         now => now?,
     };
     let same = stamp.is_none_or(|s| s == now);
     if same && must_stay(path)? {
-        return fs::write(path, bytes);
+        return system.write_here(path, bytes);
     }
     // To replace a file takes no right to write it, so this asks for it.
     if same {
         File::options().write(true).open(path)?;
     }
-    match same && write_over(system, path, bytes, now)? {
+    match same && write_over(system, path, bytes, now, kept)? {
         true => Ok(()),
         false => Err(io::Error::other("it changed on disk just now")),
     }
@@ -523,10 +576,15 @@ pub fn change(text: &str, edit: &FileEdit) -> Result<(String, usize, usize), Lef
     Ok((new, changes.len(), edit.changes.len() - changes.len()))
 }
 
-fn change_file(system: &System, ws: &Workspace, edit: &FileEdit) -> Outcome {
-    let failed = |e: io::Error| match is_kept(&e) {
-        true => Left::Kept(e.to_string()),
-        false => Left::Failed(e.to_string()),
+fn change_file(
+    system: &System,
+    ws: &Workspace,
+    edit: &FileEdit,
+    kept: &mut Vec<String>,
+) -> Outcome {
+    let failed = |e: io::Error| match damage(&e) {
+        Some(why) => Left::Damaged(why.to_string()),
+        None => Left::Failed(e.to_string()),
     };
     let path = ws.resolve(&edit.path.to_string_lossy()).map_err(|e| {
         let entry = edit.path.symlink_metadata();
@@ -546,7 +604,7 @@ fn change_file(system: &System, ws: &Workspace, edit: &FileEdit) -> Outcome {
     let bytes = fs::read(&path).map_err(failed)?;
     let text = String::from_utf8(bytes).map_err(|_| Left::Changed)?;
     let (new, places, skipped) = change(&text, edit)?;
-    if !write_over(system, &path, new.as_bytes(), edit.stamp).map_err(failed)? {
+    if !write_over(system, &path, new.as_bytes(), edit.stamp, kept).map_err(failed)? {
         return Err(Left::Changed);
     }
     let (text, eol) = normalise(&new);
@@ -565,18 +623,19 @@ fn run(
     root: &Path,
     edits: Vec<FileEdit>,
     cancel: &AtomicBool,
-    mut done: impl FnMut(PathBuf, Outcome),
+    mut done: impl FnMut(PathBuf, Outcome, Vec<String>),
 ) {
     let ws = Workspace::new(root).map_err(|e| e.to_string());
     for edit in edits {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
+        let mut kept = Vec::new();
         let outcome = match &ws {
-            Ok(ws) => change_file(&SYSTEM, ws, &edit),
+            Ok(ws) => change_file(&SYSTEM, ws, &edit, &mut kept),
             Err(e) => Err(Left::Failed(e.clone())),
         };
-        done(edit.path, outcome);
+        done(edit.path, outcome, kept);
     }
 }
 
@@ -743,8 +802,8 @@ impl Ide {
         let (stop, wake) = (cancel.clone(), self.wake_handle());
         let (tx, done) = channel();
         let thread = std::thread::spawn(move || {
-            run(&root, on_disk, &stop, |path, outcome| {
-                tx.send((path, outcome)).ok();
+            run(&root, on_disk, &stop, |path, outcome, kept| {
+                tx.send((path, outcome, kept)).ok();
                 wake();
             });
             // Closed before the last wake, so that the end is seen.
@@ -767,7 +826,11 @@ impl Ide {
             return false;
         };
         loop {
-            match job.done.try_recv() {
+            let got = job.done.try_recv().map(|(path, outcome, mut kept)| {
+                self.kept.append(&mut kept);
+                (path, outcome)
+            });
+            match got {
                 Ok((_, Ok(file))) => {
                     self.follow.learn(&file.path, &file.text, file.eol, true);
                     job.tally.places += file.places;
@@ -1451,10 +1514,10 @@ mod tests {
         // What a crash left behind is not written over.
         let left = f.path(&format!("{TEMP}0"));
         fs::write(&left, "left").unwrap();
-        let changed = write_whole(&SYSTEM, &path, b"new", (stamp.0, 99));
+        let changed = write_whole(&SYSTEM, &path, b"new", (stamp.0, 99), &mut Vec::new());
         assert!(matches!(changed, Ok(Whole::Changed)));
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        let done = write_whole(&SYSTEM, &path, b"new", stamp);
+        let done = write_whole(&SYSTEM, &path, b"new", stamp, &mut Vec::new());
         assert!(matches!(done, Ok(Whole::Done)));
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(&left).unwrap(), b"left");
@@ -1464,7 +1527,7 @@ mod tests {
         fs::create_dir(f.path("dir")).unwrap();
         fs::write(f.path("dir/in"), "").unwrap();
         let stamp = stamp_of(&f.path("dir")).unwrap();
-        let refused = write_whole(&SYSTEM, &f.path("dir"), b"new", stamp);
+        let refused = write_whole(&SYSTEM, &f.path("dir"), b"new", stamp, &mut Vec::new());
         assert!(!matches!(refused, Ok(Whole::Done)));
         assert!(f.path("dir/in").exists());
         no_temp_file(&f);
@@ -1487,10 +1550,16 @@ mod tests {
     }
 
     /// `write_whole` over `a.txt`, which holds "old", with this in place of the system's call.
-    fn whole(f: &Fixture, replace: fn(&Path, &Path, &Path) -> io::Result<()>) -> io::Result<Whole> {
-        let path = f.path("a.txt");
+    /// With what the user is told of files that stay.
+    fn whole(
+        f: &Fixture,
+        replace: fn(&Path, &Path, &Path) -> io::Result<()>,
+    ) -> (io::Result<Whole>, String) {
+        let (path, mut kept) = (f.path("a.txt"), Vec::new());
         fs::write(&path, "old").unwrap();
-        write_whole(&with(replace), &path, b"new", stamp_of(&path).unwrap())
+        let stamp = stamp_of(&path).unwrap();
+        let done = write_whole(&with(replace), &path, b"new", stamp, &mut kept);
+        (done, kept.join("\n"))
     }
 
     #[test]
@@ -1506,15 +1575,17 @@ mod tests {
                 code(1177)
             },
         ] {
-            assert!(matches!(whole(&f, refuse), Ok(Whole::Refused)));
+            assert!(matches!(whole(&f, refuse), (Ok(Whole::Refused), said) if said.is_empty()));
             assert_eq!(bytes(&f, "a.txt"), b"old");
             assert!(temps(&f).is_empty());
             // What a document's save and Replace All do then.
             let (path, system) = (f.path("a.txt"), with(refuse));
-            write_doc(&system, &path, b"doc", None).unwrap();
+            let mut kept = Vec::new();
+            write_doc(&system, &path, b"doc", None, &mut kept).unwrap();
             assert_eq!(bytes(&f, "a.txt"), b"doc");
             let ws = Workspace::new(&f.path("")).unwrap();
-            assert!(change_file(&system, &ws, &edit(path, "D")).is_ok());
+            assert!(change_file(&system, &ws, &edit(path, "D"), &mut kept).is_ok());
+            assert!(kept.is_empty());
             assert_eq!(bytes(&f, "a.txt"), b"Doc");
             assert!(temps(&f).is_empty());
         }
@@ -1528,7 +1599,7 @@ mod tests {
             fs::copy(temp, path)?;
             code(1177)
         });
-        assert!(matches!(done, Ok(Whole::Done)));
+        assert!(matches!(done, (Ok(Whole::Done), said) if said.is_empty()));
         assert_eq!(bytes(&f, "a.txt"), b"new");
         assert!(temps(&f).is_empty());
     }
@@ -1541,13 +1612,14 @@ mod tests {
             fs::write(path, "theirs")?;
             code(1177)
         };
-        let mut f = fixture(&[]);
-        let e = whole(&f, taken).unwrap_err();
+        let f = fixture(&[]);
+        let (done, said) = whole(&f, taken);
+        assert!(done.is_err());
         let left = temps(&f);
         assert_eq!(left.len(), 2);
         for name in &left {
             let path = f.path(name).display().to_string();
-            assert!(e.to_string().contains(&path), "{e}");
+            assert!(said.contains(&path), "{said}");
         }
         let mut texts: Vec<_> = left.iter().map(|n| bytes(&f, n)).collect();
         texts.sort();
@@ -1556,33 +1628,101 @@ mod tests {
 
         // The old file is nowhere to be seen.
         let f2 = fixture(&[]);
-        let e = whole(&f2, |path, _, _| {
+        let (done, said) = whole(&f2, |path, _, _| {
             fs::remove_file(path)?;
             code(1177)
         });
         let left = temps(&f2);
         assert_eq!(left.len(), 1);
-        assert!(e.unwrap_err().to_string().contains(&left[0]));
+        assert!(done.is_err() && said.contains(&left[0]));
         assert_eq!(bytes(&f2, &left[0]), b"new");
 
-        // Nor does a save write over what is there then, and the notice of Replace All names them.
-        fs::write(f.path("a.txt"), "old").unwrap();
-        let e = write_doc(&with(taken), &f.path("a.txt"), b"new", None).unwrap_err();
-        assert!(is_kept(&e));
-        assert_eq!(bytes(&f, "a.txt"), b"theirs");
-        fs::write(f.path("a.txt"), "old").unwrap();
+        // Nor does a save write over what is there then.
+        for go in [
+            |system: &System, f: &Fixture, kept: &mut Vec<String>| {
+                write_doc(system, &f.path("a.txt"), b"new", None, kept).is_err()
+            },
+            |system: &System, f: &Fixture, kept: &mut Vec<String>| {
+                let ws = Workspace::new(&f.path("")).unwrap();
+                change_file(system, &ws, &edit(f.path("a.txt"), "O"), kept).is_err()
+            },
+        ] {
+            fs::write(f.path("a.txt"), "old").unwrap();
+            let mut kept = Vec::new();
+            assert!(go(&with(taken), &f, &mut kept));
+            assert_eq!(kept.len(), 2);
+            assert_eq!(bytes(&f, "a.txt"), b"theirs");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_is_named() {
+        let full = |file: &mut File, bytes: &[u8]| {
+            file.write_all(&bytes[..1])?;
+            Err(io::ErrorKind::StorageFull.into())
+        };
+        let refused = System {
+            replace: |_, _, _| code(5),
+            remove: |_| code(5),
+            ..SYSTEM
+        };
+        let cut = System {
+            fill: full,
+            ..refused
+        };
+        for (system, what, saved, left) in [
+            (refused, "a copy", true, &b"new"[..]),
+            (cut, "an incomplete copy", false, b"n"),
+        ] {
+            let f = fixture(&[("a.txt", b"old")]);
+            let path = f.path("a.txt");
+            let mut kept = Vec::new();
+            let done = write_doc(&system, &path, b"new", None, &mut kept);
+            assert_eq!(done.is_ok(), saved);
+            assert_eq!(bytes(&f, "a.txt"), if saved { b"new" } else { b"old" });
+            let temp = f.path(&format!("{TEMP}0"));
+            assert_eq!(fs::read(&temp).unwrap(), left);
+            let said = format!("OpenIDE left {what} of a.txt at {}.", temp.display());
+            assert_eq!(kept, [said]);
+            // Replace All.
+            let ws = Workspace::new(&f.path("")).unwrap();
+            let done = change_file(&system, &ws, &edit(path, "N"), &mut kept);
+            assert_eq!(done.is_ok(), saved);
+            assert!(kept.len() == 2 && kept[1].contains(&format!("{TEMP}1")));
+        }
+    }
+
+    #[test]
+    fn a_write_that_breaks_off_says_that_the_file_may_be_damaged() {
+        // The new file is whole, and the old one is not: the network went in between.
+        let system = System {
+            copy_rights: |_, _| code(5),
+            fill: |file, bytes| {
+                file.write_all(&bytes[..1])?;
+                code(59)
+            },
+            ..SYSTEM
+        };
+        let f = fixture(&[("a.txt", b"old")]);
+        let path = f.path("a.txt");
+        let e = write_doc(&system, &path, b"new", None, &mut Vec::new()).unwrap_err();
+        assert!(e.to_string().ends_with(", and it may be damaged now"));
+        assert_eq!(bytes(&f, "a.txt"), b"n");
+        // It was not touched if it could not even be opened.
+        let gone = f.path("none/b.txt");
+        let e = write_doc(&system, &gone, b"new", None, &mut Vec::new()).unwrap_err();
+        assert!(damage(&e).is_none());
+
         let ws = Workspace::new(&f.path("")).unwrap();
-        let Err(why) = change_file(&with(taken), &ws, &edit(f.path("a.txt"), "O")) else {
+        let Err(why) = change_file(&system, &ws, &edit(path, "O"), &mut Vec::new()) else {
             panic!("changed")
         };
         let mut tally = Tally::default();
-        for n in 0..5 {
-            tally.left(format!("{n}.txt"), Left::Failed("no".to_owned()));
-        }
+        tally.left("b.txt".to_owned(), Left::Changed);
         tally.left("a.txt".to_owned(), why);
         let said = tally.report("Replace");
-        assert!(said.matches(TEMP).count() == 2, "{said}");
-        f.ide.docs.clear();
+        let first = "Nothing was replaced. 1 file may be damaged now: a.txt (";
+        assert!(said.starts_with(first), "{said}");
     }
 
     #[test]
@@ -1594,7 +1734,7 @@ mod tests {
             copy_rights: |path, _| fs::remove_file(path),
             ..SYSTEM
         };
-        let e = write_whole(&system, &path, b"new", stamp).unwrap_err();
+        let e = write_whole(&system, &path, b"new", stamp, &mut Vec::new()).unwrap_err();
         assert_eq!(e.to_string(), "the file is gone");
         assert!(temps(&f).is_empty() && !path.exists());
     }
@@ -1608,8 +1748,9 @@ mod tests {
                 Err(io::ErrorKind::PermissionDenied.into())
             },
             replace: |_, _, _| panic!("replaced"),
+            ..SYSTEM
         };
-        write_doc(&system, &f.path("a.txt"), b"new", None).unwrap();
+        write_doc(&system, &f.path("a.txt"), b"new", None, &mut Vec::new()).unwrap();
         assert_eq!(bytes(&f, "a.txt"), b"new");
         assert!(temps(&f).is_empty());
     }
@@ -1647,7 +1788,7 @@ mod tests {
             },
             ..SYSTEM
         };
-        write_doc(&system, &path, b"new", None).unwrap();
+        write_doc(&system, &path, b"new", None, &mut Vec::new()).unwrap();
         assert_eq!(bytes(&f, "a.txt"), b"new");
     }
 
@@ -1670,7 +1811,14 @@ mod tests {
             .watch(&f.path(""), RecursiveMode::Recursive)
             .unwrap();
         for n in 0..50 {
-            write_doc(&SYSTEM, &path, format!("{n}").as_bytes(), None).unwrap();
+            write_doc(
+                &SYSTEM,
+                &path,
+                format!("{n}").as_bytes(),
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap();
         }
         fs::write(f.path("end.txt"), "").unwrap();
         let mut seen = std::collections::BTreeSet::new();
@@ -1757,7 +1905,7 @@ mod tests {
         let edits = ["a.txt", "b.txt", "c.txt"].map(|n| edit(f.path(n), "y"));
         let cancel = AtomicBool::new(false);
         let mut done = Vec::new();
-        run(&f.path(""), edits.into(), &cancel, |path, _| {
+        run(&f.path(""), edits.into(), &cancel, |path, _, _| {
             done.push(path);
             cancel.store(done.len() == 2, Ordering::Relaxed);
         });

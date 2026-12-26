@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use openide_agent::workspace::is_temp;
 use rune_fs_watch::{RecursiveMode, Watcher};
 
 use crate::app::{Ide, Wake};
-use crate::bulk::TEMP;
 use crate::explorer;
 
 /// One write is several events: a batch ends when nothing came for this long.
@@ -41,10 +41,7 @@ impl Watch {
         })?;
         watcher.watch(folder, RecursiveMode::Recursive)?;
         let git = folder.join(".git");
-        let temp = |p: &PathBuf| {
-            let mut names = p.iter();
-            names.any(|n| n.to_string_lossy().starts_with(TEMP))
-        };
+        let temp = |p: &PathBuf| p.iter().any(is_temp);
         std::thread::spawn(move || {
             while let Ok(first) = events.recv() {
                 let start = Instant::now();
@@ -134,6 +131,7 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openide_agent::workspace::TEMP;
     use std::fs;
     use std::sync::Arc;
 
@@ -141,7 +139,7 @@ mod tests {
     fn files_that_are_to_take_anothers_place_are_no_news() {
         let dir = tempfile::tempdir().unwrap();
         let watch = Watch::new(dir.path(), Arc::new(|| {})).unwrap();
-        let temp = dir.path().join(format!("{TEMP}0"));
+        let temp = dir.path().join(format!("{TEMP}0").to_uppercase());
         fs::write(&temp, "x").unwrap();
         fs::rename(&temp, dir.path().join("a.txt")).unwrap();
         fs::write(dir.path().join("end.txt"), "").unwrap();
@@ -151,6 +149,6 @@ mod tests {
             seen.extend(batch.paths.iter().map(|p| crate::app::name(p)));
         }
         assert!(seen.contains("a.txt"));
-        assert!(!seen.iter().any(|n| n.starts_with(TEMP)), "{seen:?}");
+        assert!(!seen.iter().any(|n| is_temp(n.as_ref())), "{seen:?}");
     }
 }

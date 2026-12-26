@@ -45,6 +45,8 @@ pub struct Doc {
     /// The last edit, while auto save has yet to deal with it. A save that failed is not tried
     /// again before the next one.
     pub edited: Option<Instant>,
+    /// What the last saves left beside the file, for `Ide::kept`.
+    pub kept: Vec<String>,
 }
 
 impl Doc {
@@ -58,6 +60,7 @@ impl Doc {
             disk_mtime: None,
             disk_len: 0,
             edited: None,
+            kept: Vec::new(),
         }
     }
 
@@ -86,6 +89,7 @@ impl Doc {
             disk_mtime: meta.modified().ok(),
             disk_len: meta.len(),
             edited: None,
+            kept: Vec::new(),
         }))
     }
 
@@ -148,6 +152,7 @@ impl Doc {
             &path,
             denormalise(text, self.eol).as_bytes(),
             stamp,
+            &mut self.kept,
         )?;
         let meta = fs::metadata(&path)?;
         if let Some((text, carets)) = tidied {
@@ -448,6 +453,33 @@ mod tests {
         doc.text.insert("x");
         doc.save(None).unwrap();
         assert_eq!(rights(&path, &[]), before);
+    }
+
+    /// Its own rights let nobody delete the file, and the folder does not either.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_leaves_no_copy_where_nothing_can_be_deleted() {
+        let (dir, path) = write(b"one");
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let (folder, file) = (format!("{user}:(OI)(CI)M"), format!("{user}:(R,W)"));
+        let set = rights(dir.path(), &["/inheritance:r", "/grant:r", &folder])
+            .and_then(|_| rights(&path, &["/inheritance:r", "/grant:r", &file]));
+        if set.is_none() {
+            println!("skipped: icacls does not work here");
+            return;
+        }
+        assert!(fs::remove_file(&path).is_err());
+        let mut doc = open(&path);
+        for n in 0..3 {
+            doc.text.insert("x");
+            doc.save(None).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), doc.text.text, "{n}");
+        }
+        let all = fs::read_dir(dir.path()).unwrap().flatten();
+        let names: Vec<_> = all.map(|e| e.file_name()).collect();
+        // So that the folder can go, whatever is in it.
+        rights(dir.path(), &["/reset", "/t"]);
+        assert_eq!(names, [path.file_name().unwrap()]);
     }
 
     #[test]
