@@ -9,7 +9,7 @@ use rune_kit::headless::score_combobox_match;
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{Kit, PopupItem, PopupList, TextInput, file_icon};
 
-use crate::app::{Effect, Ide, Overlay, Wake};
+use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
 use crate::settings;
@@ -281,6 +281,8 @@ pub fn choose(s: &mut Ide, id: &str) {
         Overlay::Palette(_) => {
             // First, so that a command can send the keyboard elsewhere.
             s.effects.push(Effect::Focus("editor/code"));
+            // Not where it was before the palette opened.
+            s.keyboard = EDITOR;
             Commands::run(s, id);
         }
         Overlay::GoToLine(_) => {
@@ -419,6 +421,10 @@ fn parse_place(typed: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::run_command;
+    use crate::commands::Place;
+    use crate::save::Then;
+    use crate::testing::{Fixture, click, place, window};
 
     fn paths(p: &[&str]) -> Vec<String> {
         p.iter().map(|p| (*p).to_owned()).collect()
@@ -485,5 +491,61 @@ mod tests {
         assert_eq!(parse_place(""), None);
         assert_eq!(parse_place("x"), None);
         assert_eq!(parse_place("0"), None);
+    }
+
+    /// The window with `a.txt` open and edited, and the palette opened from the element `from`.
+    fn palette_from(from: &'static str) -> (Fixture, rune::Runtime<Ide>) {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("b.txt");
+        f.open("a.txt");
+        f.edit();
+        let ide = std::mem::replace(&mut f.ide, Ide::new("none".into()));
+        let mut rt = window(ide);
+        rt.update(|_, tx| tx.focus(from, false));
+        rt.frame(0.1);
+        rt.update(|s, tx| run_command(s, "workbench.action.showCommands", tx));
+        rt.frame(0.3);
+        assert_eq!(rt.state.keyboard, from);
+        (f, rt)
+    }
+
+    fn pick(rt: &mut rune::Runtime<Ide>, id: &str) {
+        rt.update(|s, tx| {
+            choose(s, id);
+            s.run_effects(tx);
+        });
+        rt.frame(0.5);
+    }
+
+    #[test]
+    fn save_as_from_the_palette_leaves_the_keyboard_in_the_new_file() {
+        let (f, mut rt) = palette_from("agent/input");
+        rt.update(|s, _| {
+            choose(s, "workbench.action.files.saveAs");
+            // The dialog of the system.
+            let ask = s.effects.pop();
+            assert!(matches!(ask, Some(Effect::PickSavePath { .. })));
+        });
+        rt.update(|s, tx| s.run_effects(tx));
+        rt.frame(0.5);
+        let doc = rt.state.active_doc().unwrap().path.clone();
+        rt.update(|s, tx| {
+            s.save_as(&doc, &f.path("n.txt"), Then::Stay);
+            // Another path is another editor, which has the keyboard only if it is given to it.
+            assert_eq!(s.effects, [Effect::Focus("editor/code")]);
+            s.run_effects(tx);
+        });
+        assert_eq!(place(&mut rt), Place::Editor);
+    }
+
+    #[test]
+    fn closing_from_the_palette_ends_in_the_editor_also_after_the_question() {
+        let (_f, mut rt) = palette_from("explorer/tree");
+        pick(&mut rt, "workbench.action.closeActiveEditor");
+        assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
+        click(&mut rt, "confirm/openide.close.discard");
+        rt.frame(0.5);
+        assert_eq!(rt.state.docs.len(), 1);
+        assert_eq!(place(&mut rt), Place::Editor);
     }
 }
