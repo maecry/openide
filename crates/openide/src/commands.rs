@@ -4,6 +4,22 @@ use openide_agent::agent::Decision;
 use rune::{Chord, KeyEvent, Tx};
 
 use crate::app::{Effect, Ide, Overlay};
+use crate::terminal_view::KILL;
+
+const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
+const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
+const COPY: &str = "workbench.action.terminal.copySelection";
+const PASTE: &str = "workbench.action.terminal.paste";
+
+/// Whether a bound key runs its command, or goes on to what has the keyboard. A terminal gets
+/// every key but these few: the programs in it have their own use for the rest.
+pub fn stays_with_app(id: &str, in_terminal: bool) -> bool {
+    match id {
+        COPY | PASTE => in_terminal,
+        TOGGLE_TERMINAL | FOCUS_EDITOR => true,
+        _ => !in_terminal,
+    }
+}
 
 pub struct Command {
     /// VS Code's id where it has one, else `openide.*`.
@@ -138,6 +154,17 @@ impl Commands {
             s.effects.push(Effect::CloseWindow)
         });
 
+        add(TOGGLE_TERMINAL, "Toggle Terminal", Ide::toggle_terminal);
+        add(
+            "workbench.action.terminal.new",
+            "New Terminal",
+            Ide::new_terminal,
+        );
+        add(KILL, "Kill Terminal", Ide::kill_terminal);
+        add(COPY, "", Ide::copy_terminal_selection);
+        add(PASTE, "", Ide::paste_into_terminal);
+        add(FOCUS_EDITOR, "Focus Editor", Ide::focus_editor);
+
         c.bind("mod+o", "workbench.action.files.openFolder");
         c.bind("mod+s", "workbench.action.files.save");
         c.bind("mod+w", "workbench.action.closeActiveEditor");
@@ -152,6 +179,10 @@ impl Commands {
         c.bind("mod+,", "workbench.action.openSettings");
         c.bind("f3", "editor.action.nextMatchFindAction");
         c.bind("shift+f3", "editor.action.previousMatchFindAction");
+        c.bind("mod+`", TOGGLE_TERMINAL);
+        c.bind("mod+1", FOCUS_EDITOR);
+        c.bind("mod+shift+c", COPY);
+        c.bind("mod+shift+v", PASTE);
         c
     }
 

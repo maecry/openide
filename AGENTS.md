@@ -156,3 +156,16 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.
+
+## Terminal
+- `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user
+  runs in it is a descendant. `terminal.rs` is the model without Rune types, `terminal_view.rs` the panel, its commands and input.
+- A focused terminal gets every key except those `commands::stays_with_app` keeps (Ctrl+`, Ctrl+1, Ctrl+Shift+C, Ctrl+Shift+V). Add to that list with care.
+- The whole screen is one element: `grid(cols, cell_w, cell_h, rows: Vec<Rc<GridRow>>)`, made by Rune for terminals. A `GridRow` is a line with spans,
+  `.fill(from, to, color)` behind it, and `.cell_rich(col, width, ..)` for glyphs that must keep their column (wide ones, those from a fallback font).
+  `.grid_caret_color` draws over the character, so the cursor is a fill. Colours: `rune_kit::AnsiPalette::from_kit(k)`.
+- `--tree` leaves out a grid's text. Headless we set it as the label of `terminal/screen`: look for the `name` of that key under `accessibility`.
+- Script: set `COMSPEC` to `cmd.exe`, leave 1 s after opening the panel. `{"type":"clipboard","text":".."}` fills the clipboard, `{"type":"ime","commit":".."}`
+  composes, `{"type":"drag","x":..,"y":..,"dx":..,"dy":..}` selects.
+- Text for an editor the app draws itself: typing comes as `Key::Text` in `on_key`, composed text only through `App::on_ime` and `.ime_cursor()`.
+- `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.

@@ -12,18 +12,20 @@ use rune::{
     row,
 };
 use rune_kit::diff::DiffState;
-use rune_kit::shell::{PaneState, SplitView, TabDragState};
+use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::commands::Commands;
+use crate::commands::{Commands, stays_with_app};
 use crate::doc::{Doc, Opened};
 use crate::find;
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
+use crate::terminal::Terminal;
+use crate::terminal_view;
 use crate::watch::Watch;
 use crate::{editor, explorer};
 
@@ -60,6 +62,18 @@ pub struct Ide {
     pub agent: AgentPanel,
     /// The rewrite under review, for `DiffView`, which needs it to be always there.
     pub inline_diff: DiffState,
+    /// In tab order. `Terminal::pid` is the shell; what the user runs is below it.
+    pub terminals: Vec<Terminal>,
+    pub active_terminal: usize,
+    /// Whether the panel with the terminals shows. They run on while it does not.
+    pub panel_open: bool,
+    /// The editor's share of the height, while the panel shows.
+    pub panel_split: f32,
+    /// Columns and rows that fit the panel.
+    pub terminal_size: (u16, u16),
+    pub terminal_focused: bool,
+    /// Part of a row the wheel has turned.
+    pub wheel_rest: f32,
     waker: Arc<OnceLock<Waker>>,
 }
 
@@ -100,6 +114,9 @@ pub enum Effect {
     ShowChatEnd,
     /// Move a file or folder to the recycle bin.
     Trash(PathBuf),
+    Copy(String),
+    /// Send the clipboard's text to the terminal with this id.
+    PasteIntoTerminal(u64),
 }
 
 impl Ide {
@@ -128,6 +145,13 @@ impl Ide {
             stale_folders: HashSet::new(),
             settings: Settings::new(),
             inline_diff: DiffState::default(),
+            terminals: Vec::new(),
+            active_terminal: 0,
+            panel_open: false,
+            panel_split: 0.62,
+            terminal_size: (80, 24),
+            terminal_focused: false,
+            wheel_rest: 0.0,
             waker,
         }
     }
@@ -413,6 +437,17 @@ impl Ide {
         self.effects.push(Effect::CloseWindow);
     }
 
+    /// Ends what runs in the background, before the window goes: nothing is dropped after that.
+    fn shut_down(&mut self) {
+        self.agent.shut_down();
+        // Killing takes a moment each. The scope waits for all of them.
+        std::thread::scope(|scope| {
+            for terminal in self.terminals.drain(..) {
+                scope.spawn(move || drop(terminal));
+            }
+        });
+    }
+
     pub fn run_effects(&mut self, tx: &mut Tx) {
         for effect in std::mem::take(&mut self.effects) {
             match effect {
@@ -424,7 +459,7 @@ impl Ide {
                     })
                 }
                 Effect::CloseWindow => {
-                    self.agent.shut_down();
+                    self.shut_down();
                     tx.close_window()
                 }
                 Effect::Focus(key) => tx.focus(key, false),
@@ -434,6 +469,10 @@ impl Ide {
                     tx.scroll_center_unless_visible_in("editor/body", find::CURRENT)
                 }
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
+                Effect::Copy(text) => tx.copy(text),
+                Effect::PasteIntoTerminal(id) => {
+                    tx.read_clipboard(move |s: &mut Ide, got, _| s.pasted(id, got.text()))
+                }
                 Effect::Trash(path) => {
                     let gone = path.clone();
                     let failed = |s: &mut Ide, e| {
@@ -489,6 +528,7 @@ pub fn poll(ide: &mut Ide) -> bool {
         | ide.pump_settings()
         | ide.pump_agent()
         | ide.pump_inline_edit()
+        | ide.pump_terminals()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -506,6 +546,9 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(id) = s.commands.for_event(ev, tx) else {
         return false;
     };
+    if !stays_with_app(id, tx.focus_within(terminal_view::VIEW)) {
+        return false;
+    }
     run_command(s, id, tx);
     true
 }
@@ -515,7 +558,7 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
         run_command(s, "workbench.action.closeWindow", tx);
         CloseResponse::Defer
     } else {
-        s.agent.shut_down();
+        s.shut_down();
         CloseResponse::Close
     }
 }
@@ -529,7 +572,21 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         cx.layout_size("editor/body").map(|z| z[1]),
         k,
     );
-    let panes = SplitView::new(editor)
+    // There also while the panel is closed: the editor would lose its place if it moved in the tree.
+    let main = SplitPane::vertical(
+        if s.panel_open { s.panel_split } else { 1.0 },
+        editor,
+        terminal_view::view(s, cx.layout_size("terminal/tabs").map(|z| z[0]), k),
+    )
+    .key("panel/split")
+    .handle_key("panel/resize")
+    .label("Resize the panel")
+    .disabled(!s.panel_open)
+    .divider_width(if s.panel_open { 1.0 } else { 0.0 })
+    .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
+    .on_change(|s: &mut Ide, share| s.panel_split = share)
+    .build(k);
+    let panes = SplitView::new(main)
         .sidebar(
             &s.sidebar,
             |s: &mut Ide| &mut s.sidebar,
@@ -605,6 +662,12 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             s.right.is_open(),
             "activity/agent",
             "workbench.action.toggleAuxiliaryBar",
+        ))
+        .child(button(
+            &icons::TERMINAL,
+            s.panel_open,
+            "activity/terminal",
+            "workbench.action.terminal.toggleTerminal",
         ))
         .child(col().grow(1.0))
         .child(button(
