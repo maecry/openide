@@ -1,5 +1,8 @@
 //! OpenIDE: a native IDE with a built-in coding agent.
 
+// Else a release build started from the Explorer opens a console window too.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod agent_panel;
 mod app;
 mod commands;
