@@ -31,8 +31,11 @@ use crate::settings;
 const TOO_SOON: Duration = Duration::from_millis(400);
 
 /// `DiffView` cuts a line at 4096 bytes, after making up to four bytes of one to place tabs and
-/// line breaks. So longer lines than this are split before it gets them.
-const MAX_LINE: usize = 1000;
+/// line breaks. So longer lines than this are split before it gets them. It also marks the
+/// changed words only in lines of up to 1000.
+const MAX_LINE: usize = 990;
+/// A diff with more rows fills its box however they wrap, and only what is in view gets built.
+const MANY_ROWS: usize = 40;
 /// Ends a piece of a split line. `visible` spells out one that is in the text itself.
 const SPLIT: char = '\u{21b5}';
 
@@ -70,6 +73,9 @@ pub struct AgentPanel {
     diff: DiffState,
     /// Some of its lines were split.
     split: bool,
+    /// Whether part of the question has been out of sight below the end of its box. `None` until
+    /// the first layout has told.
+    cut: Option<bool>,
     /// When the pending question was first drawn.
     shown_at: Cell<Option<Instant>>,
     /// The outputs shown, by item.
@@ -115,6 +121,7 @@ impl AgentPanel {
             tool_ended: false,
             diff: DiffState::default(),
             split: false,
+            cut: None,
             shown_at: Cell::new(None),
             open: HashMap::new(),
             root: PathBuf::new(),
@@ -305,6 +312,7 @@ impl AgentPanel {
                     answered: None,
                 });
                 self.shown_at.set(None);
+                self.cut = None;
                 // Asked just before Stop was pressed.
                 if self.cancel.load(Ordering::Relaxed) {
                     self.answer(Decision::Deny);
@@ -399,7 +407,15 @@ pub(crate) fn split_long_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for mut line in text.split_inclusive('\n') {
         while line.trim_end_matches('\n').len() > MAX_LINE {
-            let (piece, rest) = line.split_at(line.floor_char_boundary(MAX_LINE));
+            let mut at = line.floor_char_boundary(MAX_LINE);
+            // Not inside a character that is spelled out.
+            if let Some(i) = line[..at].rfind('<')
+                && line[i..].starts_with("<U+")
+                && !line[i..at].contains('>')
+            {
+                at = i;
+            }
+            let (piece, rest) = line.split_at(at);
             out.push_str(piece);
             out.extend([SPLIT, '\n']);
             line = rest;
@@ -429,15 +445,15 @@ pub(crate) fn rows(line: &str, columns: usize) -> usize {
         .max(1)
 }
 
-/// How many characters surely fit beside `taken` points in a panel this wide. A character is
-/// about 7 points; the rest makes up for rows that end early, at a word.
+/// How many characters of a line surely fill a row beside `taken` points in a panel this wide.
+/// A character is up to 8 points, and wrapping at words can leave half of a row empty.
 pub(crate) fn columns(panel: f32, taken: f32) -> usize {
-    ((panel - taken) / 10.0).max(1.0) as usize
+    ((panel - taken) / 16.0).max(1.0) as usize
 }
 
-/// Whether the diff may not fit in its box.
+/// Whether the diff may not fit in its box. For when the layout cannot tell, or not yet.
 pub(crate) fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
-    let columns = columns(panel, 140.0);
+    let columns = columns(panel, 170.0);
     let mut total = diff.row_count();
     let hunks = diff.files().iter().flat_map(|f| &f.hunks);
     for line in hunks.flat_map(|h| &h.lines) {
@@ -801,18 +817,26 @@ pub(crate) fn scroll_hint(long: bool) -> &'static str {
 fn diff_box(s: &Ide, k: &Kit) -> El {
     let view =
         DiffView::new(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff).key("agent/diff");
-    // More rows than this fill the box however they wrap, and only what is in view gets built.
-    if s.agent.diff.row_count() > 40 {
+    if s.agent.diff.row_count() > MANY_ROWS {
         let view = view.scroll_bar(true).build(s, k);
         return col().w_full().h(320.0).child(view);
     }
-    // As tall as its wrapped rows, which only the layout knows.
+    scroll_box(s, 320.0, view.whole(true).build(s, k), k)
+}
+
+/// As tall as `content`, up to `max`. Rune tells after the layout whether all of it shows.
+fn scroll_box(s: &Ide, max: f32, content: El, k: &Kit) -> El {
     let all = col()
-        .key("agent/diff-scroll")
+        // A key for each question: one that takes another's place must be measured anew.
+        .key(format!("agent/question-{}", s.agent.items.len()))
         .w_full()
-        .max_h(320.0)
+        .max_h(max)
         .scroll(ScrollSpec::default())
-        .child(view.whole(true).build(s, k));
+        .on_at_bottom(|s: &mut Ide, at_end| {
+            // Stays once true: scrolling to the end does not take the words away.
+            s.agent.cut = Some(!at_end || s.agent.cut == Some(true));
+        })
+        .child(content);
     ScrollBar::scroll_bar_styled(all, ScrollBarStyle::from_kit(k))
 }
 
@@ -826,7 +850,7 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
         Approval::Edit(edit) => {
             let diff = &s.agent.diff;
             let split = split_hint(s.agent.split);
-            let hint = scroll_hint(diff_is_long(diff, panel));
+            let hint = scroll_hint(s.agent.cut.unwrap_or_else(|| diff_is_long(diff, panel)));
             (
                 format!("Change {}?{hint}{split}", s.agent.shown_path(edit)),
                 "Allow all changes for this session",
@@ -838,16 +862,24 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
             (
                 format!(
                     "Run this command?{}",
-                    scroll_hint(command_is_long(&shown, panel))
+                    scroll_hint(
+                        s.agent
+                            .cut
+                            .unwrap_or_else(|| command_is_long(&shown, panel))
+                    )
                 ),
                 "Allow all commands for this session",
-                AnsiLogView::new(&AnsiLog::parse(&shown))
-                    .wrap_anywhere(true)
-                    .max_height(240.0)
-                    .scroll_bar()
-                    .label("Command")
-                    .build(k)
-                    .key("agent/command"),
+                scroll_box(
+                    s,
+                    240.0,
+                    AnsiLogView::new(&AnsiLog::parse(&shown))
+                        .wrap_anywhere(true)
+                        .internal_scroll(false)
+                        .label("Command")
+                        .build(k)
+                        .key("agent/command"),
+                    k,
+                ),
             )
         }
     };
@@ -1259,6 +1291,19 @@ mod tests {
                     .any(|l| l.kind == kind && l.text.contains(text))
             );
         }
+        // The changed word is marked, also in a piece of full length.
+        let words = |c: &str| format!("{}{c}{}\n", "ab ".repeat(500), " cd".repeat(500));
+        let [before, after] = visible_texts(&words("OLD"), &words("NEW"));
+        let d = FileDiff::from_texts("a", &before, &after);
+        let changed: Vec<_> = d.hunks.iter().flat_map(|h| &h.lines).collect();
+        assert!(changed.iter().any(|l| l.kind == LineKind::Added
+            && l.text.len() == MAX_LINE + SPLIT.len_utf8()
+            && !l.changes.is_empty()));
+        // A character that is spelled out stays in one piece.
+        for before in 982..=990 {
+            let text = split_long_lines(&visible(&format!("{}\u{202e}b", "a".repeat(before))));
+            assert!(text.contains("<U+202E>") && was_split(&text));
+        }
         // Nothing is lost, and a real line end where one was split is a difference.
         let [before, _] = visible_texts(&edit.before, "");
         assert_eq!(before.replace("\u{21b5}\n", ""), edit.before);
@@ -1280,8 +1325,11 @@ mod tests {
         };
         assert!(!long("one\ntwo\n"));
         assert!(long(&format!("{0}\n{0}\n", "word ".repeat(60))));
+        // Two such words and a space do not fit in a row of 20: 18 rows.
+        assert!(long(&["tenletters"; 18].join(" ")));
         assert!(long(&"x\n".repeat(30)));
         assert!(command_is_long(&"word ".repeat(60), 320.0));
+        assert!(command_is_long(&["seventeen-letters"; 11].join(" "), 320.0));
         assert!(command_is_long(&"echo a\n".repeat(12), 320.0));
         assert!(!command_is_long("cargo test", 320.0));
     }
