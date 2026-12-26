@@ -1,0 +1,110 @@
+# Working on OpenIDE
+
+Rust 1.100, edition 2024, Windows first. UI: Rune, pinned by `rev` in the root `Cargo.toml` (never a branch).
+Every snippet here was compiled and run at that rev on Windows 11, unless marked **not verified**.
+Rune source: `~/.cargo/git/checkouts/rune-*/fe9b5cf/`. Do not guess signatures, grep `docs/api-index.md` (rune) and
+`docs/kit-api-index.md` (rune-kit). Working code: `crates/rune-kit/examples/{shell,tree,tab_strip,diff}.rs`, `examples/`.
+
+## Checking UI work
+```sh
+export WGPU_VALIDATION=0   # needed on this machine, see below
+cargo build -p openide
+# one run: replay a script, then write the picture and the element tree
+./target/debug/openide.exe --script s.json --realtime --at 3 --settle --size 1200x760 --theme dark --snap target/snap/x.png --tree target/snap/x.json
+```
+- Set `OPENIDE_CONFIG_DIR` to a temp dir and open a temp folder. Look at the PNG (it is 2x), and at `warnings` in the tree.
+- Debug builds only. No window opens. Flags Rune does not know come back from `rune::extra_args()`; `rune::is_headless()` tells.
+- **`WGPU_VALIDATION=0`**: debug builds turn on the D3D12 debug layer. If Windows' optional "Graphics Tools" is older than
+  D3D12 itself, `--snap` fails with `no GPU: DX12 D3D12CreateDevice: The parameter is incorrect` (a window falls back to the CPU renderer).
+- **`--realtime`** for anything with a thread (agent, watcher, pty): time is otherwise virtual and results are lost. Leave
+  slack (0.5 s or more) between steps that wait on a thread, and before `--at`. `App::on_ready` headless also needs it (from source, not verified).
+
+Script: a JSON array, `t` in seconds. An unknown key or step stops the run with a message.
+```json
+[{"t":0.2,"type":"tap","key":"editor/code"}, {"t":0.4,"type":"type","text":"ab"},
+ {"t":0.6,"type":"key","name":"s","cmd":true}, {"t":0.8,"type":"key","name":"F9"},
+ {"t":1.0,"type":"file-dialog","path":"C:/tmp/fixture"}, {"t":1.2,"focus_key":"agent/input"},
+ {"t":1.4,"type":"drag","key":"t-a.rs","to":"t-c.rs","dur":0.4}, {"t":2.0,"type":"secondary-click","key":"a.txt"},
+ {"t":2.2,"type":"click","key":"t-b.rs","button":"middle"}, {"t":2.4,"close_request":true}]
+```
+`"cmd":true` is Ctrl on Windows. `type` goes to the focused field, so tap or `focus_key` first. `file-dialog` answers a dialog that is
+already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
+
+## App, state, background threads
+```rust
+fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
+    let k = rune_theme_opencode::kit(cx.system_dark()); // &'static Kit: k.c colours, k.ty fonts
+    let mut layer = Vec::new();                         // overlays go here
+    rune_kit::root(body, layer)
+}
+App::new(AppSpec {
+    fonts: rune_theme_opencode::FONTS, families: rune_theme_opencode::FAMILIES,
+    setup: Some(|s: &mut Ide, waker: rune::Waker| s.waker = Some(waker)), // Arc<dyn Fn() + Send + Sync>
+    poll: Some(|s: &mut Ide, _secs, _tx: &mut Tx| { let mut hit = false; while let Ok(m) = s.rx.try_recv() { s.on(m); hit = true } hit }),
+    ..AppSpec::new("OpenIDE", (1200.0, 760.0), init, view)
+}).on_key_capture(on_key).on_close_request(|s: &mut Ide, _tx| CloseResponse::Defer).run(); // or CloseResponse::Close
+```
+- `init`, `view`, `setup`, `poll` are plain `fn`s: no captures. `App::init(closure)` can capture (not verified).
+- Thread to UI: `sender.send(msg)`, then `waker()`. `poll` drains the channel and returns true if state changed.
+  `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
+- Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
+- Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
+
+## Keys and commands
+```rust
+fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_capture; true consumes the key
+    if s.dialog_open { return false }
+    let hit = KEYS.iter().find(|(c, _)| Chord::parse(c).is_ok_and(|c| c.matches_tx(ev, tx))); // "mod+shift+p", "f8", "mod+`"
+    if let Some(&(_, id)) = hit { run_command(s, id, tx) }
+    hit.is_some()
+}
+```
+- Capture runs before the focused field and before a dialog's Escape. `mod` is Ctrl on Windows.
+- `App::keymap(Keymap::new().bind("mod+k mod+o", id))` with `El::on_action_id(id, |s, tx| true)` also handles two-step chords, but
+  **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
+- Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
+
+## Components (`.build(k)` returns an `El`; `.key(..)` as noted)
+```rust
+// Explorer. Model in state: paths use '/', ids are the paths; the model's key becomes the tree's key. Row keys: the path ("src", "a.txt").
+s.files: TreeModel<FileNode<()>> = FileTree::new().key("explorer/tree").build_paths([("src", true), ("src/main.rs", false)]); // (path, is_dir)
+Tree::new(|s: &Ide| &s.files, |s: &mut Ide| &mut s.files, FileNode::label).name("Files").row(TreeItem::file).scroll_bar(true)
+    .on_open(|s: &mut Ide, id, tx| ..).open_on_click(true).on_menu(|s: &mut Ide, id, at: PointerPress, _| s.menu = Some((id.to_owned(), at)))
+    .on_rename(|s: &mut Ide, id, new_name, _| ..)          // started by s.files.begin_edit_stem(&id, name)
+    .build(s, k).grow(1.0).min_h(0.0)
+// Tabs. State: tab_drag: TabDragState::new(). Tab key: "t-<id>". Middle click closes.
+TabStrip::new("tabs", TabOrientation::Horizontal).tabs(s.tabs.iter().map(|t| TabItem::new(t.id.as_str(), t.name.as_str())))
+    .active(s.active.as_deref()).viewport_width(cx.layout_size("tabs").map(|z| z[0])).drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
+    .on_select(|s: &mut Ide, id, _| ..).on_close(|s: &mut Ide, id, _| ..)
+    .on_reorder(|s: &mut Ide, r: TabReorder, _| { let t = s.tabs.remove(r.from); s.tabs.insert(r.to, t); }).build(k)
+// Editor. State: code: TextEdit::new(text); fields text, anchor, focus (bytes); set_caret(b); set_selection(a, b), insert("..") not verified.
+CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scroll_bar(true)
+    .height(cx.layout_size("editor/pane").map_or(400.0, |z| z[1]))   // without a height it is only as tall as its text
+    .on_edit(|s: &mut Ide| &mut s.code).on_change(|s: &mut Ide, _| s.dirty = true).build(k)
+// Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
+DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
+Markdown::new(text).key("agent/message-0").build(k)
+TextInput::new(&s.input).placeholder("Ask").on_edit(|s: &mut Ide| &mut s.input).on_submit(|s: &mut Ide, _| ..).build(k).key("agent/input")
+// Panes. State: sidebar: PaneState::new(260.0).range(180.0, 480.0)
+SplitView::new(main).sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side).titlebar(false).build(k)
+```
+Imports: `rune_kit::{CodeEditor, Dialog, FileNode, FileTree, ..}`, `rune_kit::shell::{TabStrip, SplitView, PaneState, ..}`, `rune_kit::diff::{..}`.
+
+## Overlays and dialogs
+```rust
+Dialog::new("dialog/unsaved", "Save changes?").description("..").fit().open(s.asking).on_close(|s: &mut Ide| s.asking = false)
+    .footer(Button::new("Discard").on_press(|s: &mut Ide| ..).build(k).key("dialog/discard")).build(k, &mut layer);  // returns ()
+let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at))
+    .item(MenuItem::new("Rename").on_select_tx(|s: &mut Ide, tx: &mut Tx| ..)).on_close(|s: &mut Ide| s.menu = None).build(k, &mut layer);
+```
+- Use `Dialog` for every question. `rune::MessageDialog` **cannot be answered from a script**: headless it returns `Unsupported` at once.
+
+## System services
+- Folder dialog (feature `native-file-dialog`, no `rfd`): `tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, tx| if let Ok(Some(dir)) = got { .. })`.
+- Keys: `let c = rune::credentials::Credentials::system();` `c.write_account("openide", id, bytes)?`, `c.read_account("openide", id)?` gives
+  `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
+  Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process. A 3000-byte secret fails (`Invalid`).
+- Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`. Headless it deletes nothing and **the callback never runs**. Real deletion: not verified.
+- File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
+  `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
+  One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.
