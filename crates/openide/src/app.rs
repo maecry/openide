@@ -274,7 +274,7 @@ impl Ide {
     pub fn reload_clean_docs(&mut self) {
         for doc in &mut self.docs {
             if !doc.dirty() && doc.changed_on_disk() {
-                self.following.hold(&doc.path, &doc.saved);
+                self.following.hold(&doc.path, &doc.saved, doc.eol);
                 // On an error the document still counts as changed, so saving asks.
                 doc.reload().ok();
             }
@@ -336,7 +336,7 @@ impl Ide {
         let doc = &mut self.docs[i];
         let saved = doc.save();
         if saved.is_ok() {
-            self.follow.learn(&doc.path, &doc.saved, true);
+            self.follow.learn(&doc.path, &doc.saved, doc.eol, true);
         }
         self.notice = saved
             .err()

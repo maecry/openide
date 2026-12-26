@@ -178,11 +178,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 
 ## Follow mode
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
-  open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, true)` after a write
+  open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write
   (`Ide::write` does), `follow.own(path)` for a rename or deletion. Else it shows as an agent's change.
-- It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane` or an overlay is open.
+- It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane`, the tab in front is unsaved, or an overlay is open.
 - A change that no input caused (made in `poll`) mounts and unmounts **at once**, whatever its `.transition(..)`: call `tx.animated()` there.
 - `poll` does not run in an idle window. For a deadline: `tx.wake_after_key(WakeKey::new(n), duration)`, which replaces the one before it.
 - Diffs of large texts off the UI thread: `PreparedDiff::new(vec![FileDiff::from_texts(..)])` is `Send`; `DiffState::from_prepared(..)` takes it.
 - Bars beside lines: `CodeEditor::gutter_line_fills([GutterLineFill::new(first, last).left_bar(3.0, color)])`, lines from 0.
 - To see a motion: `--start 3.2 --frames 80 --fps 25 --out <dir>` instead of `--at`, one PNG each. A copy of `ping.exe` named `claude.exe` stands in for an agent.
+- A click on a button takes the keyboard, so a dialog it opens gives the keyboard back to the button. Not so with `.keyboard_focus_only().preserve_focus_on_press(true)` on the built element.

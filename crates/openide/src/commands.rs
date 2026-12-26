@@ -172,6 +172,7 @@ impl Commands {
         });
         add("openide.follow.revert", "", Ide::ask_revert_change);
         add("openide.follow.confirmRevert", "", Ide::revert_change);
+        add("openide.follow.cancelRevert", "", Ide::cancel_revert);
 
         add(TOGGLE_TERMINAL, "Toggle Terminal", Ide::toggle_terminal);
         add(
