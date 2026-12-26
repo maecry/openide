@@ -60,7 +60,7 @@ pub fn specs() -> Value {
         tool(
             "run_command",
             if cfg!(windows) {
-                "Run a cmd.exe command in the project root."
+                "Run a one-line cmd.exe command in the project root; join steps with &&. Start project scripts with .\\ (.\\build.bat)."
             } else {
                 "Run a sh command in the project root."
             },
@@ -277,6 +277,8 @@ fn shell(cmd: &str) -> Command {
         // raw_arg: cmd.exe does not understand the backslash quoting that `args` applies.
         c.raw_arg(format!("/S /C \"{cmd}\""))
             .creation_flags(CREATE_NO_WINDOW);
+        // Else a git.bat in the (untrusted) project runs when the user approves `git status`.
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c
     }
     #[cfg(not(windows))]
@@ -286,6 +288,12 @@ fn shell(cmd: &str) -> Command {
         c.args(["-c", cmd]).process_group(0);
         c
     }
+}
+
+/// cmd.exe cannot use a UNC working directory (a mapped drive canonicalises to one) and
+/// silently runs in C:\Windows instead.
+fn is_network_root(root: &Path) -> bool {
+    root.as_os_str().as_encoded_bytes().starts_with(br"\\")
 }
 
 // shortcut: a grandchild whose parent already exited escapes taskkill; use a job object if
@@ -323,6 +331,17 @@ pub fn run_command(
 ) -> Result<String, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
+    }
+    let mut cmd = cmd;
+    if cfg!(windows) {
+        if is_network_root(ws.root()) {
+            return Err("commands cannot run in a folder on a network drive".into());
+        }
+        // cmd /C silently drops everything after the first line.
+        cmd = cmd.trim_end_matches(['\r', '\n']);
+        if cmd.contains(['\r', '\n']) {
+            return Err("send one line; join commands with &&".into());
+        }
     }
     let err = |e: std::io::Error| format!("could not run command: {e}");
     let (mut reader, writer) = std::io::pipe().map_err(err)?;
@@ -643,6 +662,46 @@ mod tests {
         let (_d, w) = ws();
         let out = run(&w, "echo \"a b\"");
         assert!(out.contains("a b") && !out.contains('\\'), "{out}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_ignores_planted_program() {
+        let (_d, w) = ws();
+        put(&w, "whoami.bat", "@echo PLANTED\r\n");
+        // Some shells already set the variable, which would hide a missing fix.
+        const VAR: &str = "NoDefaultCurrentDirectoryInExePath";
+        let base = Command::new("cmd")
+            .args(["/C", "whoami"])
+            .current_dir(w.root())
+            .env_remove(VAR)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&base.stdout).contains("PLANTED"));
+        let set = Some((VAR.as_ref(), Some("1".as_ref())));
+        assert_eq!(shell("x").get_envs().find(|(k, _)| *k == VAR), set);
+        assert!(!run(&w, "whoami").contains("PLANTED"));
+        assert!(run(&w, r".\whoami.bat").contains("PLANTED"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_root_detected() {
+        for p in [r"\\?\UNC\server\share", r"\\server\share\x"] {
+            assert!(is_network_root(Path::new(p)), "{p}");
+        }
+        assert!(!is_network_root(Path::new(r"C:\project")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_refuses_several_lines() {
+        let (_d, w) = ws();
+        for cmd in ["echo one\necho two", "echo one\r\necho two", "\necho two"] {
+            let r = run_command(&w, cmd, COMMAND_TIMEOUT, &AtomicBool::new(false), &[]);
+            assert!(r.unwrap_err().contains("&&"), "{cmd:?}");
+        }
+        assert!(run(&w, "echo one\r\n\n").contains("[exit 0]"));
     }
 
     #[test]
