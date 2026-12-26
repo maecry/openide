@@ -15,12 +15,16 @@ mod inline_edit;
 mod keys;
 mod procs;
 mod quick_open;
+#[allow(dead_code)] // Task 3 uses it
+mod search;
 mod settings;
 mod status;
 mod terminal;
 mod terminal_view;
 #[cfg(test)]
 mod testing;
+#[allow(dead_code)] // Task 5 uses it
+mod text_pos;
 mod watch;
 
 use std::path::Path;

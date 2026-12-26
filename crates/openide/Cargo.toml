@@ -13,6 +13,7 @@ alacritty_terminal = "0.26"
 ignore = "0.4"
 openide-agent = { path = "../openide-agent" }
 portable-pty = "0.9"
+regex = "1"
 rune = { workspace = true }
 rune-fs-watch = { workspace = true }
 rune-kit = { workspace = true }
