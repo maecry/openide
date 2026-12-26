@@ -32,7 +32,8 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
  {"t":2.2,"type":"click","key":"t-b.rs","button":"middle"}, {"t":2.4,"close_request":true}]
 ```
 `"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first; it types about 30 characters a second, and a step before it is done sends the rest elsewhere. `file-dialog` answers a dialog that is
-already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
+already open, for a file, a folder or saving; `file-dialog-cancel` cancels it. While one is open the dump has `fileDialog` with its `kind`,
+`directory` and `fileName`. `{"focus":false}` and `{"focus":true}` take the window's focus away and give it back (`App::on_focus`). `"wait_s":2` on a keyed step waits for the element (not verified).
 In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
 A closed `SplitView` pane stays in `elements` (opacity 0, no width, not focusable); only `accessibility` shows that it is gone.
 Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
@@ -65,6 +66,10 @@ App::new(AppSpec {
   closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
 - `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
 - `on_layout` reports only changes: state that holds a size must keep it when the rest is made anew (`AgentPanel::new_chat`).
+- A document's identity is `Doc::path`: the real path, or the relative `Untitled-1` while `Doc::untitled`, which must not reach the disk. Ask
+  `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for
+  untitled documents and for files from outside, which only the user gets to. For names use `tab_id`; a path outside is never told to the agent.
+- A document whose path changes gets another editor element, so the keyboard is lost to the next one: push `Effect::Focus("editor/code")` (`Ide::save_as`).
 - Nothing tells state that the system theme changed; read `cx.system_dark()` in the view.
 - Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
@@ -156,6 +161,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 
 ## System services
 - Folder dialog (feature `native-file-dialog`, no `rfd`): `tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, tx| if let Ok(Some(dir)) = got { .. })`.
+  `tx.open_file` and `tx.save_file` are the same, with `FileDialogOptions { directory, file_name, ..FileDialogOptions::new() }` (`Option`s). The system asks
+  before it gives back the name of a file that exists; a script's answer is not asked about.
 - Keys: `let c = rune::credentials::Credentials::system();` `c.write_account("openide", id, bytes)?`, `c.read_account("openide", id)?` gives
   `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
   Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process; **`cargo test` does not**, so `keys.rs` has its own under `cfg(test)`. A 3000-byte secret fails (`Invalid`).

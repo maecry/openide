@@ -8,7 +8,8 @@ use std::sync::{Arc, OnceLock};
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
-    CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, Tx, Waker, col, el, row,
+    CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, KeyEvent, PointerPress, Tx, Waker,
+    col, el, row,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -23,6 +24,7 @@ use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
+use crate::save::Then;
 use crate::search_view::{self, Search};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
@@ -125,6 +127,12 @@ pub struct Confirm {
 #[derive(Debug, PartialEq)]
 pub enum Effect {
     PickFolder,
+    PickFile,
+    /// Ask where the document with this path goes. `Ide::save_as` takes the answer.
+    PickSavePath {
+        doc: PathBuf,
+        then: Then,
+    },
     CloseWindow,
     /// Give the keyboard to the element with this key.
     Focus(&'static str),
@@ -350,8 +358,18 @@ impl Ide {
         self.docs.get(self.active?)
     }
 
-    /// A tab's id: the path from the open folder, or the whole path of a file outside it.
+    /// Whether this is a file below the open folder. False for an untitled document, whose path is
+    /// relative.
+    pub fn is_inside(&self, path: &Path) -> bool {
+        self.folder.as_ref().is_some_and(|f| path.starts_with(f))
+    }
+
+    /// A tab's id: the path from the open folder, or the whole path of a file outside it. That of
+    /// an untitled document, the only one with a relative path, is not that of a file of its name.
     pub fn tab_id(&self, path: &Path) -> String {
+        if path.is_relative() {
+            return format!("untitled:{}", path.display());
+        }
         let shown = self
             .folder
             .as_deref()
@@ -440,11 +458,19 @@ impl Ide {
         }
     }
 
-    /// Saves, or asks first if the file changed on disk since it was read.
     pub fn save_active(&mut self) {
-        let Some(i) = self.active else { return };
+        if let Some(i) = self.active {
+            self.save(i, Then::Stay);
+        }
+    }
+
+    /// Saves, or asks first: where to, if there is no file yet, or whether to at all, if the file
+    /// changed on disk since it was read. `then` is what follows once it is known where to.
+    fn save(&mut self, i: usize, then: Then) {
         let doc = &self.docs[i];
-        if doc.changed_on_disk() {
+        if doc.untitled {
+            self.ask_save_as(i, then);
+        } else if doc.changed_on_disk() {
             self.target = Some(doc.path.clone());
             self.overlay = Overlay::Confirm(Confirm {
                 message: format!("{} changed on disk since you opened it.", name(&doc.path)),
@@ -468,12 +494,20 @@ impl Ide {
         }
         let doc = &mut self.docs[i];
         let saved = doc.save();
+        self.notice =
+            (saved.as_ref().err()).map(|e| format!("Could not save {}: {e}", name(&doc.path)));
         if saved.is_ok() {
+            self.learn_saved(i);
+        }
+    }
+
+    /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
+    /// what it learned of a file there would soon be wrong.
+    pub fn learn_saved(&mut self, i: usize) {
+        let doc = &self.docs[i];
+        if self.is_inside(&doc.path) {
             self.follow.learn(&doc.path, &doc.saved, doc.eol, true);
         }
-        self.notice = saved
-            .err()
-            .map(|e| format!("Could not save {}: {e}", name(&doc.path)));
     }
 
     /// Closes tab `i`, or asks first if it has unsaved changes.
@@ -546,8 +580,8 @@ impl Ide {
     pub fn save_and_close(&mut self) {
         let Some(i) = self.take_target() else { return };
         self.active = Some(i);
-        self.save_active();
-        // Still unsaved after an error or a conflict, both of which are now on screen.
+        self.save(i, Then::CloseTab);
+        // Still unsaved after an error, a conflict or without a file, all of which show now.
         if !self.docs[i].dirty() {
             self.remove_tab(i);
         }
@@ -580,7 +614,7 @@ impl Ide {
         for i in 0..self.docs.len() {
             if self.docs[i].dirty() {
                 self.active = Some(i);
-                self.save_active();
+                self.save(i, Then::Quit);
                 if self.docs[i].dirty() {
                     return;
                 }
@@ -602,14 +636,48 @@ impl Ide {
         });
     }
 
+    /// The answer of a file dialog, if there is one. `notice` says if none could show.
+    fn chosen(&mut self, got: FileDialogResult) -> Option<PathBuf> {
+        got.unwrap_or_else(|e| {
+            self.notice = Some(format!("Could not show the file dialog: {e}"));
+            None
+        })
+    }
+
     pub fn run_effects(&mut self, tx: &mut Tx) {
         for effect in std::mem::take(&mut self.effects) {
             match effect {
                 Effect::PickFolder => {
-                    tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, _| match got {
-                        Ok(Some(dir)) => s.open_folder(dir),
-                        Ok(None) => {}
-                        Err(e) => s.notice = Some(format!("Could not show the folder dialog: {e}")),
+                    tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, _| {
+                        if let Some(dir) = s.chosen(got) {
+                            s.open_folder(dir);
+                        }
+                    })
+                }
+                Effect::PickFile => {
+                    let options = FileDialogOptions {
+                        directory: self.folder.clone(),
+                        ..FileDialogOptions::new()
+                    };
+                    tx.open_file(options, |s: &mut Ide, got, tx| {
+                        if let Some(path) = s.chosen(got) {
+                            s.open_for_user(&path);
+                            s.run_effects(tx);
+                        }
+                    })
+                }
+                Effect::PickSavePath { doc, then } => {
+                    let beside = doc.parent().filter(|_| doc.is_absolute());
+                    let options = FileDialogOptions {
+                        directory: beside.map(Path::to_owned).or(self.folder.clone()),
+                        file_name: Some(name(&doc)),
+                        ..FileDialogOptions::new()
+                    };
+                    tx.save_file(options, move |s: &mut Ide, got, tx| {
+                        if let Some(to) = s.chosen(got) {
+                            s.save_as(&doc, &to, then);
+                            s.run_effects(tx);
+                        }
                     })
                 }
                 Effect::CloseWindow => {
@@ -685,7 +753,7 @@ pub fn name(path: &Path) -> String {
 }
 
 /// The real path of a file, in the form of `Workspace::root`: one file is one tab, however it was named.
-fn canonical_file(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical_file(path: &Path) -> io::Result<PathBuf> {
     entry_path(&path.canonicalize()?)
 }
 
@@ -738,6 +806,14 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
     } else {
         s.shut_down();
         CloseResponse::Close
+    }
+}
+
+/// The window got or lost the keyboard. The watcher does not see files outside the open folder, so
+/// they are looked at when the user comes back.
+pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
+    if focused {
+        s.reload_clean_docs();
     }
 }
 

@@ -4,6 +4,7 @@ use openide_agent::agent::Decision;
 use rune::{Chord, KeyEvent, Tx};
 
 use crate::app::{Effect, Ide, Overlay, Side};
+use crate::save::Then;
 use crate::terminal_view::KILL;
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
@@ -60,7 +61,20 @@ impl Commands {
         add("workbench.action.files.openFolder", "Open Folder", |s| {
             s.effects.push(Effect::PickFolder)
         });
+        add(
+            "workbench.action.files.newUntitledFile",
+            "New Untitled File",
+            Ide::new_untitled,
+        );
+        add("workbench.action.files.openFile", "Open File", |s| {
+            s.effects.push(Effect::PickFile)
+        });
         add("workbench.action.files.save", "Save", Ide::save_active);
+        add("workbench.action.files.saveAs", "Save As", |s| {
+            if let Some(i) = s.active {
+                s.ask_save_as(i, Then::Stay);
+            }
+        });
         add("workbench.action.files.revert", "Revert File", Ide::revert);
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
             if let Some(i) = s.take_target_or_active() {
@@ -257,7 +271,9 @@ impl Commands {
         add(FOCUS_EDITOR, "Focus Editor", Ide::focus_editor);
 
         c.bind("mod+o", "workbench.action.files.openFolder");
+        c.bind("mod+n", "workbench.action.files.newUntitledFile");
         c.bind("mod+s", "workbench.action.files.save");
+        c.bind("mod+shift+s", "workbench.action.files.saveAs");
         c.bind("mod+w", "workbench.action.closeActiveEditor");
         c.bind("mod+shift+w", "workbench.action.closeWindow");
         c.bind("mod+b", "workbench.action.toggleSidebarVisibility");

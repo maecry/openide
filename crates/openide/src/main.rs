@@ -16,6 +16,7 @@ mod inline_edit;
 mod keys;
 mod procs;
 mod quick_open;
+mod save;
 mod search;
 mod search_view;
 mod settings;
@@ -53,6 +54,7 @@ fn main() {
         ..AppSpec::new("OpenIDE", (1200.0, 760.0), init, app::view)
     })
     .on_key_capture(app::on_key)
+    .on_focus(app::on_focus)
     .on_ime(terminal_view::on_ime)
     .on_close_request(app::on_close_request)
     .run();

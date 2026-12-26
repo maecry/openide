@@ -25,7 +25,10 @@ pub enum Opened {
 }
 
 pub struct Doc {
+    /// The document's identity: the real path of its file, or `Untitled-1` if it has none.
     pub path: PathBuf,
+    /// There is no file yet, and `path` must not reach the disk.
+    pub untitled: bool,
     /// The text being edited, always with `\n` line endings (Rune converts pasted ones too).
     pub text: TextEdit,
     /// What the file holds, with `\n` line endings.
@@ -36,6 +39,18 @@ pub struct Doc {
 }
 
 impl Doc {
+    pub fn new_untitled(n: usize) -> Doc {
+        Doc {
+            path: format!("Untitled-{n}").into(),
+            untitled: true,
+            text: TextEdit::default(),
+            saved: String::new(),
+            eol: Eol::Lf,
+            disk_mtime: None,
+            disk_len: 0,
+        }
+    }
+
     pub fn open(path: &Path) -> io::Result<Opened> {
         // Read before the content: a write in between then shows as changed, not as seen.
         let meta = fs::metadata(path)?;
@@ -54,6 +69,7 @@ impl Doc {
         text.set_caret(0); // a new one is at the end
         Ok(Opened::Doc(Doc {
             path: path.to_owned(),
+            untitled: false,
             text,
             saved,
             eol,
@@ -68,18 +84,35 @@ impl Doc {
 
     /// False for a file that is gone: saving puts it back and loses nothing.
     pub fn changed_on_disk(&self) -> bool {
-        fs::metadata(&self.path)
-            .is_ok_and(|m| (m.modified().ok(), m.len()) != (self.disk_mtime, self.disk_len))
+        !self.untitled
+            && fs::metadata(&self.path)
+                .is_ok_and(|m| (m.modified().ok(), m.len()) != (self.disk_mtime, self.disk_len))
     }
 
-    /// Makes the file's folder again if it is gone, so that unsaved text always has a place.
+    fn has_file(&self) -> io::Result<()> {
+        match self.untitled {
+            true => Err(io::Error::other("it has not been saved as a file yet")),
+            false => Ok(()),
+        }
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
-        if let Some(folder) = self.path.parent() {
+        self.has_file()?;
+        self.save_to(self.path.clone())
+    }
+
+    /// Writes the text to `path`, which is the document's file from then on. On an error nothing of
+    /// the document changed. Makes the file's folder again if it is gone, so that unsaved text
+    /// always has a place.
+    pub fn save_to(&mut self, path: PathBuf) -> io::Result<()> {
+        if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        fs::write(&self.path, denormalise(&self.text.text, self.eol))?;
+        fs::write(&path, denormalise(&self.text.text, self.eol))?;
+        let meta = fs::metadata(&path)?;
+        self.path = path;
+        self.untitled = false;
         self.saved = self.text.text.clone();
-        let meta = fs::metadata(&self.path)?;
         self.disk_mtime = meta.modified().ok();
         self.disk_len = meta.len();
         Ok(())
@@ -87,6 +120,7 @@ impl Doc {
 
     /// Takes the text on disk, as one undo step. On an error the document is unchanged.
     pub fn reload(&mut self) -> io::Result<()> {
+        self.has_file()?;
         let Opened::Doc(new) = Doc::open(&self.path)? else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -274,6 +308,23 @@ mod tests {
         doc.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "xone");
         assert!(!doc.dirty() && !doc.changed_on_disk());
+    }
+
+    #[test]
+    fn an_untitled_document_never_touches_the_disk_by_itself() {
+        let mut doc = Doc::new_untitled(1);
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+        doc.text.insert("a\n");
+        assert!(doc.dirty());
+        assert!(doc.save().is_err() && doc.reload().is_err());
+        assert!(!Path::new("Untitled-1").exists());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(doc.save_to(dir.path().to_owned()).is_err());
+        assert!(doc.untitled && doc.dirty());
+        assert_eq!(doc.path, Path::new("Untitled-1"));
+        doc.save_to(dir.path().join("n.rs")).unwrap();
+        assert!(!doc.untitled && !doc.dirty() && !doc.changed_on_disk());
+        assert_eq!(doc.text.text, "a\n");
     }
 
     #[test]

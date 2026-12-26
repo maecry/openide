@@ -24,7 +24,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::app::{Effect, Ide, Wake, new_diff, run_command};
+use crate::app::{Effect, Ide, Wake, name, new_diff, run_command};
 use crate::follow::first_changed_line;
 use crate::settings;
 
@@ -662,11 +662,19 @@ impl Ide {
     }
 
     /// What the model is told before the message: the open file, and the selection if ticked.
-    fn agent_context(&self) -> String {
+    pub fn agent_context(&self) -> String {
         let Some(doc) = self.active_doc() else {
             return String::new();
         };
-        let mut context = format!("Open file: {}\n\n", self.tab_id(&doc.path));
+        // Where a file outside the folder is, is none of the agent's business.
+        let file = if doc.untitled {
+            format!("{} (not saved)", name(&doc.path))
+        } else if self.is_inside(&doc.path) {
+            self.tab_id(&doc.path)
+        } else {
+            format!("{} (outside the open folder)", name(&doc.path))
+        };
+        let mut context = format!("Open file: {file}\n\n");
         if let Some(selected) = self
             .selected_text()
             .filter(|_| self.agent.include_selection)

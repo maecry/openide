@@ -1,0 +1,362 @@
+//! Documents that have no file yet, and Save As.
+
+use std::path::Path;
+
+use crate::app::{Effect, Ide, Overlay, canonical_file, entry_path, name};
+use crate::doc::Doc;
+
+/// What the user wanted when a document turned out to need a place first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Then {
+    Stay,
+    CloseTab,
+    Quit,
+}
+
+/// Whether both name one file, also if it is not there (any more).
+fn same_file(a: &Path, b: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    a == b || cfg!(windows) && lower(a) == lower(b)
+}
+
+impl Ide {
+    pub fn new_untitled(&mut self) {
+        let taken = |n: &usize| {
+            let doc = Doc::new_untitled(*n);
+            self.docs.iter().any(|d| d.path == doc.path)
+        };
+        let n = (1..).find(|n| !taken(n)).unwrap_or(1);
+        self.docs.push(Doc::new_untitled(n));
+        self.show_tab(self.docs.len() - 1);
+        self.effects.push(Effect::Focus("editor/code"));
+    }
+
+    /// Lets the user choose where document `i` goes. The answer comes to `save_as`; without one
+    /// everything stays as it is.
+    pub fn ask_save_as(&mut self, i: usize, then: Then) {
+        if self.refuse_unfinished() {
+            return;
+        }
+        let doc = self.docs[i].path.clone();
+        self.effects.push(Effect::PickSavePath { doc, then });
+    }
+
+    /// Saves the document with path `doc` as the file `to`, which is its file from then on. Whether
+    /// to replace a file that is there has been asked by the dialog.
+    pub fn save_as(&mut self, doc: &Path, to: &Path, then: Then) {
+        let Some(i) = self.docs.iter().position(|d| d.path == doc) else {
+            return;
+        };
+        // Also for a job that began since: see `write`.
+        if self.refuse_unfinished() {
+            return;
+        }
+        // Through a link to its target, as `open_file` does. What is not there yet has no real path.
+        let to = match canonical_file(to).or_else(|_| entry_path(to)) {
+            Ok(to) => to,
+            Err(e) => {
+                self.notice = Some(format!("Could not save {}: {e}", name(to)));
+                return;
+            }
+        };
+        let mut others = self.docs.iter().enumerate().filter(|(j, _)| *j != i);
+        if others.any(|(_, d)| same_file(&d.path, &to)) {
+            self.notice = Some(format!(
+                "{} is open in another tab. Close that tab first.",
+                name(&to)
+            ));
+            return;
+        }
+        if let Err(e) = self.docs[i].save_to(to.clone()) {
+            self.notice = Some(format!("Could not save {}: {e}", name(&to)));
+            return;
+        }
+        self.notice = None;
+        self.learn_saved(i);
+        self.file_list.stale = true;
+        self.mark_stale(&to);
+        let at = self.effects.len();
+        match then {
+            Then::Stay => {}
+            Then::CloseTab => self.remove_tab(i),
+            Then::Quit => self.save_all_and_quit(),
+        }
+        // The editor is keyed by the path, so this is another one, and the keyboard would go to
+        // whatever comes next. Before the next dialog, which may be cancelled.
+        if matches!(self.overlay, Overlay::None) {
+            self.effects.insert(at, Effect::Focus("editor/code"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::on_focus;
+    use crate::testing::Fixture;
+    use openide_agent::workspace::Workspace;
+    use rune::Tx;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const NEW: &str = "workbench.action.files.newUntitledFile";
+    const SAVE: &str = "workbench.action.files.save";
+
+    fn effects(f: &mut Fixture) -> Vec<Effect> {
+        std::mem::take(&mut f.ide.effects)
+    }
+
+    fn asked(doc: &str, then: Then) -> Effect {
+        let doc = PathBuf::from(doc);
+        Effect::PickSavePath { doc, then }
+    }
+
+    /// An untitled document with "new " in it.
+    fn untitled(f: &mut Fixture) -> PathBuf {
+        f.run(NEW);
+        f.edit();
+        effects(f);
+        f.ide.active_doc().unwrap().path.clone()
+    }
+
+    /// `out.txt` beside the open folder, open in a tab.
+    fn outside(f: &mut Fixture) -> PathBuf {
+        let path = f.ide.folder.as_ref().unwrap().with_file_name("out.txt");
+        fs::write(&path, "one\n").unwrap();
+        f.ide.open_for_user(&path);
+        path
+    }
+
+    #[test]
+    fn untitled_documents_have_their_own_names() {
+        let mut f = Fixture::new(&[]);
+        f.run(NEW);
+        assert_eq!(effects(&mut f), [Effect::Focus("editor/code")]);
+        f.run(NEW);
+        assert_eq!(f.names(), ["Untitled-1", "Untitled-2"]);
+        assert_eq!(f.ide.active, Some(1));
+        f.ide.close_tab(0);
+        f.run(NEW);
+        assert_eq!(f.names(), ["Untitled-2", "Untitled-1"]);
+    }
+
+    #[test]
+    fn an_untitled_document_is_not_a_file_of_that_name() {
+        let mut f = Fixture::new(&["Untitled-1"]);
+        f.run(NEW);
+        f.open("Untitled-1");
+        assert_eq!(f.names().len(), 2);
+        let i = f.ide.tab_index("untitled:Untitled-1").unwrap();
+        assert!(f.ide.docs[i].untitled);
+        f.ide.close_tab(i);
+        assert_eq!(f.ide.tab_index("Untitled-1"), Some(0));
+        assert_eq!(f.ide.tab_index("untitled:Untitled-1"), None);
+        assert!(!f.ide.docs[0].untitled);
+        // Nor does what happens to that file touch the document.
+        let doc = untitled(&mut f);
+        f.ide.trashed(&f.path("Untitled-1"));
+        fs::write(f.path("Untitled-1"), "other").unwrap();
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.active_doc().unwrap().path, doc);
+        assert_eq!(f.ide.active_doc().unwrap().text.text, "new ");
+    }
+
+    #[test]
+    fn saving_an_untitled_document_asks_where() {
+        let mut f = Fixture::new(&[]);
+        let doc = untitled(&mut f);
+        f.run(SAVE);
+        assert_eq!(effects(&mut f), [asked("Untitled-1", Then::Stay)]);
+        assert!(!Path::new("Untitled-1").exists() && !f.path("Untitled-1").exists());
+        assert!(f.ide.docs[0].dirty());
+
+        f.ide.save_as(&doc, &f.path("n.rs"), Then::Stay);
+        assert_eq!(fs::read_to_string(f.path("n.rs")).unwrap(), "new ");
+        assert!(!f.ide.docs[0].dirty() && !f.ide.docs[0].untitled);
+        assert!(!f.ide.docs[0].changed_on_disk());
+        assert_eq!(f.ide.tab_index("n.rs"), Some(0));
+        assert_eq!(f.ide.docs[0].language(), "rust");
+        assert_eq!(effects(&mut f), [Effect::Focus("editor/code")]);
+        crate::app::poll(&mut f.ide);
+        assert!(f.ide.files.contains("n.rs"));
+        // From here on it is a file like others.
+        f.edit();
+        f.run(SAVE);
+        assert!(!f.ide.docs[0].dirty() && effects(&mut f).is_empty());
+    }
+
+    #[test]
+    fn closing_an_untitled_document_loses_nothing() {
+        let mut f = Fixture::new(&[]);
+        let doc = untitled(&mut f);
+        f.ide.close_tab(0);
+        assert!(f.asks());
+        f.answer("openide.close.save");
+        assert_eq!(f.names(), ["Untitled-1"]);
+        assert_eq!(effects(&mut f), [asked("Untitled-1", Then::CloseTab)]);
+        // The dialog was cancelled: it is asked again.
+        f.ide.close_tab(0);
+        f.answer("openide.close.save");
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::CloseTab);
+        assert!(f.names().is_empty());
+        assert_eq!(fs::read_to_string(f.path("n.txt")).unwrap(), "new ");
+
+        f.run(NEW);
+        f.ide.close_tab(0);
+        assert!(!f.asks() && f.names().is_empty());
+    }
+
+    #[test]
+    fn another_folder_and_closing_the_window_keep_an_untitled_document() {
+        let mut f = Fixture::new(&[]);
+        untitled(&mut f);
+        let other = f.dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        f.ide.open_folder(other);
+        assert_eq!(f.ide.docs[0].text.text, "new ");
+        f.run("workbench.action.closeWindow");
+        assert!(f.asks() && effects(&mut f).is_empty());
+    }
+
+    #[test]
+    fn save_all_goes_on_after_the_dialog() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let doc = untitled(&mut f);
+        f.open("b.txt");
+        f.edit();
+        f.run("workbench.action.closeWindow");
+        f.answer("openide.quit.saveAll");
+        assert_eq!(fs::read_to_string(f.path("a.txt")).unwrap(), "new text\n");
+        assert_eq!(effects(&mut f), [asked("Untitled-1", Then::Quit)]);
+        let next = untitled(&mut f);
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::Quit);
+        assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), "new text\n");
+        // That dialog may be cancelled: what is typed then is for the document.
+        let focus = Effect::Focus("editor/code");
+        assert_eq!(effects(&mut f), [focus, asked("Untitled-2", Then::Quit)]);
+        f.ide.save_as(&next, &f.path("m.txt"), Then::Quit);
+        assert_eq!(effects(&mut f).last(), Some(&Effect::CloseWindow));
+    }
+
+    #[test]
+    fn a_question_after_the_dialog_keeps_the_keyboard() {
+        let mut f = Fixture::new(&["b.txt"]);
+        let doc = untitled(&mut f);
+        f.open("b.txt");
+        f.edit();
+        fs::write(f.path("b.txt"), "outside").unwrap();
+        f.run("openide.quit.saveAll");
+        effects(&mut f);
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::Quit);
+        assert!(f.asks() && effects(&mut f).is_empty());
+        assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), "outside");
+    }
+
+    #[test]
+    fn save_as_never_takes_another_tabs_file() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let doc = untitled(&mut f);
+        let mut names = vec!["a.txt"];
+        if cfg!(windows) {
+            names.push("A.TXT");
+        }
+        for gone in [false, true] {
+            if gone {
+                fs::remove_file(f.path("a.txt")).unwrap();
+            }
+            for name in &names {
+                f.ide.save_as(&doc, &f.path(name), Then::Quit);
+                let notice = f.ide.notice.take().unwrap();
+                assert!(notice.ends_with("is open in another tab. Close that tab first."));
+                assert!(f.ide.docs[1].untitled && f.ide.docs[1].dirty());
+                assert!(effects(&mut f).is_empty());
+                assert_eq!(f.path("a.txt").exists(), !gone);
+            }
+        }
+    }
+
+    #[test]
+    fn save_as_of_a_file_leaves_the_old_one() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        fs::write(f.path("a.txt"), "one\r\ntwo\r\n").unwrap();
+        f.open("a.txt");
+        f.edit();
+        effects(&mut f);
+        f.run("workbench.action.files.saveAs");
+        let doc = f.ide.docs[0].path.clone();
+        assert_eq!(effects(&mut f), [asked(&doc.to_string_lossy(), Then::Stay)]);
+        // The dialog has asked whether to replace it.
+        f.ide.save_as(&doc, &f.path("b.txt"), Then::Stay);
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+        assert_eq!(fs::read(f.path("b.txt")).unwrap(), b"new one\r\ntwo\r\n");
+        assert_eq!(f.names(), ["b.txt"]);
+        // Onto itself it is a plain save.
+        f.edit();
+        let doc = f.ide.docs[0].path.clone();
+        f.ide.save_as(&doc, &doc, Then::Stay);
+        assert!(f.ide.notice.is_none() && !f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn a_failed_save_as_keeps_the_document() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let doc = untitled(&mut f);
+        fs::create_dir(f.path("dir")).unwrap();
+        for to in ["a.txt/n.txt", "dir"] {
+            f.ide.save_as(&doc, &f.path(to), Then::CloseTab);
+            assert!(f.ide.notice.take().unwrap().contains("Could not save"));
+            assert_eq!(f.names(), ["Untitled-1"]);
+            assert!(f.ide.docs[0].untitled && f.ide.docs[0].dirty());
+            assert!(effects(&mut f).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_file_outside_is_edited_in_place_and_hidden_from_the_agent() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = outside(&mut f);
+        assert!(f.ide.notice.is_none());
+        f.edit();
+        f.run(SAVE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new one\n");
+        assert!(!f.ide.is_inside(&path));
+        assert_eq!(
+            f.ide.tab_id(&path),
+            path.to_string_lossy().replace('\\', "/")
+        );
+        let ws = Workspace::new(&f.path("")).unwrap();
+        assert!(ws.resolve("../out.txt").is_err());
+        assert!(ws.resolve(&path.to_string_lossy()).is_err());
+        let line = |f: &Fixture| f.ide.agent_context().trim_end().to_owned();
+        assert_eq!(line(&f), "Open file: out.txt (outside the open folder)");
+        f.open("a.txt");
+        assert!(f.ide.is_inside(&f.ide.docs[1].path));
+        assert_eq!(line(&f), "Open file: a.txt");
+        let doc = untitled(&mut f);
+        assert!(!f.ide.is_inside(&doc));
+        assert_eq!(line(&f), "Open file: Untitled-1 (not saved)");
+    }
+
+    #[test]
+    fn coming_back_to_the_window_reads_outside_files_again() {
+        let mut f = Fixture::new(&[]);
+        let path = outside(&mut f);
+        f.edit();
+        f.run(SAVE);
+        fs::write(&path, "from elsewhere\n").unwrap();
+        on_focus(&mut f.ide, false, &mut Tx::default());
+        assert_eq!(f.ide.docs[0].text.text, "new one\n");
+        on_focus(&mut f.ide, true, &mut Tx::default());
+        assert_eq!(f.ide.docs[0].text.text, "from elsewhere\n");
+        f.edit();
+        // Follow mode does not see such files, so it has nothing to say about them.
+        assert_eq!(f.ide.follow_conflict(), None);
+        fs::write(&path, "again\n").unwrap();
+        on_focus(&mut f.ide, true, &mut Tx::default());
+        let doc = &f.ide.docs[0];
+        assert!(doc.dirty() && doc.text.text.contains("new "));
+    }
+}

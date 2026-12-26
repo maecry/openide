@@ -890,6 +890,28 @@ mod tests {
     }
 
     #[test]
+    fn save_as_waits_for_the_job() {
+        use crate::save::Then;
+        let mut f = fixture(&[("a.txt", b"needle\n")]);
+        f.run("workbench.action.files.newUntitledFile");
+        f.edit();
+        let doc = f.ide.docs[0].path.clone();
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        f.ide.effects.clear();
+        f.run("workbench.action.files.save");
+        assert!(f.ide.effects.is_empty());
+        assert_eq!(notice(&f), BUSY);
+        f.ide.notice = None;
+        f.ide.save_as(&doc, &f.path("a.txt"), Then::CloseTab);
+        assert_eq!(notice(&f), BUSY);
+        assert!(f.ide.docs[0].untitled && f.ide.docs[0].dirty());
+        finish(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"pin\n");
+    }
+
+    #[test]
     fn renaming_and_deleting_wait_for_the_job() {
         let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
         search(&mut f, "needle", "pin");

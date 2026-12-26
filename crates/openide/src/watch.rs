@@ -108,20 +108,25 @@ impl Ide {
         self.file_list.stale = true;
         self.reload_clean_docs();
         self.follow_batch_done(batch);
-        let Some(root) = &self.folder else { return };
         let ignore_rules = |p: &PathBuf| p.file_name().is_some_and(|n| n == ".gitignore");
         if batch.all || batch.paths.iter().any(ignore_rules) {
             self.stale_folders.extend(explorer::folders(&self.files));
         }
         for path in &batch.paths {
-            let Some(folder) = path.parent().and_then(|p| p.strip_prefix(root).ok()) else {
-                continue;
-            };
-            let id = explorer::id_of(folder);
-            // Folders the tree does not show, such as build output, need no refresh.
-            if id.is_empty() || self.files.is_branch(&id) {
-                self.stale_folders.insert(id);
-            }
+            self.mark_stale(path);
+        }
+    }
+
+    /// Has the explorer read the folder of `path` again, if it shows that.
+    pub fn mark_stale(&mut self, path: &Path) {
+        let Some(root) = &self.folder else { return };
+        let Some(folder) = path.parent().and_then(|p| p.strip_prefix(root).ok()) else {
+            return;
+        };
+        let id = explorer::id_of(folder);
+        // Folders the tree does not show, such as build output, need no refresh.
+        if id.is_empty() || self.files.is_branch(&id) {
+            self.stale_folders.insert(id);
         }
     }
 }

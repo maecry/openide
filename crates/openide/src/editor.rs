@@ -63,14 +63,25 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                 .children(follow::diff_view(s, &doc.path, k))
         }
         None if s.folder.is_none() => {
-            let id = "workbench.action.files.openFolder";
-            let button = Button::new(s.commands.title(id))
-                .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx));
+            let button = |id: &'static str, key: &str| {
+                Button::new(s.commands.title(id))
+                    .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+                    .build(k)
+                    .key(key)
+            };
             col()
                 .w_full()
                 .h_full()
                 .center()
-                .child(button.build(k).key("editor/open-folder"))
+                .gap(8.0)
+                .child(button(
+                    "workbench.action.files.openFolder",
+                    "editor/open-folder",
+                ))
+                .child(button(
+                    "workbench.action.files.openFile",
+                    "editor/open-file",
+                ))
         }
         None => col().w_full().h_full().center().child(
             text("Select a file to edit it")
@@ -101,7 +112,7 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             .into_owned();
         let tab = TabItem::new(id.clone(), name.clone())
             .icon(file_icon(&name))
-            .help(id);
+            .help(if d.untitled { name } else { id });
         if d.dirty() {
             tab.status(Some(TabItemStatus::Unread))
                 .description("Unsaved changes")
