@@ -145,7 +145,8 @@ impl Ide {
                 name: name.to_owned(),
                 ..Provider::default()
             };
-            Ok(keys::get_key(&stored).is_some())
+            // One that could not be deleted shows too, so that it can be tried again.
+            Ok(keys::get_key(&stored).is_some() || keys::refusal(&stored).is_some())
         });
     }
 
@@ -185,7 +186,8 @@ impl Ide {
         }
         if self.cfg_error.is_some() {
             // It could not be kept, and below, the key of a provider in the unread file would go.
-            return self.save_cfg();
+            self.save_cfg();
+            return;
         }
         let p = Provider {
             name: self.settings.name.text.trim().to_owned(),
@@ -266,8 +268,13 @@ impl Ide {
             self.stop_request(&old.name);
             let moved = server(&old.base_url) != server(&new.base_url);
             self.cfg.providers[i] = new;
-            self.save_cfg();
-            if moved {
+            let saved = self.save_cfg();
+            if moved && !saved {
+                // After a restart the old server would be back, so it stays and keeps its key.
+                self.settings.url.replace_text(old.base_url.clone());
+                self.cfg.providers[i].base_url = old.base_url;
+                self.settings.error.clone_from(&self.notice);
+            } else if moved {
                 self.agent.forget_allows = true;
                 if self.settings.has_key.get(&old.name) == Some(&true) {
                     self.notice = Some(format!(
@@ -338,7 +345,10 @@ impl Ide {
     fn delete_key_of(&self, provider: String) {
         self.key_job(provider, |name| {
             keys::delete_key(name).map(|()| false).map_err(|e| {
-                format!("An old key is still stored for {name}, it could not be deleted: {e}")
+                format!(
+                    "An old key is still stored for {name}, it could not be deleted: {e}. Nothing is \
+                     sent with it. Save the right key, or try to delete it again."
+                )
             })
         });
     }
@@ -411,6 +421,12 @@ impl Ide {
         self.settings.status = Some((p.name.clone(), Status::Working));
         let (events, wake) = (self.settings.events.0.clone(), self.wake_handle());
         let job = Box::new(move || {
+            if let Some(why) = keys::refusal(&p) {
+                if events.send(Event::Answer(p.name, cancel, Err(why))).is_ok() {
+                    wake();
+                }
+                return;
+            }
             let key = keys::get_key(&p);
             // On its own thread, so that a slow server does not hold up the next key.
             std::thread::spawn(move || {
@@ -535,7 +551,7 @@ impl Ide {
 struct KeyedLlm {
     provider: Provider,
     jobs: Sender<keys::Job>,
-    http: OnceLock<HttpLlm>,
+    http: OnceLock<Result<HttpLlm, LlmError>>,
 }
 
 impl KeyedLlm {
@@ -547,15 +563,23 @@ impl KeyedLlm {
         }
     }
 
-    fn http(&self) -> &HttpLlm {
-        self.http.get_or_init(|| {
+    fn http(&self) -> Result<&HttpLlm, LlmError> {
+        let http = self.http.get_or_init(|| {
             let (tx, key) = channel();
             let provider = self.provider.clone();
             // On the key thread, behind a key that was typed just before and is still being saved.
-            let job = Box::new(move || drop(tx.send(keys::get_key(&provider))));
+            let job = Box::new(move || {
+                let key = match keys::refusal(&provider) {
+                    Some(why) => Err(LlmError::Other(why)),
+                    None => Ok(keys::get_key(&provider)),
+                };
+                tx.send(key).ok();
+            });
             self.jobs.send(job).ok();
-            HttpLlm::new(self.provider.base_url.clone(), key.recv().ok().flatten())
-        })
+            let key = key.recv().unwrap_or(Ok(None))?;
+            Ok(HttpLlm::new(self.provider.base_url.clone(), key))
+        });
+        http.as_ref().map_err(LlmError::clone)
     }
 }
 
@@ -566,7 +590,7 @@ impl Llm for KeyedLlm {
         on_text: &mut dyn FnMut(&str),
         cancel: &AtomicBool,
     ) -> Result<Message, LlmError> {
-        self.http().stream(req, on_text, cancel)
+        self.http()?.stream(req, on_text, cancel)
     }
 }
 
@@ -1587,6 +1611,76 @@ mod tests {
     }
 
     #[test]
+    fn a_new_server_that_cannot_be_saved_keeps_the_old_one_and_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "unsaved".into();
+        let p = cfg.providers[0].clone();
+        keys::set_key(&p.name, "for a").unwrap();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        drain_keys(&mut ide);
+        // A folder where the file should be.
+        let path = dir.path().join("config.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        ide.settings.url = TextEdit::new("https://b/v1");
+        ide.commit_fields();
+        assert!(ide.notice.as_ref().unwrap().contains("Could not save"));
+        assert_eq!(ide.settings.url.text, p.base_url);
+        // The user means the other server: nothing goes to the old one before that is settled.
+        run(&mut ide, "openide.provider.fetchModels");
+        assert!(matches!(
+            &ide.settings.status,
+            Some((_, Status::Failed(why))) if why.starts_with("Nothing sent")
+        ));
+        drain_keys(&mut ide);
+        assert_eq!(ide.cfg, cfg);
+        assert_eq!(keys::get_key(&p).as_deref(), Some("for a"));
+    }
+
+    #[test]
+    fn a_key_that_stays_is_not_sent_to_the_new_server() {
+        use keys::tests::BROKEN;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "stays".into();
+        keys::set_key("stays", "for a").unwrap();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        drain_keys(&mut ide);
+        for what in ["delete", "write"] {
+            BROKEN.lock().unwrap().push((what, "stays"));
+        }
+        // A closed port, for the request that is sent in the end.
+        ide.settings.url = TextEdit::new("http://127.0.0.1:9/v1");
+        ide.commit_fields();
+        // Pressed before the failure is known.
+        for id in ["openide.provider.fetchModels", "openide.provider.test"] {
+            run(&mut ide, id);
+            drain_keys(&mut ide);
+            assert!(matches!(
+                &ide.settings.status,
+                Some((_, Status::Failed(why))) if why.starts_with("Nothing sent")
+            ));
+        }
+        assert!(ide.notice.as_ref().unwrap().contains("still stored"));
+        let agent = KeyedLlm::new(ide.cfg.providers[0].clone(), ide.settings.jobs.clone());
+        assert!(agent.http().is_err());
+        // The button to try again is there also after a look at another provider.
+        ide.select_provider(1);
+        ide.select_provider(0);
+        drain_keys(&mut ide);
+        assert!(ide.settings.has_key["stays"]);
+        BROKEN.lock().unwrap().retain(|b| b.1 != "stays");
+        run(&mut ide, "openide.provider.deleteKey");
+        drain_keys(&mut ide);
+        assert!(!ide.settings.has_key["stays"]);
+        let agent = KeyedLlm::new(ide.cfg.providers[0].clone(), ide.settings.jobs.clone());
+        assert_eq!(agent.http().unwrap().key, None);
+    }
+
+    #[test]
     fn a_client_waits_for_the_key_being_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = two();
@@ -1601,7 +1695,7 @@ mod tests {
         ide.settings.key.replace("new");
         run(&mut ide, "openide.settings.close");
         let llm = KeyedLlm::new(p, ide.settings.jobs.clone());
-        assert_eq!(llm.http().key.as_deref(), Some("new"));
+        assert_eq!(llm.http().unwrap().key.as_deref(), Some("new"));
     }
 
     #[test]
@@ -1648,11 +1742,11 @@ mod tests {
         let p = provider("frozen", "https://a/v1", &[]);
         keys::set_key(&p.name, "for a").unwrap();
         let llm = KeyedLlm::new(p.clone(), keys::queue());
-        assert_eq!(llm.http().key.as_deref(), Some("for a"));
+        assert_eq!(llm.http().unwrap().key.as_deref(), Some("for a"));
         // The user moves the provider to another host, with that host's key.
         keys::set_key(&p.name, "for b").unwrap();
-        assert_eq!(llm.http().key.as_deref(), Some("for a"));
-        assert_eq!(llm.http().base_url, "https://a/v1");
+        assert_eq!(llm.http().unwrap().key.as_deref(), Some("for a"));
+        assert_eq!(llm.http().unwrap().base_url, "https://a/v1");
     }
 
     #[test]

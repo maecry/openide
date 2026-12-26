@@ -251,15 +251,17 @@ impl Ide {
             .ok();
     }
 
-    /// Writes `cfg`; on failure `notice` says why.
-    pub fn save_cfg(&mut self) {
+    /// Writes `cfg`. False on failure, and `notice` says why.
+    pub fn save_cfg(&mut self) -> bool {
         if self.cfg_error.is_some() {
             self.notice.clone_from(&self.cfg_error);
-            return;
+            return false;
         }
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.notice = Some(format!("Could not save the settings: {e}"));
+            return false;
         }
+        true
     }
 
     /// Shows the file's tab, opening it first if need be. Leaves the keyboard where it is; a caller
