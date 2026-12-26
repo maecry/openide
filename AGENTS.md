@@ -188,8 +188,13 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Whoever cancels a search drops its receiver; a channel that closes is its end too, `Done` may never come.
 - `Tree::row` gets no state, only `Tree::row_el(|s, node, row, el| ..)` does: a row whose text is in the state gets an empty `TreeItem` and a child that
   grows by 10 000, against the 1 of the row's own label.
-- **Do not build a `Tree` without rows** where a dialog can open over it: with a file open, debug builds then stop with `clean span own mismatch` (`keep_scan.rs`).
-- A name being typed in a tree stays in edit, uncommitted, if a command takes the keyboard and the tree leaves: `show_side` cancels it.
+- **Do not build a `Tree` without rows** where a dialog can open over it: with a file open, debug builds then stop with `clean span own mismatch`.
+  That is `keep_scan.rs:526` in Rune's paint cache, debug only, and another bug than `rollback_undo` (`app::new_diff`). Likely cause, from the source:
+  `own_key_with` always hashes an extra value for a virtual list, so its key never equals `default_own`, and `keep.rs` stops at virtual lists only when
+  `non_commit_clean || dirty_clean_ok`, not in the `clean_spans_ok` path. If the assert appears again, suspect an unchanged virtual list first.
+- A name being typed in a tree stays in edit, uncommitted, if a command takes the keyboard and the tree leaves, but is **taken** when a press or
+  a closing side bar takes the keyboard first. `Ide::drop_typed_name` drops it; a button that hides the tree needs
+  `.keyboard_focus_only().preserve_focus_on_press(true)`, or the name is taken before its command runs.
 - To keep a hidden pane and its scroll position: `.h(0.0).clip_y().inert().a11y_hidden()` on a wrapper, and `.min_h(100.0)` on the pane in it, or Rune
   warns of a list that is 0 pt tall. In a script a row of the search view has the key `<file>:<line>:<start>`.
 

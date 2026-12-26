@@ -11,6 +11,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, TextInput, Tree, TreeItem, TreeModel, file_icon,
 };
 
+use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, Side, run_command};
 use crate::search::{self, FileHits, Found, Hit, Job, Matcher, Query};
 use crate::text_pos::{Lines, Spot, Unit};
@@ -50,6 +51,8 @@ pub struct Search {
     pub ran: Option<Query>,
     pub skipped: usize,
     pub cut: bool,
+    /// It ended before it was done: `files` may not be all there is.
+    pub partial: bool,
     pub error: Option<String>,
     running: Option<(Receiver<Found>, Arc<AtomicBool>)>,
     /// Of the last run.
@@ -74,6 +77,7 @@ impl Default for Search {
             ran: None,
             skipped: 0,
             cut: false,
+            partial: false,
             error: None,
             running: None,
             matcher: None,
@@ -90,6 +94,7 @@ impl Search {
     pub fn stop(&mut self) {
         if let Some((_, cancel)) = self.running.take() {
             cancel.store(true, Ordering::Relaxed);
+            self.partial = true;
         }
     }
 
@@ -101,6 +106,7 @@ impl Search {
         self.ran = None;
         self.skipped = 0;
         self.cut = false;
+        self.partial = false;
         self.error = None;
         self.matcher = None;
     }
@@ -155,6 +161,9 @@ impl Search {
         );
         if self.cut {
             out.push_str(", more than 10 000: narrow the search");
+        }
+        if self.partial {
+            out.push_str(", stopped early");
         }
         if self.skipped > 0 {
             let skipped = many(self.skipped, "file");
@@ -242,6 +251,7 @@ impl Ide {
                 Err(TryRecvError::Empty) => return taken > 0,
                 Err(TryRecvError::Disconnected) => {
                     search.running = None;
+                    search.partial = true;
                     return true;
                 }
             }
@@ -291,14 +301,25 @@ impl Ide {
     }
 }
 
-/// A match's line without its indent, and where the match is in it. No place if the kept start of
-/// the line ends before the match does.
-fn shown<'a>(line: &'a str, hit: &Hit) -> (&'a str, Option<Range<usize>>) {
+/// A match's line as it is shown, without its indent, and where the match is in that. No place if
+/// the kept start of the line ends before the match does.
+fn shown(line: &str, hit: &Hit) -> (String, Option<Range<usize>>) {
     let indent = line.len() - line.trim_start().len();
     // The match may be in the indent.
     let from = indent.min(hit.start);
-    let place = (hit.end <= line.len()).then(|| hit.start - from..hit.end - from);
-    (&line[from..], place)
+    let line = &line[from..];
+    if line.is_empty() {
+        return ("…".to_owned(), None);
+    }
+    let (start, end) = (hit.start - from, hit.end - from);
+    let Some(found) = line.get(start..end) else {
+        return (visible(line), None);
+    };
+    let mut out = visible(&line[..start]);
+    let start = out.len();
+    out += &visible(found);
+    let place = start..out.len();
+    (out + &visible(&line[end..]), Some(place))
 }
 
 pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
@@ -391,6 +412,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
             .w_full()
     };
     let error = search.error.clone();
+    let globs = "Globs with commas between them, such as *.rs, src. For the character [ write [[].";
     let form = col()
         .w_full()
         .px(10.0)
@@ -398,8 +420,8 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         .gap(6.0)
         .child(query(&search.query))
         .child(toggles)
-        .child(include(&search.include))
-        .child(exclude(&search.exclude))
+        .child(include(&search.include).help(globs))
+        .child(exclude(&search.exclude).help(globs))
         .children(error.map(|e| line("search/error", e, k.c.danger.fg)))
         .children(
             search
@@ -418,7 +440,8 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     .name("Search results")
     .row(|node, _| match node {
         Node::File { id, count } => {
-            let (dir, name) = id.rsplit_once('/').unwrap_or(("", id));
+            let id = visible(id);
+            let (dir, name) = id.rsplit_once('/').unwrap_or(("", &id));
             TreeItem::new(format!("{name}  {dir}").trim_end())
                 .icon(file_icon(name))
                 .badge(count.to_string())
@@ -430,7 +453,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         Node::Hit { file, hit } => match s.search.files.get(file) {
             Some(file) => {
                 let (line, place) = shown(&file.lines[hit], &file.hits[hit]);
-                el.label(line).child(hit_line(line, place, k))
+                el.label(line.clone()).child(hit_line(line, place, k))
             }
             None => el,
         },
@@ -448,8 +471,8 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     pane.child(form).child(tree)
 }
 
-fn hit_line(line: &str, place: Option<Range<usize>>, k: &Kit) -> El {
-    let label = text(line.to_owned())
+fn hit_line(line: String, place: Option<Range<usize>>, k: &Kit) -> El {
+    let label = text(line)
         .key("line")
         .font(k.ty.ui)
         .color(k.c.text_base)
@@ -627,7 +650,7 @@ mod tests {
         assert!(ide.pump_search() && ide.pump_search());
         assert_eq!(ide.search.files.len(), 450);
         // The channel closed without a `Done`.
-        assert!(!ide.search.running());
+        assert!(!ide.search.running() && ide.search.partial);
     }
 
     #[test]
@@ -652,9 +675,27 @@ mod tests {
         f.run("openide.search.run");
         search(&mut f, "needle needle");
         assert_eq!(rows(&f, None), ["b.txt"]);
-        f.run("openide.search.run");
+        assert!(!f.ide.search.partial);
+
+        // One that has found something and goes on.
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        f.ide.search.clear();
+        f.ide.search.ran = Some(Query::default());
+        f.ide.search.running = Some((rx, cancel.clone()));
+        tx.send(Found::File(hits("a.txt".to_owned()))).ok();
+        assert!(f.ide.pump_search() && f.ide.search.running());
         f.run("search.action.cancel");
-        assert!(!f.ide.search.running());
+        assert!(!f.ide.search.running() && cancel.load(Ordering::Relaxed));
+        assert_eq!(rows(&f, None), ["a.txt"]);
+        assert_eq!(
+            f.ide.search.status().unwrap(),
+            "1 result in 1 file, stopped early"
+        );
+        // Stopping what has ended changes nothing.
+        search(&mut f, "needle");
+        f.run("search.action.cancel");
+        assert!(!f.ide.search.partial);
     }
 
     #[test]
@@ -692,10 +733,24 @@ mod tests {
             start,
             end,
         };
-        assert_eq!(shown("  ab", &hit(2, 4)), ("ab", Some(0..2)));
-        assert_eq!(shown("\t ab", &hit(1, 3)), (" ab", Some(0..2)));
-        assert_eq!(shown("  ab", &hit(3, 9)), ("ab", None));
-        assert_eq!(shown("  ab", &hit(400, 409)), ("ab", None));
+        for (line, hit, want, place) in [
+            ("  ab", hit(2, 4), "ab", Some(0..2)),
+            ("\t ab", hit(1, 3), " ab", Some(0..2)),
+            ("  ab", hit(3, 9), "ab", None),
+            ("  ab", hit(400, 409), "ab", None),
+            (" กab", hit(4, 6), "กab", Some(3..5)),
+            // What does not show, or changes the order, is spelled out.
+            (
+                " \u{202e}a\u{202e}b\0",
+                hit(4, 8),
+                "<U+202E>a<U+202E>b␀",
+                Some(8..17),
+            ),
+            // The match is behind what is kept of the line, which is all indent.
+            ("    ", hit(400, 409), "…", None),
+        ] {
+            assert_eq!(shown(line, &hit), (want.to_owned(), place), "{line:?}");
+        }
     }
 
     #[test]

@@ -209,7 +209,8 @@ pub fn glob_error(include: &str, exclude: &str) -> Option<String> {
     globs(include).err().or(globs(exclude).err())
 }
 
-/// The globs of a comma list; a comma inside `{}` does not split. `None` for an empty list.
+/// The globs of a comma list; a comma inside `{}` does not split. `None` for an empty list. On
+/// Windows `\` separates folders, so a literal `[` is written `[[]` there, not `\[`.
 fn globs(list: &str) -> Result<Option<Gitignore>, String> {
     // Else `src\*.rs` would ask for a file named `src*.rs`.
     let list = if cfg!(windows) {
@@ -230,7 +231,14 @@ fn globs(list: &str) -> Result<Option<Gitignore>, String> {
     let mut any = false;
     for glob in items.map(str::trim).filter(|g| !g.is_empty()) {
         any = true;
-        set.add_line(None, glob).map_err(|e| e.to_string())?;
+        let glob = match glob.strip_prefix('.') {
+            // From the folder itself, which these rules write as a leading `/`.
+            Some(rest) if rest.starts_with('/') => rest.to_owned(),
+            // Else it would be a comment.
+            _ if glob.starts_with('#') => format!("\\{glob}"),
+            _ => glob.to_owned(),
+        };
+        set.add_line(None, &glob).map_err(|e| e.to_string())?;
     }
     if !any {
         return Ok(None);
@@ -609,6 +617,25 @@ mod tests {
         job.include = r"src\*.rs".to_owned();
         let ids: Vec<_> = run(job).0.into_iter().map(|f| f.id).collect();
         assert_eq!(ids, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn globs_that_git_would_read_another_way() {
+        let files = ["#a.rs", "a[1].rs", "sub/a[1].rs"];
+        let dir = folder(&files.map(|f| (f, &b"x"[..])));
+        for (include, want) in [
+            // Git takes the first for a comment, and finds nothing for the second.
+            ("#a.rs", vec!["#a.rs"]),
+            ("./a[[]1].rs", vec!["a[1].rs"]),
+            ("a[[]1].rs", vec!["a[1].rs", "sub/a[1].rs"]),
+            #[cfg(windows)]
+            (r".\sub", vec!["sub/a[1].rs"]),
+        ] {
+            let mut job = job(dir.path(), "x");
+            job.include = include.to_owned();
+            let ids: Vec<_> = run(job).0.into_iter().map(|f| f.id).collect();
+            assert_eq!(ids, want, "{include}");
+        }
     }
 
     #[test]

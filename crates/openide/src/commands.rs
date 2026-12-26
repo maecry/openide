@@ -78,7 +78,7 @@ impl Commands {
         add(
             "workbench.action.toggleSidebarVisibility",
             "Toggle Side Bar",
-            |s| s.sidebar.toggle(),
+            Ide::toggle_side_bar,
         );
         add("workbench.view.explorer", "Show Explorer", |s| {
             s.show_side(Side::Explorer);

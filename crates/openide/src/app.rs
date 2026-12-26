@@ -359,21 +359,32 @@ impl Ide {
 
     /// Opens the side bar if need be.
     pub fn show_side(&mut self, side: Side) {
-        // A name being typed would stay open unseen: its field does not lose the keyboard in a way
-        // that ends it. Drops it, as Escape does.
-        if side != Side::Explorer
-            && let Some(id) = self.files.cancel_edit()
-        {
-            self.rename(&id, "");
+        if side != Side::Explorer {
+            self.drop_typed_name();
         }
         self.side = side;
         self.sidebar.set_open(true);
     }
 
+    pub fn toggle_side_bar(&mut self) {
+        if self.sidebar.is_open() {
+            self.drop_typed_name();
+        }
+        self.sidebar.toggle();
+    }
+
+    /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it
+    /// before the field loses the keyboard, which would create or rename the file.
+    fn drop_typed_name(&mut self) {
+        if let Some(id) = self.files.cancel_edit() {
+            self.rename(&id, "");
+        }
+    }
+
     /// For the activity bar: the button of the view that shows closes the side bar.
     pub fn press_side(&mut self, side: Side) {
         if self.side == side && self.sidebar.is_open() {
-            self.sidebar.set_open(false);
+            self.toggle_side_bar();
         } else {
             self.show_side(side);
         }
@@ -792,22 +803,30 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             .build(k)
             .key(key)
     };
+    // The keyboard stays where it is on a press: a name being typed must not be taken before the
+    // command drops it.
+    let side_button = |icon, side, key, id, title| {
+        let open = s.sidebar.is_open() && s.side == side;
+        button(icon, open, key, id, title)
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
+    };
     col()
         .w(44.0)
         .h_full()
         .py(8.0)
         .gap(6.0)
         .items_center()
-        .child(button(
+        .child(side_button(
             &icons::FILE_TREE,
-            s.sidebar.is_open() && s.side == Side::Explorer,
+            Side::Explorer,
             "activity/explorer",
             "openide.side.explorer",
             "workbench.view.explorer",
         ))
-        .child(button(
+        .child(side_button(
             &icons::MAGNIFYING_GLASS,
-            s.sidebar.is_open() && s.side == Side::Search,
+            Side::Search,
             "activity/search",
             "openide.side.search",
             "workbench.action.findInFiles",
@@ -1335,6 +1354,32 @@ mod tests {
             assert!(f.path("a.txt").exists() && !f.path("half").exists());
             assert!(f.ide.notice.is_none());
         }
+    }
+
+    #[test]
+    fn a_name_half_typed_is_dropped_when_the_side_bar_closes() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let closers: [fn(&mut Fixture); 3] = [
+            |f| f.run("workbench.action.toggleSidebarVisibility"),
+            |f| f.run("openide.side.explorer"),
+            |f| f.run("openide.side.search"),
+        ];
+        for close in closers {
+            for id in ["explorer.newFile", "renameFile"] {
+                f.ide.files.select("a.txt");
+                f.run(id);
+                f.ide.files.editor_mut().unwrap().insert("half");
+                close(&mut f);
+                assert!(f.ide.files.editing().is_none(), "{id}");
+                let rows: Vec<_> = f.ide.files.children(None).collect();
+                assert_eq!(rows, ["a.txt"], "{id}");
+                assert!(f.path("a.txt").exists() && !f.path("half").exists());
+            }
+        }
+        // Opening it drops nothing.
+        f.ide.sidebar.set_open(false);
+        f.run("workbench.action.toggleSidebarVisibility");
+        assert!(f.ide.sidebar.is_open());
     }
 
     #[test]
