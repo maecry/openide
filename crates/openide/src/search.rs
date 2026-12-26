@@ -46,6 +46,15 @@ fn bare(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
+/// Where line `n` starts for a match: after a byte order mark, which only the first can have.
+fn mark(n: usize, line: &str) -> usize {
+    if n == 0 && line.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    }
+}
+
 impl Matcher {
     /// Err: what is wrong with the expression, one line.
     pub fn new(q: &Query) -> Result<Matcher, String> {
@@ -80,12 +89,13 @@ impl Matcher {
                 let start = next;
                 next += whole.len();
                 let line = bare(whole);
-                let found = self.0.find_iter(line).filter(|m| !m.is_empty());
+                let mark = mark(n, line);
+                let found = self.0.find_iter(&line[mark..]).filter(|m| !m.is_empty());
                 found.map(move |m| {
                     let hit = Hit {
                         line: n,
-                        start: m.start(),
-                        end: m.end(),
+                        start: mark + m.start(),
+                        end: mark + m.end(),
                     };
                     (start, line, hit)
                 })
@@ -102,21 +112,25 @@ impl Matcher {
         ranges.map(|(at, _, h)| at + h.start..at + h.end).collect()
     }
 
-    /// What goes in place of `hit`. In regex mode `$1`, `${name}` and `$$` are read from `with`;
-    /// any other `$` stands for itself. A hit that `line` does not have is left as it is.
-    pub fn replacement(&self, line: &str, hit: &Hit, with: &str) -> String {
-        if !self.1 {
-            return with.to_owned();
-        }
+    /// What goes in place of `hit`, or `None` if `line` no longer has that match. `line` is the
+    /// whole line as it is now, never the shortened one of `FileHits::lines`. In regex mode `$1`,
+    /// `${name}` and `$$` are read from `with`; any other `$` stands for itself.
+    pub fn replacement(&self, line: &str, hit: &Hit, with: &str) -> Option<String> {
         let line = bare(line);
-        let found = self.0.captures_at(line, hit.start);
-        let found = found.filter(|c| c.get(0).is_some_and(|m| m.range() == (hit.start..hit.end)));
-        let Some(captures) = found else {
-            return line.get(hit.start..hit.end).unwrap_or_default().to_owned();
-        };
+        // Within the line, and in whole characters: the search below panics past the end.
+        line.get(hit.start..hit.end)?;
+        let mark = mark(hit.line, line);
+        let start = hit.start.checked_sub(mark)?;
+        let captures = self.0.captures_at(&line[mark..], start)?;
+        if captures.get(0)?.range() != (start..hit.end - mark) {
+            return None;
+        }
+        if !self.1 {
+            return Some(with.to_owned());
+        }
         let mut out = String::new();
         captures.expand(&template(with), &mut out);
-        out
+        Some(out)
     }
 }
 
@@ -169,7 +183,8 @@ pub struct Job {
 
 pub enum Found {
     File(FileHits),
-    /// Not sent when the search was cancelled.
+    /// Not sent once the search has seen its cancel; one set at the very end may come too late.
+    /// So whoever cancels drops the receiver, and a channel that closes is the end too.
     Done {
         skipped: usize,
         cut: bool,
@@ -188,9 +203,19 @@ pub fn start(job: Job, cancel: Arc<AtomicBool>, wake: Wake) -> Receiver<Found> {
     rx
 }
 
-/// The globs of a comma list; a comma inside `{}` does not split. `None` for an empty list. A glob
-/// that cannot be read matches nothing.
-fn globs(list: &str) -> Option<Gitignore> {
+/// What is wrong with the globs of a job, if something is. Such a job finds nothing.
+pub fn glob_error(include: &str, exclude: &str) -> Option<String> {
+    globs(include).err().or(globs(exclude).err())
+}
+
+/// The globs of a comma list; a comma inside `{}` does not split. `None` for an empty list.
+fn globs(list: &str) -> Result<Option<Gitignore>, String> {
+    // Else `src\*.rs` would ask for a file named `src*.rs`.
+    let list = if cfg!(windows) {
+        list.replace('\\', "/")
+    } else {
+        list.to_owned()
+    };
     let mut depth = 0usize;
     let items = list.split(|c| {
         match c {
@@ -204,9 +229,12 @@ fn globs(list: &str) -> Option<Gitignore> {
     let mut any = false;
     for glob in items.map(str::trim).filter(|g| !g.is_empty()) {
         any = true;
-        let _ = set.add_line(None, glob);
+        set.add_line(None, glob).map_err(|e| e.to_string())?;
     }
-    any.then(|| set.build().unwrap_or_else(|_| Gitignore::empty()))
+    if !any {
+        return Ok(None);
+    }
+    set.build().map(Some).map_err(|e| e.to_string())
 }
 
 /// The text of a file, unless it is too large, binary, not UTF-8 or cannot be read.
@@ -227,8 +255,10 @@ fn shown(line: &str) -> String {
 }
 
 fn search(mut job: Job, cancel: &AtomicBool, tx: &Sender<Found>, wake: &Wake) {
-    let include = globs(&job.include);
-    let exclude = globs(&job.exclude);
+    // `glob_error` says why. Going on without a glob would find what it was to leave out.
+    let (Ok(include), Ok(exclude)) = (globs(&job.include), globs(&job.exclude)) else {
+        return;
+    };
     let matches =
         |set: &Gitignore, path: &Path| set.matched_path_or_any_parents(path, false).is_ignore();
     let mut skipped = 0;
@@ -276,6 +306,8 @@ fn search(mut job: Job, cancel: &AtomicBool, tx: &Sender<Found>, wake: &Wake) {
         };
         let mut hits = Vec::new();
         let mut lines = Vec::new();
+        // shortcut: a cancel waits for the file to end, and a slow expression on one line of
+        // several MB can take long; search such lines in pieces if that shows.
         for (_, line, hit) in job.matcher.scan(text) {
             if hits.len() == left {
                 cut = true;
@@ -302,6 +334,9 @@ fn search(mut job: Job, cancel: &AtomicBool, tx: &Sender<Found>, wake: &Wake) {
         if cut {
             break;
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
     }
     let _ = tx.send(Found::Done { skipped, cut });
 }
@@ -348,6 +383,8 @@ mod tests {
             (query("a.b"), "axb a.b", vec![4..7]),
             (regex("b$"), "ab\r\nb", vec![1..2, 4..5]),
             (query(""), "ab", vec![]),
+            (query("É"), "é É", vec![0..2, 3..5]),
+            (word("né"), "né nés ané", vec![0..3]),
         ] {
             assert_eq!(matcher(q.clone()).ranges(text), want, "{q:?} in {text:?}");
         }
@@ -386,19 +423,65 @@ mod tests {
             ("$x $", "$x $"),
             ("$0;", "n=1;"),
         ] {
-            assert_eq!(m.replacement("n=1", &hit, with), want, "{with}");
+            let got = m.replacement("n=1", &hit, with);
+            assert_eq!(got.as_deref(), Some(want), "{with}");
         }
         let named = matcher(Query {
             regex: true,
             ..query("(?<k>a)$")
         });
         let hit = named.hits("a\r\n")[0].clone();
-        assert_eq!(named.replacement("a\r", &hit, "${k}${k}"), "aa");
-        // A hit the line no longer has is left as it is.
-        assert_eq!(named.replacement("b", &hit, "z"), "b");
+        assert_eq!(named.replacement("a\r", &hit, "${k}${k}").unwrap(), "aa");
         let plain = matcher(query("n=1"));
         let hit = plain.hits("n=1")[0].clone();
-        assert_eq!(plain.replacement("n=1", &hit, "$1"), "$1");
+        assert_eq!(plain.replacement("N=1", &hit, "$1").unwrap(), "$1");
+        // Far into a long line.
+        let long = format!("{}n=1", "ก".repeat(200));
+        let hit = m.hits(&long).pop().unwrap();
+        assert!(hit.end > SHOWN);
+        assert_eq!(m.replacement(&long, &hit, "$2").unwrap(), "1");
+    }
+
+    #[test]
+    fn a_hit_the_line_no_longer_has_gets_no_replacement() {
+        let at = |start, end| Hit {
+            line: 0,
+            start,
+            end,
+        };
+        let regex = Query {
+            regex: true,
+            ..query("[ab]b")
+        };
+        for q in [query("ab"), regex] {
+            let m = matcher(q);
+            assert!(m.replacement("xab", &at(1, 3), "z").is_some());
+            for (line, hit) in [
+                ("b", at(4, 5)),
+                ("xa", at(1, 3)),
+                ("", at(0, 2)),
+                ("xcb", at(1, 3)),
+                ("xab", at(0, 2)),
+                ("xab", at(1, 2)),
+                // Inside a character.
+                ("กab", at(1, 3)),
+            ] {
+                assert_eq!(m.replacement(line, &hit, "z"), None, "{line} {hit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_no_part_of_the_first_line() {
+        let m = matcher(Query {
+            regex: true,
+            ..query("^ab")
+        });
+        let text = "\u{feff}ab\nab";
+        assert_eq!(m.ranges(text), [3..5, 6..8]);
+        let hit = &m.hits(text)[0];
+        assert_eq!((hit.start, hit.end), (3, 5));
+        assert_eq!(m.replacement("\u{feff}ab", hit, "z").unwrap(), "z");
     }
 
     fn folder(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -487,6 +570,44 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let rx = start(job(dir.path(), "x"), cancel, Arc::new(|| {}));
         assert!(rx.iter().next().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_search_goes_silent() {
+        // The wake that comes with the first file cancels: during the walk, and at its end.
+        for names in [vec!["a", "b"], vec!["a"]] {
+            let files: Vec<_> = names.iter().map(|n| (*n, &b"x"[..])).collect();
+            let dir = folder(&files);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let set = cancel.clone();
+            let wake: Wake = Arc::new(move || set.store(true, Ordering::Relaxed));
+            let found: Vec<_> = start(job(dir.path(), "x"), cancel, wake).iter().collect();
+            assert!(matches!(&found[..], [Found::File(f)] if f.id == "a"));
+        }
+    }
+
+    #[test]
+    fn bad_globs_are_said_and_search_nothing() {
+        assert_eq!(glob_error("*.{rs,toml}, src", ""), None);
+        for (include, exclude) in [("a{", ""), ("", "a{, secrets"), ("", "[z-a]")] {
+            let err = glob_error(include, exclude).unwrap();
+            assert!(!err.is_empty() && !err.contains('\n'), "{err:?}");
+        }
+        // It must not search what the user meant to leave out.
+        let dir = folder(&[("secrets/a", b"x")]);
+        let mut job = job(dir.path(), "x");
+        job.exclude = "a{, secrets".to_owned();
+        assert!(run(job).0.is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_glob_takes_both_separators() {
+        let dir = folder(&[("src/a.rs", b"x"), ("b.rs", b"x")]);
+        let mut job = job(dir.path(), "x");
+        job.include = r"src\*.rs".to_owned();
+        let ids: Vec<_> = run(job).0.into_iter().map(|f| f.id).collect();
+        assert_eq!(ids, ["src/a.rs"]);
     }
 
     #[test]

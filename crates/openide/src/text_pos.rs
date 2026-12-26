@@ -144,6 +144,14 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_text_has_one_empty_line() {
+        let lines = Lines::new("");
+        assert_eq!(lines.offset(at(0, 3), Unit::Bytes), 0);
+        assert_eq!(lines.offset(at(2, 0), Unit::Bytes), 0);
+        assert_eq!(lines.spot(5, Unit::Utf16), at(0, 0));
+    }
+
+    #[test]
     fn apply_keeps_each_lines_ending() {
         let b = change(at(1, 0), at(1, 1), "x\ny");
         assert_eq!(
