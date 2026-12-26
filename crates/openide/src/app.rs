@@ -8,8 +8,7 @@ use std::sync::{Arc, OnceLock};
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
-    CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx, Waker, col, el,
-    row,
+    CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, Tx, Waker, col, el, row,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -20,7 +19,7 @@ use crate::agent_panel::{self, AgentPanel};
 use crate::bulk::{BUSY, Bulk};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, Opened};
-use crate::find;
+use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
@@ -59,8 +58,8 @@ pub struct Ide {
     pub tab_drag: TabDragState,
     /// Where the explorer's context menu is open.
     pub menu: Option<PointerPress>,
-    /// The text searched for, while the find bar is open.
-    pub find: Option<TextEdit>,
+    /// The find bar, while it is open.
+    pub find: Option<Find>,
     pub search: Search,
     pub bulk: Bulk,
     /// Whether `Effect::ShowMatch` scrolls to the selection, also without the find bar.
@@ -1340,7 +1339,7 @@ mod tests {
         f.ide.docs[0].text = rune::TextEdit::new("Ab ab xx AB");
         f.ide.docs[0].text.set_caret(1);
         f.run("actions.find");
-        f.ide.find.as_mut().unwrap().insert("ab");
+        f.ide.find.as_mut().unwrap().query.insert("ab");
         f.ide.find_first();
         let mut seen = vec![f.ide.docs[0].text.anchor];
         for id in [

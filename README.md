@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree, tabs, an editor with find, search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+**What works today:** a file tree, tabs, an editor with find and replace, search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -12,7 +12,8 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | --- | --- |
 | Ctrl+K | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
 | Ctrl+P, Ctrl+Shift+P, Ctrl+G | Go to file, show all commands, go to line |
-| Ctrl+F, F3, Shift+F3 | Find, next, previous |
+| Ctrl+F, F3, Shift+F3 | Find, next, previous. The buttons in the bar: match case, whole word, regular expression |
+| Ctrl+H | Find with the Replace field: Enter replaces the match and goes to the next, Replace All changes the whole file as one undo step and does not save it |
 | Ctrl+Shift+F | Search in all files of the folder: Enter searches, a click on a result opens it |
 | Ctrl+Shift+H | The same with the Replace field: replace one result, all in a file, or all that was found |
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
@@ -31,13 +32,14 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, replace in the find bar, split editors, untitled files and Save As. macOS and Linux are untested.
+**Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, split editors, untitled files and Save As. macOS and Linux are untested.
 
 **Known limits:**
 
 - Files must be UTF-8 text of at most 5 MB.
 - A search shows the first 10,000 results and only finds matches within one line. It skips what `.gitignore` names, binary files, files over 5 MB and files that are not UTF-8.
-- Replace All asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
+- Find in the open file also finds matches within one line only.
+- Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
 - On Windows a file changed by Replace takes the access rights of its folder, and is no longer the same file as its hard links.
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - Follow mode shows nothing while the editor has the keyboard or the tab in front has unsaved changes.

@@ -143,6 +143,22 @@ impl Commands {
             |s| s.find_step(false),
         );
         add("closeFindWidget", "Close Find", Ide::close_find);
+        add(
+            "editor.action.startFindReplaceAction",
+            "Replace",
+            Ide::open_replace,
+        );
+        add("editor.action.replaceOne", "", Ide::replace_one);
+        add("editor.action.replaceAll", "", Ide::replace_in_doc);
+        add("toggleFindCaseSensitive", "", |s| {
+            s.set_find_option(|o| o.case ^= true)
+        });
+        add("toggleFindWholeWord", "", |s| {
+            s.set_find_option(|o| o.word ^= true)
+        });
+        add("toggleFindRegex", "", |s| {
+            s.set_find_option(|o| o.regex ^= true)
+        });
         add("explorer.newFile", "New File", Ide::new_file);
         add("renameFile", "Rename", Ide::start_rename);
         add("deleteFile", "Delete", Ide::ask_delete);
@@ -253,6 +269,7 @@ impl Commands {
         c.bind("mod+shift+p", "workbench.action.showCommands");
         c.bind("mod+g", "workbench.action.gotoLine");
         c.bind("mod+f", "actions.find");
+        c.bind("mod+h", "editor.action.startFindReplaceAction");
         c.bind("mod+k", "openide.inlineEdit.start");
         c.bind("mod+,", "workbench.action.openSettings");
         c.bind("f3", "editor.action.nextMatchFindAction");

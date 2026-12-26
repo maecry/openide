@@ -23,7 +23,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         pane = pane.child(notice_bar(notice, k));
     }
     let mut marks = Vec::new();
-    if let Some((bar, found)) = find::view(s, k) {
+    if let Some((bar, found)) = find::view(s, strip_width, k) {
         pane = pane.child(bar);
         marks = found;
     }

@@ -64,7 +64,7 @@ struct Written {
 }
 
 /// Why a file was left as it was.
-enum Left {
+pub enum Left {
     Changed,
     Failed(String),
 }
@@ -177,7 +177,7 @@ pub fn write_whole(path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> 
 }
 
 /// The text with the changes made, how many those are, and how many were passed over.
-fn change(text: &str, edit: &FileEdit) -> Result<(String, usize, usize), Left> {
+pub fn change(text: &str, edit: &FileEdit) -> Result<(String, usize, usize), Left> {
     let made: Vec<Change>;
     let changes = match &edit.matcher {
         None => &edit.changes,

@@ -110,7 +110,8 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
     .on_edit(|s: &mut Ide| &mut s.code).on_change(|s: &mut Ide, _| s.dirty = true).build(k)
 // .text_highlights([k.find_highlight(range, current).key("editor/match")]): tx.scroll_center_unless_visible_in("editor/body", "editor/match")
 // scrolls to one without the focus. .reveal_caret_on_focus(true) scrolls to the caret; off by default.
-// FindBar draws the query field, count and buttons; rune_kit::search::Fold::default().find(text, query) gives the byte ranges.
+// FindBar draws the query field, count and buttons, `.option(el)` adds toggles. Matches come from `search::Matcher`, as in the Search view.
+// It does not wrap: without room its field shrinks to nothing, cannot take the focus, and typing goes on into the editor (`find::NARROW`).
 // Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
 // In OpenIDE start with `app::new_diff(get, get_mut)`, never `DiffView::new`: a debug build stops in Rune (`cache_commit.rs:273`) if a
@@ -143,6 +144,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   `<key>-trigger`, its rows `<key>-option-<id>` (`Select::options` with `SelectOption::new(id, label)`).
 - Box at an element: `Popover::new(key).anchor_key("editor/top").width(w).open(true).close_on_escape(true).on_close_tx(..).child(..).build_overlay(k, &mut layer)`
   (`inline_edit.rs`). Its scrim blocks the rest of the window; a press on it closes, like Escape. It shrinks to a narrow `.boundary(key)`.
+- Escape in a `TextInput` only takes its focus away, and an `on_key` of an element around it does not see that key: use `TextInput::on_key`.
 - Enter does **not** press a focused button, only Space does. Add `.press_on_return()` to the built button. A held Enter then presses nothing.
 - Give a form that replaces another its own `.key(..)`, or Rune takes the fields of one for those of the other ("unkeyed sibling shift").
 - Secrets: `SecretInput` in state (no `Clone`, wiped on drop, `take_secret()` moves it out), drawn with

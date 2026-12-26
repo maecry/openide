@@ -392,6 +392,36 @@ fn shown(line: &str, hit: &Hit) -> (String, Option<Range<usize>>) {
     (out + &visible(&line[end..]), Some(place))
 }
 
+fn toggle(
+    k: &Kit,
+    key: &'static str,
+    sign: &'static str,
+    label: &'static str,
+    on: bool,
+    id: &'static str,
+) -> El {
+    Button::new(sign)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .pressed(on)
+        .help(label)
+        .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+        .build(k)
+        .preserve_focus_on_press(true)
+        .label(label)
+        .key(key)
+}
+
+/// The buttons for case, whole word and regular expression, given the key and the command of each.
+pub fn option_toggles(o: &Query, ids: [(&'static str, &'static str); 3], k: &Kit) -> [El; 3] {
+    let [case, word, regex] = ids;
+    [
+        toggle(k, case.0, "Aa", "Match Case", o.case, case.1),
+        toggle(k, word.0, "ab", "Whole Word", o.word, word.1),
+        toggle(k, regex.0, ".*", "Regular Expression", o.regex, regex.1),
+    ]
+}
+
 pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     let title = text("Search")
         .font(k.ty.small_medium)
@@ -415,18 +445,6 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
                 .key(key)
         }
     };
-    let toggle = |key, sign: &'static str, label: &'static str, on, id: &'static str| {
-        Button::new(sign)
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .pressed(on)
-            .help(label)
-            .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
-            .build(k)
-            .preserve_focus_on_press(true)
-            .label(label)
-            .key(key)
-    };
     let (key, label, id) = if search.running() {
         ("search/stop", "Stop", "search.action.cancel")
     } else {
@@ -438,34 +456,19 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         .build(k)
         .preserve_focus_on_press(true)
         .key(key);
-    let options = &search.options;
+    let options = [
+        ("search/case", "toggleSearchCaseSensitive"),
+        ("search/word", "toggleSearchWholeWord"),
+        ("search/regex", "toggleSearchRegex"),
+    ];
     let toggles = row()
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(toggle(
-            "search/case",
-            "Aa",
-            "Match Case",
-            options.case,
-            "toggleSearchCaseSensitive",
-        ))
-        .child(toggle(
-            "search/word",
-            "ab",
-            "Whole Word",
-            options.word,
-            "toggleSearchWholeWord",
-        ))
-        .child(toggle(
-            "search/regex",
-            ".*",
-            "Regular Expression",
-            options.regex,
-            "toggleSearchRegex",
-        ))
+        .children(option_toggles(&search.options, options, k))
         .child(row().grow(1.0))
         .child(toggle(
+            k,
             "search/toggle-replace",
             "Replace",
             "Show the Replace field",
