@@ -39,6 +39,8 @@ const WRITES: usize = 1024;
 const OSC_MAX: usize = 4096;
 /// Accents and the like kept on one character.
 const MARKS: usize = 32;
+/// The widest and the tallest screen.
+const MAX_SIDE: u16 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Color {
@@ -238,7 +240,10 @@ impl Output {
 
 /// Takes out what the screen model would store without a limit: long OSC strings, links (which are
 /// not used here), and marks beyond `MARKS` on a character. Marks count only right after their
-/// character: once the cursor may have moved, they could pile up on any cell.
+/// character, with nothing but colours between: once the cursor may have moved, they could pile up
+/// on any cell. Without line wrapping, a wide character gets only what the one before it left.
+///
+/// And what would hold the screen for long: sequences that repeat something far too often.
 ///
 /// It follows the parser, which knows only the two-byte forms of the OSC introducer and terminator:
 /// treating the one-character forms alike would eat plain text.
@@ -247,6 +252,8 @@ struct Filter {
     /// The start of a character.
     partial: Vec<u8>,
     marks_left: usize,
+    /// `marks_left` for after a change of colour.
+    marks_held: usize,
     /// The parser's last character is a mark, which a program can have repeated.
     after_mark: bool,
     /// Wide characters may not be drawn for want of room, so that marks go to the one before.
@@ -259,9 +266,11 @@ enum State {
     Text,
     Escape,
     /// Until a byte from `end` to `~`. `seven`: there is a 7 in it, as in the mode for wrapping.
+    /// `number` is the last one, or an earlier one above `MAX_SIDE`.
     Sequence {
         end: u8,
         seven: bool,
+        number: u32,
     },
     Osc {
         len: usize,
@@ -281,6 +290,7 @@ impl Default for Filter {
             state: State::Text,
             partial: Vec::new(),
             marks_left: 0,
+            marks_held: 0,
             after_mark: false,
             no_wrap: false,
             probe: Term::new(config, &Size { cols: 4, rows: 1 }, VoidListener),
@@ -308,13 +318,20 @@ impl Filter {
             self.printed(1);
             return Some(byte);
         }
-        self.marks_left = 0;
+        let marks = std::mem::take(&mut self.marks_left);
+        if byte == 0x1b {
+            self.marks_held = marks;
+        } else if byte.is_ascii_control() {
+            // Some move the cursor, inside a sequence too.
+            self.marks_held = 0;
+        }
         self.state = match (&self.state, byte) {
             (_, 0x1b) => State::Escape,
             (_, 0x18 | 0x1a) | (State::Osc { .. }, 0x07) => State::Text,
             (State::Escape, b'[') => State::Sequence {
                 end: b'@',
                 seven: false,
+                number: 0,
             },
             (State::Escape, b']') => State::Osc {
                 len: 0,
@@ -324,18 +341,39 @@ impl Filter {
             (State::Escape, b' '..=b'/') => State::Sequence {
                 end: b'0',
                 seven: false,
+                number: 0,
             },
             (State::Escape, b'0'..=b'~') => State::Text,
-            (&State::Sequence { end, seven }, b' '..=b'~') if byte >= end => {
-                self.no_wrap |= seven && byte == b'l';
+            (&State::Sequence { end, seven, number }, b' '..=b'~') if byte >= end => {
                 self.state = State::Text;
-                // Repeating a mark becomes a sequence that means nothing.
-                let repeat = end == b'@' && byte == b'b' && self.after_mark;
-                return Some(if repeat { b'y' } else { byte });
+                if end == b'@' {
+                    self.no_wrap |= seven && byte == b'l';
+                    if byte == b'm' {
+                        self.marks_left = self.marks_held;
+                    }
+                    let out_of_hand = match byte {
+                        b'b' => self.after_mark || number > MAX_SIDE.into(),
+                        // Tabs back: without tab stops the model looks through the row each time.
+                        b'Z' => number > u32::from(MAX_SIDE) / 8,
+                        _ => false,
+                    };
+                    if out_of_hand {
+                        // A sequence that means nothing.
+                        return Some(b'y');
+                    }
+                }
+                return Some(byte);
             }
-            (&State::Sequence { end, seven }, _) => State::Sequence {
+            (&State::Sequence { end, seven, number }, _) => State::Sequence {
                 end,
                 seven: seven || byte == b'7',
+                number: match byte {
+                    b'0'..=b'9' => number
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(byte - b'0')),
+                    b';' | b':' if number <= MAX_SIDE.into() => 0,
+                    _ => number,
+                },
             },
             // The parser skips these, but they would hide an 8 from here.
             (State::Osc { .. }, 0..b' ') => return None,
@@ -456,7 +494,7 @@ fn config() -> Config {
 
 /// The screen model needs two columns for a wide character.
 fn usable(cols: u16, rows: u16) -> (u16, u16) {
-    (cols.clamp(2, 1000), rows.clamp(1, 1000))
+    (cols.clamp(2, MAX_SIDE), rows.clamp(1, MAX_SIDE))
 }
 
 impl Terminal {
@@ -670,24 +708,27 @@ impl Terminal {
             .contains(TermMode::BRACKETED_PASTE)
     }
 
-    /// Whether the shell runs a program, which may be the one that reads.
-    // shortcut: one in the background, or with a window of its own, counts too: a paste goes unasked
-    // then if the mode is on. Ask the console which process reads if that must be exact.
+    /// Whether the shell, or a shell in it, runs a program, which may be the one that reads.
+    // shortcut: a program in the background or with a window of its own counts too, as does a shell
+    // that is not in `SHELLS`: a paste goes unasked then if the mode is on. Ask the console which
+    // process reads if that must be exact.
     pub fn has_child(&self) -> bool {
-        let (Some(pid), Ok(mut system)) = (self.pid().map(Pid::from_u32), System::new()) else {
+        let (Some(pid), Ok(mut system)) = (self.pid(), System::new()) else {
             return false;
         };
         let kind = ProcessRefreshKind::nothing();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        let Some(shell) = system.process(pid) else {
-            return false;
-        };
-        system.processes().values().any(|p| {
-            // An older one is the child of a process that had the same id.
-            p.parent() == Some(pid)
-                && p.start_time() >= shell.start_time()
-                && !p.name().eq_ignore_ascii_case("conhost.exe")
-        })
+        let all: Vec<_> = system
+            .processes()
+            .values()
+            .map(|p| Process {
+                pid: p.pid().as_u32(),
+                parent: p.parent().map(Pid::as_u32),
+                started: p.start_time(),
+                name: p.name().to_string_lossy().to_lowercase(),
+            })
+            .collect();
+        runs_program(pid, &all)
     }
 
     /// Starts a selection at a cell: by characters, or by words or lines for 2 or 3 clicks.
@@ -755,6 +796,53 @@ impl Drop for Terminal {
         }
         self.killer.kill().ok();
     }
+}
+
+struct Process {
+    pid: u32,
+    parent: Option<u32>,
+    started: u64,
+    /// In lower case.
+    name: String,
+}
+
+/// Those that read commands, and what Windows runs beside them.
+const SHELLS: [&str; 12] = [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "nu",
+    "wsl",
+    "wslhost",
+    "conhost",
+    "openconsole",
+];
+
+/// Whether there is anything but shells below `shell`.
+fn runs_program(shell: u32, all: &[Process]) -> bool {
+    let mut shells: Vec<_> = all.iter().filter(|p| p.pid == shell).collect();
+    let mut next = 0;
+    while let Some(&shell) = shells.get(next) {
+        next += 1;
+        for p in all {
+            // An older one is the child of a process that had the same id.
+            if p.parent != Some(shell.pid) || p.started < shell.started {
+                continue;
+            }
+            if !SHELLS.contains(&p.name.trim_end_matches(".exe")) {
+                return true;
+            }
+            // Ids that were used again could lead in a circle.
+            if !shells.iter().any(|s| s.pid == p.pid) {
+                shells.push(p);
+            }
+        }
+    }
+    false
 }
 
 /// A program started by one that ignores Ctrl+C ignores it too, and so on down: if OpenIDE was
@@ -1391,6 +1479,73 @@ mod tests {
                 assert!(marks <= MARKS, "{marks} from {attack:.30?}");
             }
         }
+    }
+
+    #[test]
+    fn shells_in_shells_are_looked_through() {
+        let all = |list: &[(u32, u32, u64, &str)]| -> Vec<Process> {
+            let process = |&(pid, parent, started, name): &(u32, u32, u64, &str)| Process {
+                pid,
+                parent: Some(parent),
+                started,
+                name: name.into(),
+            };
+            list.iter().map(process).collect()
+        };
+        let mut list = vec![
+            (1, 9, 5, "cmd.exe"),
+            (2, 1, 5, "conhost.exe"),
+            (3, 1, 6, "pwsh.exe"),
+            (4, 3, 7, "bash"),
+            // Not below: another one's, and an older one.
+            (5, 9, 8, "node.exe"),
+            (6, 3, 2, "node.exe"),
+        ];
+        assert!(!runs_program(1, &all(&list)));
+        assert!(!runs_program(77, &all(&list)));
+        list.push((7, 4, 8, "node.exe"));
+        assert!(runs_program(1, &all(&list)));
+        // A circle ends.
+        assert!(!runs_program(1, &all(&[(1, 2, 5, "sh"), (2, 1, 5, "sh")])));
+    }
+
+    #[test]
+    fn huge_counts_do_not_hold_the_screen() {
+        for (attack, shown) in [
+            ("\x1b[65535b", "x"),
+            ("\x1b[00065535;1b", "x"),
+            // The parser acts on the control character and reads on.
+            ("\x1b[65\x00535b", "x"),
+            // Back to a tab stop, of which there are none.
+            ("\x1b[3g\x1b[65535Z", "x"),
+        ] {
+            let mut term = feed(80, 24, b"");
+            let start = Instant::now();
+            Output::default().apply(&mut term, format!("x{}", attack.repeat(1000)).as_bytes());
+            assert!(start.elapsed().as_millis() < 900, "{attack:?}");
+            assert_eq!(text(&read_screen(&term).rows[0]).trim_end(), shown);
+        }
+        let row = |bytes: &[u8]| text(&read_screen(&feed(80, 24, bytes)).rows[0]);
+        assert_eq!(row(b"x\x1b[20by").trim_end(), "x".repeat(21) + "y");
+        assert_eq!(row(b"x\x1b[79b"), "x".repeat(80));
+        // A tab back, and other sequences with large numbers.
+        assert_eq!(row(b"\x1b[20Gab\x1b[2Zc\x1b[99999Gd").trim_end().len(), 80);
+    }
+
+    #[test]
+    fn a_colour_change_keeps_the_mark() {
+        let row = |bytes: &str| {
+            let row = text(&read_screen(&feed(80, 24, bytes.as_bytes())).rows[0]);
+            row.trim_end().to_owned()
+        };
+        assert_eq!(row("\u{2764}\x1b[1;31m\u{fe0f}"), "\u{2764}\u{fe0f}");
+        // Not once the cursor has moved, even from inside such a sequence.
+        for moves in ["\x1b[2G", "\x1b[1\x08m", "\x1b\x08[m"] {
+            assert_eq!(row(&format!("ab{moves}\u{301}")), "ab", "{moves:?}");
+        }
+        // And it is no new count.
+        let many = "\x1b[m\u{301}".repeat(100);
+        assert_eq!(row(&format!("e{many}")).chars().count(), 1 + MARKS);
     }
 
     #[test]

@@ -790,6 +790,38 @@ mod tests {
         assert!(ide.terminals[0].asked_paste.is_none());
     }
 
+    #[test]
+    fn a_shell_in_the_shell_is_no_program() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mode.txt"), "\x1b[?2004h").unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        start(&mut ide, dir.path());
+        let id = ide.terminals[0].id;
+        let [nest, print, wait]: [&[u8]; 3] = if cfg!(windows) {
+            [
+                b"cmd /k prompt nested$G\r",
+                b"type mode.txt\r",
+                b"ping -n 60 127.0.0.1\r",
+            ]
+        } else {
+            [b"PS1='nested>' sh\r", b"cat mode.txt\r", b"sleep 60\r"]
+        };
+        ide.terminals[0].write(nest);
+        wait_for(|| {
+            let rows = ide.terminals[0].screen().rows;
+            let line = |r: &Vec<Run>| r.iter().map(|r| r.text.as_str()).collect::<String>();
+            rows.iter().any(|r| line(r).starts_with("nested>"))
+        });
+        ide.terminals[0].write(print);
+        wait_for(|| ide.terminals[0].bracketed_paste());
+        wait_for(|| !ide.terminals[0].has_child());
+        ide.pasted(id, "echo a\necho b\n");
+        assert!(ide.terminals[0].asked_paste.is_some());
+        ide.answer_paste(false);
+        ide.terminals[0].write(wait);
+        wait_for(|| ide.terminals[0].has_child());
+    }
+
     fn wait_for(mut done: impl FnMut() -> bool) {
         let start = std::time::Instant::now();
         while !done() {
