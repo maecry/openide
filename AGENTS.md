@@ -28,8 +28,9 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
  {"t":1.4,"type":"drag","key":"t-a.rs","to":"t-c.rs","dur":0.4}, {"t":2.0,"type":"secondary-click","key":"a.txt"},
  {"t":2.2,"type":"click","key":"t-b.rs","button":"middle"}, {"t":2.4,"close_request":true}]
 ```
-`"cmd":true` is Ctrl on Windows. `type` goes to the focused field, so tap or `focus_key` first. `file-dialog` answers a dialog that is
+`"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first. `file-dialog` answers a dialog that is
 already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
+In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
 Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
 
 ## App, state, background threads
@@ -49,6 +50,11 @@ App::new(AppSpec {
 }).on_key_capture(on_key).on_close_request(|s: &mut Ide, _tx| CloseResponse::Defer).run(); // or CloseResponse::Close
 ```
 - `init`, `view`, `setup`, `poll` are plain `fn`s: no captures. `App::init(closure)` can capture (not verified).
+- **In OpenIDE this is wired once.** A part with a thread takes `ide.wake_handle()` (`Arc<dyn Fn() + Send + Sync>`, usable before the
+  window exists, does nothing in tests), keeps its `Receiver` in `Ide`, and adds a pump (`fn(&mut Ide) -> bool`, true if state changed) to `app::poll`.
+  Changes on disk: `Ide::files_changed` (`watch.rs`) gets each debounced batch of paths. After agent edits call `reload_clean_docs()`.
+- `poll` also runs after every handler, before the view, and there runs the `Effect`s a handler without `Tx` left. Leave them on purpose
+  where a component moves the focus after your callback (the tree does after `on_rename`).
 - Thread to UI: `sender.send(msg)`, then `waker()`. `poll` drains the channel and returns true if state changed.
   `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
 - Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
@@ -71,6 +77,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - Capture runs before the focused field and before a dialog's Escape. `mod` is Ctrl on Windows.
 - `App::keymap(Keymap::new().bind("mod+k mod+o", id))` with `El::on_action_id(id, |s, tx| true)` also handles two-step chords, but
   **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
+- When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
 
 ## Components (`.build(k)` returns an `El`; `.key(..)` as noted)
@@ -81,7 +88,8 @@ Tree::new(|s: &Ide| &s.files, |s: &mut Ide| &mut s.files, FileNode::label).name(
     .on_open(|s: &mut Ide, id, tx| ..).open_on_click(true).on_menu(|s: &mut Ide, id, at: PointerPress, _| s.menu = Some((id.to_owned(), at)))
     .on_toggle(|s: &mut Ide, id, open, _| ..)               // lazy folders: add them with insert_branch(parent, id, node), children with insert
     .on_rename(|s: &mut Ide, id, new_name, _| ..)          // started by s.files.begin_edit_stem(&id, name)
-    .build(s, k).grow(1.0).min_h(0.0)
+    .build(s, k).grow(1.0).min_h(0.0)                       // .on_background_menu for the empty space below the rows
+// TreeModel has no remove: build a new model and copy what stays (`explorer::refresh`). That drops an inline edit in progress.
 // Tabs. State: tab_drag: TabDragState::new(). Tab key: "t-<id>", also what the strip measures by: do not re-key. Middle click closes.
 TabStrip::new("tabs", TabOrientation::Horizontal).tabs(s.tabs.iter().map(|t| TabItem::new(t.id.as_str(), t.name.as_str())))
     .active(s.active.as_deref()).viewport_width(cx.layout_size("tabs").map(|z| z[0])).drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
@@ -94,6 +102,9 @@ TabStrip::new("tabs", TabOrientation::Horizontal).tabs(s.tabs.iter().map(|t| Tab
 CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scroll_bar(true)
     .height(cx.layout_size("editor/pane").map_or(400.0, |z| z[1]))   // without a height it is only as tall as its text
     .on_edit(|s: &mut Ide| &mut s.code).on_change(|s: &mut Ide, _| s.dirty = true).build(k)
+// .text_highlights([k.find_highlight(range, current).key("editor/match")]): tx.scroll_center_unless_visible_in("editor/body", "editor/match")
+// scrolls to one without the focus. .reveal_caret_on_focus(true) scrolls to the caret; off by default.
+// FindBar draws the query field, count and buttons; rune_kit::search::Fold::default().find(text, query) gives the byte ranges.
 // Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
 Markdown::new(text).key("agent/message-0").build(k)
@@ -110,6 +121,8 @@ Dialog::new("dialog/unsaved", "Save changes?").description("..").fit().open(s.as
 let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at))
     .item(MenuItem::new("Rename").on_select_tx(|s: &mut Ide, tx: &mut Tx| ..)).on_close(|s: &mut Ide| s.menu = None).build(k, &mut layer);
 ```
+- Field with a list under it: `PopupList::new(key, anchor).header(input).items(..).active(Some(i)).on_choose(..).build(k, &mut layer)` leaves the
+  keys to the field: `rune_kit::list_nav::NavPolicy::search_list(false).decode(ev, 10)` in the input's `on_key_preview` (`quick_open.rs`).
 - Use `Dialog` for every question. `rune::MessageDialog` **cannot be answered from a script**: headless it returns `Unsupported` at once.
 
 ## System services
@@ -117,7 +130,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Keys: `let c = rune::credentials::Credentials::system();` `c.write_account("openide", id, bytes)?`, `c.read_account("openide", id)?` gives
   `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
   Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process. A 3000-byte secret fails (`Invalid`).
-- Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`. Headless it deletes nothing; whether the callback runs there is not established. Real deletion: not verified.
+- Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`; use native separators. Checked in a real window. Headless **and
+  under `--window-script`** nothing is deleted and the callback never runs.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.
