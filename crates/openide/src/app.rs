@@ -4,12 +4,13 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
     ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, KeyEvent,
-    PointerPress, Tx, Waker, col, el, row,
+    PointerPress, Tx, WakeKey, Waker, col, el, row,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -39,11 +40,13 @@ const MAX_TABS: usize = 100;
 /// And how many bytes, for the same reason: this takes well below a second on a local disk.
 const MAX_TAB_BYTES: u64 = 20 * 1024 * 1024;
 
+const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
+
 /// Makes the window poll. Call it after sending something from another thread.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Ide {
-    cfg_path: PathBuf,
+    pub cfg_path: PathBuf,
     /// Why the settings file could not be read. While set, nothing is saved over it.
     pub cfg_error: Option<String>,
     pub cfg: Config,
@@ -615,14 +618,41 @@ impl Ide {
             self.notice = Some(BUSY.to_owned());
             return;
         }
-        let tidied = self.tidied(i);
+        self.notice = None;
+        self.write_text(i, true);
+    }
+
+    /// Writes document `i` whatever is on the disk. `notice` changes only to say that it failed,
+    /// and goes if it said that before.
+    pub fn write_text(&mut self, i: usize, tidy: bool) {
+        let (focus, anchor) = match tidy {
+            true => (self.tidied(i), self.tidied_at(i, self.docs[i].text.anchor)),
+            false => (None, None),
+        };
         let doc = &mut self.docs[i];
-        let saved = doc.save(tidied);
-        self.notice =
-            (saved.as_ref().err()).map(|e| format!("Could not save {}: {e}", name(&doc.path)));
-        if saved.is_ok() {
-            self.learn_saved(i);
+        let file = name(&doc.path);
+        let failed = format!("Could not save {file}: ");
+        if let Err(e) = doc.save(focus) {
+            doc.edited = None;
+            self.notice = Some(failed + &e.to_string());
+            return;
         }
+        if let Some((_, anchor)) = anchor {
+            doc.text.set_selection(anchor, doc.text.focus);
+        }
+        self.learn_saved(i);
+        // Unless it may be about another file of that name.
+        let another = |d: &Doc| d.dirty() && name(&d.path) == file;
+        if self.notice.as_ref().is_some_and(|n| n.starts_with(&failed))
+            && !self.docs.iter().any(another)
+        {
+            self.notice = None;
+        }
+    }
+
+    /// What is due at `now`. Whether the state changed, and when to call this again.
+    pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        self.auto_save(now)
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -631,6 +661,10 @@ impl Ide {
         let doc = &self.docs[i];
         if self.is_inside(&doc.path) {
             self.follow.learn(&doc.path, &doc.saved, doc.eol, true);
+            // Auto saves come close together: one may be looked at only after the next, whose text
+            // is the only one that `learn` knows.
+            let hash = follow::text_hash(&doc.saved);
+            self.follow.own_text(&doc.path, Some(hash));
         }
     }
 
@@ -754,6 +788,10 @@ impl Ide {
 
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
     fn shut_down(&mut self) {
+        // The user chose not to save what is still unsaved, and the window may poll once more.
+        for doc in &mut self.docs {
+            doc.edited = None;
+        }
         self.remember_tabs();
         self.search.stop();
         self.bulk.stop();
@@ -922,6 +960,17 @@ pub fn poll(ide: &mut Ide) -> bool {
         | ide.pump_search()
 }
 
+/// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.
+pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    let (hit, next) = s.tick(now);
+    match next {
+        Some(at) => tx.wake_after_key(TIMERS, at.saturating_duration_since(now)),
+        None => tx.cancel_wake(TIMERS),
+    }
+    hit
+}
+
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
 pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
     let known = Commands::run(s, id);
@@ -957,6 +1006,8 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
 pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
     if focused {
         s.reload_clean_docs();
+    } else {
+        s.left_editor();
     }
 }
 

@@ -358,6 +358,7 @@ impl Ide {
         let doc = &mut self.docs[i].text;
         doc.replace_text_recorded(text);
         doc.set_selection(start, end);
+        self.docs[i].edited = Some(Instant::now());
         self.show_tab(i);
         self.close_inline_edit();
     }
@@ -743,7 +744,8 @@ mod tests {
         f.accept();
         assert!(!f.open());
         assert_eq!(f.text(), "é one\nß 2\nß 3\nthree\n");
-        assert!(f.ide.docs[0].dirty());
+        // Auto save counts from here.
+        assert!(f.ide.docs[0].dirty() && f.ide.docs[0].edited.is_some());
         let path = f.dir.path().join("a.rs");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         f.ide.docs[0].text.undo();

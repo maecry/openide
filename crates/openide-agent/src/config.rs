@@ -64,6 +64,8 @@ impl Default for EditorConfig {
 impl EditorConfig {
     pub const FONT_SIZE: RangeInclusive<f32> = 8.0..=40.0;
     pub const TAB_SIZE: RangeInclusive<usize> = 1..=16;
+    /// In milliseconds.
+    pub const AUTO_SAVE_DELAY: RangeInclusive<u64> = 200..=60_000;
 
     pub fn clamped(self) -> EditorConfig {
         let size = match self.font_size.is_nan() {
@@ -73,7 +75,8 @@ impl EditorConfig {
         EditorConfig {
             font_size: size.clamp(*Self::FONT_SIZE.start(), *Self::FONT_SIZE.end()),
             tab_size: (self.tab_size).clamp(*Self::TAB_SIZE.start(), *Self::TAB_SIZE.end()),
-            auto_save_delay_ms: self.auto_save_delay_ms.clamp(200, 60_000),
+            auto_save_delay_ms: (self.auto_save_delay_ms)
+                .clamp(*Self::AUTO_SAVE_DELAY.start(), *Self::AUTO_SAVE_DELAY.end()),
             ..self
         }
     }

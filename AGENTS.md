@@ -262,10 +262,19 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - To keep a hidden pane and its scroll position: `.h(0.0).clip_y().inert().a11y_hidden()` on a wrapper, and `.min_h(100.0)` on the pane in it, or Rune
   warns of a list that is 0 pt tall. In a script a row of the search view has the key `<file>:<line>:<start>`.
 
+## Auto save
+- `Ide::tick(now)` does what is due and says when to come again; `app::timers` turns that into one wake (`TIMERS`). A new timer joins `tick`. What a
+  dialog or a job holds up needs no time: both poll as they end.
+- `Doc::edited` is what auto save goes by. Whatever changes `Doc::text` for the user sets it (`replace_recorded` does), else that text is not saved by itself.
+  `None` with unsaved text means a save failed, or the window closes without saving.
+- Auto save writes only what `Ide::needs_no_question` allows, through `Ide::write_text`. After a delay it never tidies.
+- `CodeEditor::on_blur` also comes when an overlay takes the keyboard; `Ide::overlay` is set by then. For the window losing it use `App::on_focus`.
+- Follow mode may read a file between two saves and take that in after the second: `Follow::is_past_save` knows the first.
+
 ## Follow mode
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
   open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write
-  (`Ide::write` does), `follow.own(path)` for a rename or deletion. Else it shows as an agent's change.
+  (`Ide::learn_saved` does), `follow.own(path)` for a rename or deletion. Else it shows as an agent's change.
 - It never pushes `Effect::Focus`, and shows nothing while the keyboard is inside `editor/pane` or `explorer/tree` (both only with a tab open), the tab in front is
   unsaved, or an overlay is open.
 - A change that no input caused (made in `poll`) mounts and unmounts **at once**, whatever its `.transition(..)`: call `tx.animated()` there.

@@ -122,6 +122,8 @@ struct Own {
     until: Instant,
     /// `text_hash` of what the app wrote, if it says: another text is another's work then.
     hash: Option<u64>,
+    /// The hashes of what it wrote before that, while news of it could still come.
+    earlier: Vec<u64>,
 }
 
 impl Follow {
@@ -342,13 +344,28 @@ impl Follow {
     /// as it forgets the oldest.
     pub fn own_text(&mut self, path: &Path, hash: Option<u64>) {
         let at = Instant::now();
+        let before = self.own.remove(path).filter(|own| at < own.until);
+        let mut earlier = Vec::new();
+        if let Some(own) = before.filter(|_| hash.is_some()) {
+            earlier = own.earlier;
+            earlier.extend(own.hash);
+        }
         let own = Own {
             at,
             clock: SystemTime::now(),
             until: at + OWN,
             hash,
+            earlier,
         };
         self.own.insert(path.to_owned(), own);
+    }
+
+    /// Whether this is an earlier save by the user, read before the last one, which came after
+    /// `asked`.
+    fn is_past_save(&self, path: &Path, text: &str, asked: Instant) -> bool {
+        self.own
+            .get(path)
+            .is_some_and(|own| own.at > asked && own.earlier.contains(&text_hash(text)))
     }
 
     /// A job that held back the watcher's news since `began` has ended. News of what the app did
@@ -470,6 +487,7 @@ fn marks(before: &str, after: &str) -> Vec<(Range<usize>, Kind)> {
 /// One path of a batch, with what is known about it on the UI thread.
 struct Look {
     path: PathBuf,
+    asked: Instant,
     /// The text of the open document before it is read again.
     open: Option<(String, Eol)>,
     /// Whether `Follow` has a baseline.
@@ -918,6 +936,7 @@ impl Ide {
                     .cloned()
                     .or_else(|| doc.map(|d| (d.saved.clone(), d.eol)));
                 Some(Look {
+                    asked: now,
                     // That may be from before the app wrote.
                     open: open.filter(|_| wrote.is_none()),
                     known,
@@ -1103,6 +1122,10 @@ impl Ide {
             ..
         } in batch.seen
         {
+            // The news of the last one is still to come.
+            if !gone && (self.follow).is_past_save(&look.path, &after.0, look.asked) {
+                continue;
+            }
             if !look.record {
                 if gone {
                     self.follow.forget(&look.path);
@@ -1961,6 +1984,36 @@ mod tests {
         f.until(false, showing("sync.txt"));
         f.ide.follow_step(Instant::now(), true);
         assert!(f.ide.following.stage.is_none() && f.ide.following.preview.is_none());
+    }
+
+    #[test]
+    fn a_save_seen_only_after_the_next_one_is_the_users() {
+        const SAVE: &str = "workbench.action.files.save";
+        for agents in [false, true] {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.ide.watch = None;
+            f.ide.open_file(&f.root.join("a.txt"));
+            let batch = Changes {
+                paths: [f.root.join("a.txt")].into(),
+                all: false,
+            };
+            f.ide.follow_batch(&batch);
+            let answers = &f.ide.following.worker.as_ref().unwrap().1;
+            let Ok(Done::Read(mut read)) = answers.recv() else {
+                panic!("not read")
+            };
+            f.ide.docs[0].text.insert("mine ");
+            f.run(SAVE);
+            // As if the thread had come to the file here.
+            read.seen[0].after.0 = match agents {
+                false => f.ide.docs[0].saved.clone(),
+                true => "agent\n".to_owned(),
+            };
+            f.ide.docs[0].text.insert("more ");
+            f.run(SAVE);
+            f.ide.record(read);
+            assert_eq!(f.listed().len(), usize::from(agents));
+        }
     }
 
     #[test]

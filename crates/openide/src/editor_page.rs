@@ -5,9 +5,9 @@ use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
-use openide_agent::config::EditorConfig;
+use openide_agent::config::{AutoSave, EditorConfig};
 use rune::{El, TextEdit, Tx, col, row, text};
-use rune_kit::{Field, Kit, Switch, TextInput};
+use rune_kit::{Field, Kit, SegmentedControl, Switch, TextInput};
 
 use crate::app::Ide;
 
@@ -16,6 +16,7 @@ use crate::app::Ide;
 pub struct Numbers {
     font_size: TextEdit,
     tab_size: TextEdit,
+    auto_save_delay: TextEdit,
 }
 
 impl Numbers {
@@ -23,6 +24,7 @@ impl Numbers {
         Numbers {
             font_size: TextEdit::new(e.font_size.to_string()),
             tab_size: TextEdit::new(e.tab_size.to_string()),
+            auto_save_delay: TextEdit::new(e.auto_save_delay_ms.to_string()),
         }
     }
 }
@@ -111,6 +113,42 @@ fn option(
         )
 }
 
+fn auto_save(s: &Ide, k: &Kit) -> El {
+    let ways = [
+        (AutoSave::Off, "Off", "You save files yourself."),
+        (
+            AutoSave::AfterDelay,
+            "After a delay",
+            "Once you stop typing, as it is: nothing below is done to it.",
+        ),
+        (
+            AutoSave::OnFocusChange,
+            "When leaving the editor",
+            "Also when you go to another window.",
+        ),
+    ];
+    let at = ways.iter().position(|w| w.0 == s.cfg.editor.auto_save);
+    let pick = SegmentedControl::new(&ways.map(|w| w.1), at)
+        .label("Auto save")
+        .on_pick(move |s: &mut Ide, i, _| s.set_editor(|e| e.auto_save = ways[i].0))
+        .width(Some(600.0))
+        .key("settings/auto-save")
+        .build(k);
+    let line = |t: &'static str, color| text(t).font(k.ty.ui).color(color).wrap().w_full();
+    let about = at.map(|i| line(ways[i].2, k.c.text_muted));
+    let not =
+        "Leaves alone what has no file yet, and a file that another program changed or deleted.";
+    let not = (at != Some(0)).then(|| line(not, k.c.text_muted));
+    col()
+        .key("settings/auto-save/field")
+        .w_full()
+        .gap(6.0)
+        .child(text("Auto save").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(pick)
+        .children(about)
+        .children(not)
+}
+
 pub fn view(s: &Ide, k: &Kit) -> El {
     let e = &s.cfg.editor;
     let font_size = NumberField {
@@ -127,7 +165,16 @@ pub fn view(s: &Ide, k: &Kit) -> El {
         typed: |n| &mut n.tab_size,
         set: |e, n| e.tab_size = n,
     };
+    let delay = NumberField {
+        label: "Milliseconds after the last key",
+        key: "settings/auto-save-delay",
+        range: EditorConfig::AUTO_SAVE_DELAY,
+        typed: |n| &mut n.auto_save_delay,
+        set: |e, n| e.auto_save_delay_ms = n,
+    };
     let numbers = &s.settings.numbers;
+    let delay =
+        (e.auto_save == AutoSave::AfterDelay).then(|| delay.build(&numbers.auto_save_delay, k));
     // Not shown for tab characters, which Rune's editor draws four columns wide whatever this says.
     let tab_size = (e.insert_spaces).then(|| tab_size.build(&numbers.tab_size, k));
     col()
@@ -151,6 +198,8 @@ pub fn view(s: &Ide, k: &Kit) -> El {
             s,
             k,
         ))
+        .child(auto_save(s, k))
+        .children(delay)
         .child(option(
             "Remove spaces at the ends of lines on save",
             "In the whole file, when you save it.",
@@ -243,6 +292,35 @@ mod tests {
             assert!(Commands::run(&mut rt.state, id));
         }
         assert_eq!(rt.state.settings.numbers.tab_size.text, "16");
+    }
+
+    #[test]
+    fn auto_save_is_chosen_and_its_delay_kept_in_range() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let mut rt = page(&mut f);
+        assert!(rt.find("settings/auto-save-delay").is_none());
+        // Its segments have no keys that could be clicked one by one here.
+        let (x, y) = rt.find("settings/auto-save").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(saved(&f).auto_save, AutoSave::AfterDelay);
+        rt.update(|_, tx| tx.focus("settings/auto-save-delay", false));
+        rt.frame(0.1);
+        for (typed, delay) in [
+            ("300", 300),
+            ("199", 300),
+            ("0", 300),
+            ("-5", 300),
+            ("NaN", 300),
+            ("60001", 300),
+            ("99999999999999999999999", 300),
+            ("60000", 60_000),
+        ] {
+            type_number(&mut rt, |n| &mut n.auto_save_delay, typed);
+            assert_eq!(rt.state.cfg.editor.auto_save_delay_ms, delay, "{typed}");
+            assert_eq!(saved(&f).auto_save_delay_ms, delay, "{typed}");
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ fn main() {
         setup: Some(app::Ide::set_waker),
         // Runs again after each handler, so effects left by one that had no `Tx` are done here.
         poll: Some(|s: &mut app::Ide, _, tx| {
-            let hit = app::poll(s) | follow::poll(s, tx);
+            let hit = app::poll(s) | follow::poll(s, tx) | app::timers(s, tx);
             s.run_effects(tx);
             hit
         }),

@@ -30,13 +30,15 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` in another folder.
 
-**Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until you save that file. In `config.json` they are under `editor`; the font size goes from 8 to 40 and the spaces for a Tab from 1 to 16, and a number outside that counts as the nearest one.
+**Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one.
 
 **What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. Another model or server counts from your next message, not during a reply that is running. The agent's file tools cannot leave the open folder. A file from outside it that you have open, or an untitled one, is named to the agent by its file name only; its text is sent only if you select some and tick the selection, or use Ctrl+K on it. A command you allow can: it runs with your rights, like one you type yourself.
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
 **Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, and split editors. macOS and Linux are untested.
+
+**Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files, and tidies them up, when the keyboard goes elsewhere in the window or to another window. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
 **Known limits:**
 
@@ -54,6 +56,8 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - If OpenIDE or the computer stops in the middle of a Replace or a paste, a file or folder named `.openide-tmp-` and a number can stay in the folder. OpenIDE does not show it. It may be deleted.
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - A tab character always shows four columns wide.
+- Auto save after a delay leaves out OpenIDE's own `config.json` and `keybindings.json`.
+- With auto save on, a file that Replace All or Ctrl+K changed in the editor is saved soon after like any other edit.
 - Tidying on save also removes the two spaces that make a line break in Markdown. It is off unless you turn it on.
 - Font size and line wrapping count for the editor and for the diffs of follow mode. The agent's questions, the review of a Ctrl+K edit, the chat and the terminal keep their own size.
 - With two OpenIDE windows open, a setting changed in one replaces what the other saved since the first one started.

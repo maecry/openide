@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use rune::TextEdit;
 
@@ -36,6 +36,9 @@ pub struct Doc {
     pub eol: Eol,
     pub disk_mtime: Option<SystemTime>,
     pub disk_len: u64,
+    /// The last edit, while auto save has yet to deal with it. A save that failed is not tried
+    /// again before the next one.
+    pub edited: Option<Instant>,
 }
 
 impl Doc {
@@ -48,6 +51,7 @@ impl Doc {
             eol: Eol::Lf,
             disk_mtime: None,
             disk_len: 0,
+            edited: None,
         }
     }
 
@@ -75,6 +79,7 @@ impl Doc {
             eol,
             disk_mtime: meta.modified().ok(),
             disk_len: meta.len(),
+            edited: None,
         }))
     }
 
@@ -87,6 +92,14 @@ impl Doc {
         !self.untitled
             && fs::metadata(&self.path)
                 .is_ok_and(|m| (m.modified().ok(), m.len()) != (self.disk_mtime, self.disk_len))
+    }
+
+    /// There is a file, and it is as it was last read or saved.
+    pub fn same_on_disk(&self) -> bool {
+        !self.untitled
+            && fs::metadata(&self.path).is_ok_and(|m| {
+                m.is_file() && (m.modified().ok(), m.len()) == (self.disk_mtime, self.disk_len)
+            })
     }
 
     fn has_file(&self) -> io::Result<()> {
@@ -119,6 +132,7 @@ impl Doc {
         self.saved = self.text.text.clone();
         self.disk_mtime = meta.modified().ok();
         self.disk_len = meta.len();
+        self.edited = None;
         Ok(())
     }
 
@@ -144,6 +158,7 @@ impl Doc {
     pub fn replace_recorded(&mut self, text: String, caret: usize) {
         self.text.replace_text_recorded(text);
         self.text.set_caret(caret);
+        self.edited = Some(Instant::now());
     }
 
     /// A Rune highlighter name, from the file's name.

@@ -1,6 +1,9 @@
-//! Documents that have no file yet, and Save As.
+//! Documents that have no file yet, Save As, tidying on save, and auto save.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use openide_agent::config::AutoSave;
 
 use crate::app::{Effect, Ide, Overlay, canonical_file, entry_path, name};
 use crate::doc::Doc;
@@ -47,12 +50,73 @@ pub fn tidy(text: &str, caret: usize, trim: bool, final_newline: bool) -> Option
 impl Ide {
     /// What a save by the user makes of document `i`. Nothing else that writes files may ask.
     pub fn tidied(&self, i: usize) -> Option<(String, usize)> {
+        self.tidied_at(i, self.docs[i].text.focus)
+    }
+
+    /// The same, with where byte `at` goes and not the caret.
+    pub fn tidied_at(&self, i: usize, at: usize) -> Option<(String, usize)> {
         let (e, edit) = (&self.cfg.editor, &self.docs[i].text);
         let (trim, end) = (e.trim_trailing_whitespace, e.insert_final_newline);
         // Else each save would go through the whole text for nothing.
         (trim || end)
-            .then(|| tidy(&edit.text, edit.focus, trim, end))
+            .then(|| tidy(&edit.text, at, trim, end))
             .flatten()
+    }
+
+    /// Saves what was last edited longer ago than the delay, as it is: tidying would move the caret
+    /// while the user types. Whether it did anything, and when the next one is due. What is passed
+    /// over needs no time: whatever is in the way polls when it ends.
+    pub fn auto_save(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        if self.cfg.editor.auto_save != AutoSave::AfterDelay || !self.may_auto_save() {
+            return (false, None);
+        }
+        let delay = Duration::from_millis(self.cfg.editor.auto_save_delay_ms);
+        let (mut hit, mut next) = (false, None::<Instant>);
+        for i in 0..self.docs.len() {
+            let Some(at) = self.docs[i].edited.map(|t| t + delay) else {
+                continue;
+            };
+            if at > now {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            } else if self.needs_no_question(i) && !self.is_settings_file(i) {
+                self.write_text(i, false);
+                hit = true;
+            }
+        }
+        (hit, next)
+    }
+
+    /// The editor or the window lost the keyboard: saves every document, not only the one in front,
+    /// since one may have been passed over the last time.
+    pub fn left_editor(&mut self) {
+        if self.cfg.editor.auto_save == AutoSave::OnFocusChange && self.may_auto_save() {
+            for i in 0..self.docs.len() {
+                if self.needs_no_question(i) {
+                    self.write_text(i, true);
+                }
+            }
+        }
+    }
+
+    /// Not under a question or review, which may be about a document, nor beside a job that writes.
+    fn may_auto_save(&self) -> bool {
+        matches!(self.overlay, Overlay::None) && !self.writing()
+    }
+
+    /// Whether document `i` is to be saved and the user's own save would have nothing to ask. Not if
+    /// the file is gone either: one that was deleted must not come back unasked.
+    fn needs_no_question(&self, i: usize) -> bool {
+        let doc = &self.docs[i];
+        doc.edited.is_some() && doc.dirty() && doc.same_on_disk()
+    }
+
+    /// Whether document `i` is one of the app's own files, which count as soon as they are saved.
+    fn is_settings_file(&self, i: usize) -> bool {
+        ["config.json", "keybindings.json"].iter().any(|file| {
+            let path = self.cfg_path.with_file_name(file);
+            let real = canonical_file(&path).or_else(|_| entry_path(&path));
+            real.is_ok_and(|real| same_file(&real, &self.docs[i].path))
+        })
     }
 
     pub fn new_untitled(&mut self) {
@@ -135,7 +199,8 @@ impl Ide {
 mod tests {
     use super::*;
     use crate::app::on_focus;
-    use crate::testing::{Fixture, link_dir, poll_until};
+    use crate::testing::{Fixture, link_dir, poll_until, sync, until};
+    use openide_agent::config::EditorConfig;
     use openide_agent::workspace::Workspace;
     use rune::Tx;
     use std::fs;
@@ -246,6 +311,338 @@ mod tests {
         assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"cd ");
         assert_eq!(f.ide.docs[0].text.text, "cd ");
         assert!(!f.ide.docs[0].dirty());
+    }
+
+    /// Files with `text\n`, open and edited at the time that comes back, with this auto save.
+    fn auto(how: AutoSave, files: &[&str]) -> (Fixture, Instant) {
+        let mut f = Fixture::new(files);
+        f.ide.cfg.editor.auto_save = how;
+        let t = Instant::now();
+        for file in files {
+            f.open(file);
+            f.edit();
+            f.ide.docs.last_mut().unwrap().edited = Some(t);
+        }
+        (f, t)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn disk(f: &Fixture, name: &str) -> String {
+        fs::read_to_string(f.path(name)).unwrap()
+    }
+
+    const NOTHING: (bool, Option<Instant>) = (false, None);
+
+    #[test]
+    fn off_saves_nothing() {
+        assert_eq!(EditorConfig::default().auto_save, AutoSave::Off);
+        let (mut f, t) = auto(AutoSave::Off, &["a.txt"]);
+        assert_eq!(f.ide.tick(t + ms(90_000)), NOTHING);
+        f.ide.left_editor();
+        assert_eq!(disk(&f, "a.txt"), "text\n");
+        assert!(f.ide.docs[0].dirty());
+        // Each of the two ways does only its own.
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        f.ide.left_editor();
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        assert_eq!(f.ide.tick(t + ms(90_000)), NOTHING);
+        assert!(f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn after_a_delay_it_saves_once() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt"]);
+        f.ide.notice = Some("Replaced 3 places in 1 file.".into());
+        let next = t + ms(1000);
+        assert_eq!(f.ide.tick(t + ms(500)), (false, Some(next)));
+        assert!(f.ide.docs[0].dirty());
+        assert_eq!(f.ide.tick(next), (true, None));
+        assert_eq!(disk(&f, "a.txt"), "new text\n");
+        assert!(!f.ide.docs[0].dirty() && !f.ide.docs[0].changed_on_disk());
+        assert_eq!(f.ide.tick(t + ms(5000)), NOTHING);
+        // What another part of the app had to say is not for this to take away.
+        assert!(f.ide.notice.is_some());
+        f.ide.docs[0].text.undo();
+        assert_eq!(f.ide.docs[0].text.text, "text\n");
+    }
+
+    #[test]
+    fn typing_puts_the_save_off() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt", "b.txt"]);
+        f.ide.docs[0].edited = Some(t + ms(900));
+        assert_eq!(f.ide.tick(t + ms(1000)), (true, Some(t + ms(1900))));
+        assert!(f.ide.docs[0].dirty() && !f.ide.docs[1].dirty());
+        f.ide.docs[0].edited = Some(t + ms(1800));
+        assert_eq!(f.ide.tick(t + ms(1900)), (false, Some(t + ms(2800))));
+        assert_eq!(f.ide.tick(t + ms(2800)), (true, None));
+        // Typed back to what is saved: nothing is written.
+        f.edit();
+        f.ide.docs[1].text.undo();
+        fs::remove_file(f.path("b.txt")).unwrap();
+        assert_eq!(f.ide.tick(t + ms(90_000)), NOTHING);
+        assert!(!f.path("b.txt").exists());
+    }
+
+    #[test]
+    fn it_never_overwrites_a_file_that_changed() {
+        for how in [AutoSave::AfterDelay, AutoSave::OnFocusChange] {
+            let (mut f, t) = auto(how, &["a.txt"]);
+            f.ide.tick(t + ms(999));
+            fs::write(f.path("a.txt"), "outside").unwrap();
+            assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+            f.ide.left_editor();
+            assert_eq!(disk(&f, "a.txt"), "outside");
+            assert_eq!(f.ide.docs[0].text.text, "new text\n");
+            assert!(f.ide.docs[0].dirty() && !f.asks());
+            // The user's own save asks, as ever.
+            f.run(SAVE);
+            assert!(f.asks());
+            assert_eq!(f.ide.tick(t + ms(3000)), NOTHING);
+            f.answer("openide.confirm.cancel");
+            assert_eq!(f.ide.tick(t + ms(4000)), NOTHING);
+            assert_eq!(disk(&f, "a.txt"), "outside");
+        }
+    }
+
+    #[test]
+    fn it_does_not_bring_back_a_deleted_file() {
+        for how in [AutoSave::AfterDelay, AutoSave::OnFocusChange] {
+            let (mut f, t) = auto(how, &["a.txt", "dir/b.txt"]);
+            fs::remove_file(f.path("a.txt")).unwrap();
+            fs::remove_dir_all(f.path("dir")).unwrap();
+            assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+            f.ide.left_editor();
+            assert!(!f.path("a.txt").exists() && !f.path("dir").exists());
+            assert!(f.ide.docs.iter().all(Doc::dirty) && f.ide.notice.is_none());
+            // A folder in its place is no file to write either.
+            fs::create_dir(f.path("a.txt")).unwrap();
+            f.ide.tick(t + ms(3000));
+            f.ide.left_editor();
+            assert!(f.ide.docs[0].dirty() && f.ide.notice.is_none());
+        }
+    }
+
+    #[test]
+    fn settings_files_are_not_saved_while_typing() {
+        let mut f = Fixture::new(&[]);
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        let cfg = f.dir.path().join("cfg");
+        for name in ["config.json", "keybindings.json"] {
+            fs::write(cfg.join(name), "{}").unwrap();
+            f.ide.open_file(&cfg.join(name));
+            f.edit();
+        }
+        let later = Instant::now() + ms(2000);
+        assert_eq!(f.ide.tick(later), NOTHING);
+        assert_eq!(fs::read_to_string(cfg.join("config.json")).unwrap(), "{}");
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        f.ide.left_editor();
+        assert!(!f.ide.docs.iter().any(Doc::dirty));
+    }
+
+    #[test]
+    fn leaving_the_editor_saves_every_document() {
+        let (mut f, _) = auto(AutoSave::OnFocusChange, &["a.txt", "b.txt"]);
+        let out = outside(&mut f);
+        f.edit();
+        // Quick open has the keyboard: made up for the next time.
+        f.run("workbench.action.quickOpen");
+        f.ide.left_editor();
+        assert!(f.ide.docs.iter().all(Doc::dirty));
+        f.ide.overlay = Overlay::None;
+        on_focus(&mut f.ide, false, &mut Tx::default());
+        assert!(!f.ide.docs.iter().any(Doc::dirty));
+        assert_eq!(disk(&f, "a.txt"), "new text\n");
+        assert_eq!(disk(&f, "b.txt"), "new text\n");
+        assert_eq!(fs::read_to_string(out).unwrap(), "new one\n");
+    }
+
+    #[test]
+    fn it_leaves_untitled_documents_alone() {
+        for how in [AutoSave::AfterDelay, AutoSave::OnFocusChange] {
+            let (mut f, _) = auto(how, &[]);
+            untitled(&mut f);
+            assert_eq!(f.ide.tick(Instant::now() + ms(2000)), NOTHING);
+            f.ide.left_editor();
+            assert!(f.ide.docs[0].untitled && f.ide.docs[0].dirty());
+            assert!(!Path::new("Untitled-1").exists() && !f.path("Untitled-1").exists());
+            assert!(effects(&mut f).is_empty() && f.ide.notice.is_none());
+        }
+    }
+
+    #[test]
+    fn leaving_the_editor_saves_and_tidies() {
+        let mut f = tidying(b"a  \nb  c  ");
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        f.edit();
+        // "b  c", from its end: what is selected can go to the agent, also after this.
+        f.ide.docs[0].text.set_selection(12, 8);
+        f.ide.left_editor();
+        assert_eq!(disk(&f, "a.txt"), "new a\nb  c\n");
+        let text = &f.ide.docs[0].text;
+        assert_eq!((text.anchor, text.focus), (10, 6));
+        assert!(!f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn after_a_delay_nothing_is_trimmed() {
+        let mut f = tidying(b"a  \nb");
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        f.edit();
+        f.ide.docs[0].text.set_selection(5, 7);
+        assert!(f.ide.tick(Instant::now() + ms(1000)).0);
+        assert_eq!(disk(&f, "a.txt"), "new a  \nb");
+        let text = &f.ide.docs[0].text;
+        assert_eq!((text.anchor, text.focus), (5, 7));
+    }
+
+    #[test]
+    fn a_failure_is_said_once() {
+        for how in [AutoSave::AfterDelay, AutoSave::OnFocusChange] {
+            let (mut f, t) = auto(how, &["a.txt"]);
+            let read_only = |on| {
+                let mut rights = fs::metadata(f.dir.path().join("work/a.txt"))
+                    .unwrap()
+                    .permissions();
+                rights.set_readonly(on);
+                fs::set_permissions(f.dir.path().join("work/a.txt"), rights).unwrap();
+            };
+            read_only(true);
+            let go = |s: &mut Ide, at| {
+                let got = s.tick(at);
+                s.left_editor();
+                got
+            };
+            go(&mut f.ide, t + ms(1000));
+            let said = f.ide.notice.take().unwrap();
+            assert!(said.starts_with("Could not save a.txt: "), "{said}");
+            assert!(f.ide.docs[0].dirty());
+            assert_eq!(f.ide.docs[0].text.text, "new text\n");
+            for later in [1001, 2000, 90_000] {
+                assert_eq!(go(&mut f.ide, t + ms(later)), NOTHING);
+                assert!(f.ide.notice.is_none());
+            }
+            // The next edit has it tried again.
+            f.ide.docs[0].edited = Some(t);
+            go(&mut f.ide, t + ms(1000));
+            assert!(f.ide.notice.is_some());
+            read_only(false);
+            f.ide.docs[0].edited = Some(t);
+            go(&mut f.ide, t + ms(1000));
+            assert!(!f.ide.docs[0].dirty() && f.ide.notice.is_none());
+        }
+    }
+
+    #[test]
+    fn it_waits_for_questions_and_jobs() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt", "b.txt"]);
+        f.ide.close_tab(0);
+        assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+        assert!(f.asks() && f.ide.docs[0].dirty());
+        f.answer("openide.confirm.cancel");
+        // A replace job over another file.
+        fs::write(f.path("c.txt"), "needle\n").unwrap();
+        f.run("workbench.action.replaceInFiles");
+        f.ide.search.query = rune::TextEdit::new("needle");
+        f.ide.run_search();
+        poll_until(&mut f.ide, |s| !s.search.running());
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        assert!(f.ide.writing());
+        let notice = f.ide.notice.clone();
+        assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+        assert!(f.ide.docs[0].dirty() && f.ide.notice == notice);
+        poll_until(&mut f.ide, |s| !s.writing());
+        assert_eq!(f.ide.tick(t + ms(2000)), (true, None));
+        assert!(!f.ide.docs.iter().any(Doc::dirty));
+    }
+
+    #[test]
+    fn what_was_not_to_be_saved_is_not_saved_as_the_window_goes() {
+        for how in [AutoSave::AfterDelay, AutoSave::OnFocusChange] {
+            let (mut f, t) = auto(how, &["a.txt"]);
+            f.run("workbench.action.closeWindow");
+            f.answer("openide.quit.discard");
+            f.ide.run_effects(&mut Tx::default());
+            // The window polls once more, and loses the keyboard.
+            assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+            on_focus(&mut f.ide, false, &mut Tx::default());
+            assert_eq!(disk(&f, "a.txt"), "text\n");
+        }
+    }
+
+    #[test]
+    fn follow_mode_does_not_show_auto_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("a.txt"), "text\n").unwrap();
+        let mut ide = Ide::new(dir.path().join("cfg/config.json"));
+        ide.open_folder(work);
+        ide.follow.forced = Some(true);
+        ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        until(&mut ide, false, |s| s.file_list.has("").is_some());
+        let mut f = Fixture { dir, ide };
+        f.open("a.txt");
+        // `true`: the keyboard is in the editor, so nothing comes to the front.
+        for n in 1..=5 {
+            f.edit();
+            f.ide.docs[0].text.set_selection(1, 3);
+            assert!(f.ide.tick(Instant::now() + ms(1000)).0);
+            // Some of the news comes only after the next save.
+            if n % 2 == 0 {
+                sync(&mut f.ide, true);
+            }
+        }
+        sync(&mut f.ide, true);
+        assert!(f.ide.follow.session().is_empty());
+        // Nor was it read again, which would be an undo step and move the selection.
+        let text = &mut f.ide.docs[0].text;
+        assert_eq!((text.anchor, text.focus), (1, 3));
+        assert_eq!(disk(&f, "a.txt"), f.ide.docs[0].text.text);
+        // An agent's change of the same file still shows.
+        fs::write(f.path("a.txt"), "agent\n").unwrap();
+        sync(&mut f.ide, true);
+        assert_eq!(f.ide.follow.session().len(), 1);
+    }
+
+    #[test]
+    fn typing_and_leaving_in_the_window() {
+        use crate::testing::click;
+        use rune::{Key, KeyEvent, Mods};
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        f.open("b.txt");
+        f.ide.open_for_user(&f.path("a.txt"));
+        let path = f.path("a.txt");
+        let read = || fs::read_to_string(&path).unwrap();
+        let mut rt = crate::testing::window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        rt.frame(0.1);
+        let press = |rt: &mut rune::Runtime<Ide>, key| {
+            let mods = Mods::NONE;
+            rt.key(KeyEvent { key, mods });
+            rt.frame(0.05);
+        };
+        press(&mut rt, Key::Text("x".into()));
+        let i = rt.state.active.unwrap();
+        assert!(rt.state.docs[i].edited.is_some() && read() == "text\n");
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.1);
+        assert_eq!(read(), "xtext\n");
+        // Another tab comes to the front.
+        rt.update(|_, tx| tx.focus("editor/code", false));
+        rt.frame(0.1);
+        press(&mut rt, Key::Text("y".into()));
+        assert!(rt.state.docs[i].dirty());
+        click(&mut rt, "t-b.txt");
+        rt.frame(0.1);
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.1);
+        assert!(!rt.state.docs[i].dirty() && read().contains('y'));
     }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {

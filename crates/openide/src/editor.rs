@@ -1,5 +1,7 @@
 //! The centre of the window: tabs, the notice bar, and the editor of the active document.
 
+use std::time::Instant;
+
 use rune::{El, TextStyle, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit, file_icon};
@@ -40,7 +42,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
     }
     let body = match s.active_doc() {
         Some(doc) => {
-            let path = doc.path.clone();
+            let (path, changed) = (doc.path.clone(), doc.path.clone());
             let e = &s.cfg.editor;
             let (bars, first) = follow::editor_marks(s, doc, k);
             marks.extend(first);
@@ -76,7 +78,13 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                                 .find(|d| d.path == path)
                                 .map(|d| &mut d.text)
                         })
-                        .on_change(|s: &mut Ide, _: &mut Tx| s.reveal = false)
+                        .on_change(move |s: &mut Ide, _: &mut Tx| {
+                            s.reveal = false;
+                            if let Some(d) = s.docs.iter_mut().find(|d| d.path == changed) {
+                                d.edited = Some(Instant::now());
+                            }
+                        })
+                        .on_blur(|s: &mut Ide, _: &mut Tx| s.left_editor())
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))

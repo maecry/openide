@@ -38,6 +38,7 @@ impl Fixture {
     pub(crate) fn edit(&mut self) {
         let i = self.ide.active.unwrap();
         self.ide.docs[i].text.insert("new ");
+        self.ide.docs[i].edited = Some(Instant::now()); // as the editor's `on_change` does
     }
 
     pub(crate) fn run(&mut self, id: &str) {
