@@ -41,6 +41,7 @@ impl Ide {
     fn set_editor(&mut self, set: impl FnOnce(&mut EditorConfig)) {
         if self.cfg.change_editor(set) {
             self.following.set_wrap(self.cfg.editor.word_wrap);
+            self.scm.diff.set_wrap(self.cfg.editor.word_wrap);
             self.settings.numbers.unsaved = false;
             self.save_cfg();
         }

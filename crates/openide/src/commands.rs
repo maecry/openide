@@ -47,6 +47,20 @@ pub fn clash(a: &str, b: &str) -> bool {
     PLACES.iter().any(|&p| applies(a, p) && applies(b, p))
 }
 
+/// Whether a command is about the text in front, so that a change over the editor has to go.
+fn about_text(id: &str) -> bool {
+    matches!(
+        id,
+        "actions.find"
+            | "editor.action.startFindReplaceAction"
+            | "editor.action.nextMatchFindAction"
+            | "editor.action.previousMatchFindAction"
+            | "workbench.action.gotoLine"
+            | "workbench.action.files.revert"
+            | "openide.inlineEdit.start"
+    )
+}
+
 /// Whether a command approves what an agent asks for. Only a click may.
 fn approves(id: &str) -> bool {
     id.starts_with("openide.agent.allow")
@@ -106,6 +120,10 @@ impl Commands {
         });
         add("workbench.action.files.revert", "Revert File", Ide::revert);
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
+            // The tab in front is out of sight.
+            if s.target.is_none() && s.scm.shown.is_some() {
+                return s.close_change();
+            }
             if let Some(i) = s.take_target_or_active() {
                 s.close_tab(i);
                 // Elsewhere the next Delete is for a file, not for text.
@@ -161,6 +179,12 @@ impl Commands {
             s.search.options.regex ^= true;
             s.run_search();
         });
+        add("workbench.view.scm", "Show Source Control", Ide::show_scm);
+        add("openide.side.scm", "", |s| s.press_side(Side::Scm));
+        add("git.refresh", "Refresh Source Control", Ide::refresh_scm);
+        add("git.openChange", "", Ide::open_selected_change);
+        add("openide.git.closeChange", "", Ide::close_change);
+        add("git.openFile", "", Ide::open_changed_file);
         add(
             "workbench.action.toggleAuxiliaryBar",
             "Toggle Agent Panel",
@@ -332,6 +356,7 @@ impl Commands {
         c.bind("mod+shift+e", "workbench.view.explorer");
         c.bind("mod+shift+f", "workbench.action.findInFiles");
         c.bind("mod+shift+h", "workbench.action.replaceInFiles");
+        c.bind("mod+shift+g", "workbench.view.scm");
         c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
         c.bind("mod+p", "workbench.action.quickOpen");
         c.bind("mod+shift+p", "workbench.action.showCommands");
@@ -385,6 +410,9 @@ impl Commands {
         else {
             return false;
         };
+        if about_text(id) {
+            app.scm.shown = None;
+        }
         run(app);
         true
     }

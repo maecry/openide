@@ -643,6 +643,12 @@ impl Ide {
         }
     }
 
+    /// The variables that hold the providers' keys. No program that the app starts gets them.
+    pub fn key_envs(&self) -> Vec<String> {
+        let providers = self.cfg.providers.iter();
+        providers.filter_map(|p| p.key_env.clone()).collect()
+    }
+
     /// False if nothing was started.
     fn run_agent(&mut self, text: Option<String>) -> bool {
         let Some(folder) = self.folder.as_ref().filter(|_| !self.agent.running) else {
@@ -659,8 +665,7 @@ impl Ide {
         let Some((llm, model)) = self.active_llm() else {
             return false;
         };
-        let providers = self.cfg.providers.iter();
-        let scrub_env = providers.filter_map(|p| p.key_env.clone()).collect();
+        let scrub_env = self.key_envs();
         self.agent.send(llm, model, ws, scrub_env, text);
         self.effects.push(Effect::ShowChatEnd);
         true

@@ -10,8 +10,8 @@ use std::time::Instant;
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
-    ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, KeyEvent,
-    PointerPress, Tx, WakeKey, Waker, col, el, row,
+    ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent,
+    Mods, PointerPress, Tx, WakeKey, Waker, col, el, row,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -28,6 +28,8 @@ use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
+use crate::scm::Scm;
+use crate::scm_view;
 use crate::search_view::{self, Search};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
@@ -45,13 +47,14 @@ pub const EDITOR: &str = "editor/code";
 
 /// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
 /// goes to the editor.
-const KEEPS: [&str; 6] = [
+const KEEPS: [&str; 7] = [
     "explorer/tree",
     terminal_view::VIEW,
     "agent/input",
     "search/query",
     "search/replace",
     "search/tree",
+    "scm/tree",
 ];
 
 const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
@@ -96,6 +99,7 @@ pub struct Ide {
     /// The find bar, while it is open.
     pub find: Option<Find>,
     pub search: Search,
+    pub scm: Scm,
     pub bulk: Bulk,
     /// Files and folders being pasted.
     pub copying: Option<CopyJob>,
@@ -140,7 +144,6 @@ pub enum Side {
     #[default]
     Explorer,
     Search,
-    #[allow(dead_code)] // Task 13 uses it
     Scm,
 }
 
@@ -234,6 +237,7 @@ impl Ide {
             menu: None,
             find: None,
             search: Search::default(),
+            scm: Scm::default(),
             bulk: Bulk::default(),
             copying: None,
             moving: None,
@@ -414,6 +418,8 @@ impl Ide {
         self.follow = self.follow.restarted();
         self.following = std::mem::take(&mut self.following).restarted();
         self.search.clear();
+        self.scm = std::mem::take(&mut self.scm).restarted();
+        self.refresh_scm();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
@@ -569,6 +575,7 @@ impl Ide {
         self.reveal = false;
         self.notice = None;
         self.following.leave();
+        self.scm.shown = None;
     }
 
     /// For a document that comes to the front and is not to have the keyboard: an editor that mounts
@@ -644,7 +651,9 @@ impl Ide {
         self.effects.push(Effect::Focus(match side {
             Side::Explorer => "explorer/tree",
             Side::Search => "search/query",
-            Side::Scm => return, // Task 13 has its key
+            // Without a row there is no tree, and the keyboard must not stay in the editor.
+            Side::Scm if self.scm.status.entries.is_empty() => "scm/refresh",
+            Side::Scm => "scm/tree",
         }));
     }
 
@@ -666,6 +675,8 @@ impl Ide {
             self.drop_typed_name();
             self.sidebar.set_open(false);
             self.focus_editor();
+        } else if side == Side::Scm {
+            self.show_scm();
         } else {
             self.go_to_side(side);
         }
@@ -830,6 +841,7 @@ impl Ide {
     pub fn remove_tab(&mut self, i: usize) {
         // One that is not in front may go while the user types in the one that is.
         if self.active == Some(i) {
+            self.scm.shown = None;
             self.unfocus_docs();
         }
         self.docs.remove(i);
@@ -882,6 +894,7 @@ impl Ide {
     pub fn save_and_close(&mut self) {
         let Some(i) = self.take_target() else { return };
         self.active = Some(i);
+        self.scm.shown = None;
         self.save(i, Then::CloseTab);
         // Still unsaved after an error, a conflict or without a file, all of which show now.
         if !self.docs[i].dirty() {
@@ -923,6 +936,7 @@ impl Ide {
         for i in 0..self.docs.len() {
             if self.docs[i].dirty() {
                 self.active = Some(i);
+                self.scm.shown = None;
                 self.save(i, Then::Quit);
                 if self.docs[i].dirty() {
                     return;
@@ -1010,12 +1024,17 @@ impl Ide {
                     tx.blur();
                     tx.after_presented(|_: &mut Ide, _, tx| tx.focus(find::QUERY, false));
                 }
+                // The editor is out of sight, and could not take it.
+                Effect::Focus(EDITOR) if self.scm.shown.is_some() => {
+                    tx.focus(scm_view::CLOSE, false);
+                }
                 Effect::Focus(key) => {
                     tx.focus(self.editor_key(key), false);
                 }
                 Effect::Blur => tx.blur(),
                 Effect::LeaveSide => {
-                    if tx.focus_within("side/explorer") || tx.focus_within("side/Search") {
+                    let views = ["side/explorer", "side/Search", "side/Source Control"];
+                    if views.iter().any(|view| tx.focus_within(view)) {
                         self.focus_editor();
                         self.run_effects(tx);
                     }
@@ -1103,6 +1122,7 @@ pub fn poll(ide: &mut Ide) -> bool {
     // First: the watcher's news waits for it.
     ide.pump_bulk()
         | ide.pump_copy()
+        | ide.pump_scm()
         | ide.pump_watch()
         | ide.pump_file_list()
         | ide.pump_settings()
@@ -1156,6 +1176,14 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
         return false;
     }
+    if s.scm.shown.is_some() && ev.key == Key::Escape && ev.mods == Mods::NONE {
+        // Not in a field or a terminal, which have their own use for it.
+        let near = ["side/Source Control", "scm/change"];
+        if tx.focused().is_none() || near.iter().any(|key| tx.focus_within(key)) {
+            run_command(s, "openide.git.closeChange", tx);
+            return true;
+        }
+    }
     let place = s.place(|key| tx.focus_within(key));
     let Some(id) = s.commands.for_event(ev, tx, place) else {
         return false;
@@ -1179,6 +1207,8 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
 pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
     if focused {
         s.reload_clean_docs();
+        // It may not see all of `.git` either.
+        s.refresh_scm();
     } else {
         s.left_editor();
     }
@@ -1232,7 +1262,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let (side_label, other) = match s.side {
         Side::Explorer => ("Explorer", None),
         Side::Search => ("Search", Some(search_view::view(s, k, &mut layer))),
-        Side::Scm => ("Source Control", Some(col())),
+        Side::Scm => ("Source Control", Some(scm_view::view(s, k))),
     };
     // There also behind another view: its tree would lose its place if it left. It keeps some height
     // of its own then: Rune warns of a list without any.
@@ -1337,6 +1367,13 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             "activity/search",
             "openide.side.search",
             "workbench.action.findInFiles",
+        ))
+        .child(side_button(
+            &icons::BRANCH,
+            Side::Scm,
+            "activity/scm",
+            "openide.side.scm",
+            "workbench.view.scm",
         ))
         .child(button(
             &icons::SPEECH_BUBBLE,

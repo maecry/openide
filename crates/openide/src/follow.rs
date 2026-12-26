@@ -568,8 +568,8 @@ pub struct Following {
     /// Turned off by hand, until an agent works or it is turned on.
     off: bool,
     /// Why nothing comes up now: the keyboard is in the editor or in the file tree, or the tab in
-    /// front is unsaved.
-    paused: (bool, bool, bool),
+    /// front is unsaved, or a change of Source Control covers it.
+    paused: (bool, bool, bool, bool),
     /// When an agent was last seen at work.
     last_agent: Option<Instant>,
     /// Texts that documents had before they were read again, until the watcher tells of the change.
@@ -980,11 +980,12 @@ impl Ide {
             self.following.off = false;
         }
         let off = self.follow.forced == Some(false) || self.following.off;
-        let in_editor = in_editor && self.active.is_some();
+        let covered = self.scm.shown.is_some();
+        let in_editor = in_editor && self.active.is_some() && !covered;
         let in_tree = self.following.in_tree && self.active.is_some();
         let unsaved = self.active_doc().is_some_and(Doc::dirty);
-        let pause = (in_editor, in_tree, unsaved);
-        let paused = in_editor || in_tree || unsaved;
+        let pause = (in_editor, in_tree, unsaved, covered);
+        let paused = in_editor || in_tree || unsaved || covered;
         if pause != self.following.paused {
             if !paused {
                 self.follow.keep_newest();
@@ -996,7 +997,7 @@ impl Ide {
             self.follow.queue.clear();
         }
         // Not for the tree: a diff that opened the first tab would go as it comes up.
-        if off || in_editor || unsaved {
+        if off || in_editor || unsaved || covered {
             hit |= self.following.stage.take().is_some();
         }
         let shown = self.active_doc().map(|d| d.path.clone());
@@ -1067,7 +1068,7 @@ impl Ide {
 
     /// Not under a dialog or menu, which may be about the tab in front, nor while paused.
     fn follow_may_show(&self) -> bool {
-        self.following.paused == (false, false, false)
+        self.following.paused == (false, false, false, false)
             && matches!(self.overlay, Overlay::None)
             && self.menu.is_none()
     }
@@ -1305,8 +1306,9 @@ impl Ide {
         let why = match self.following.paused {
             _ if !self.follow_active() && self.follow.queue.is_empty() => return None,
             (true, ..) => "the editor has the keyboard".to_owned(),
-            (_, true, _) => "the file tree has the keyboard".to_owned(),
-            (.., true) => format!("{} is unsaved", name(&self.active_doc()?.path)),
+            (_, true, ..) => "the file tree has the keyboard".to_owned(),
+            (.., true) => "a change is open".to_owned(),
+            (.., true, _) => format!("{} is unsaved", name(&self.active_doc()?.path)),
             _ => return None,
         };
         Some(format!("Follow: paused while {why}"))
@@ -1350,7 +1352,7 @@ pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
 }
 
 /// One point larger than in the editor, as Rune's diffs are at the default size.
-fn diff_font(s: &Ide, k: &Kit) -> rune::TextStyle {
+pub fn diff_font(s: &Ide, k: &Kit) -> rune::TextStyle {
     editor::font(s.cfg.editor.font_size + 1.0, k)
 }
 
@@ -1854,7 +1856,7 @@ mod tests {
             self.ide.watch = None;
             let batch = Changes {
                 paths: files.iter().map(|f| self.root.join(f)).collect(),
-                all: false,
+                ..Changes::default()
             };
             self.ide.follow_batch(&batch);
             let answers = &self.ide.following.worker.as_ref().unwrap().1;
@@ -1996,7 +1998,7 @@ mod tests {
             f.ide.open_file(&f.root.join("a.txt"));
             let batch = Changes {
                 paths: [f.root.join("a.txt")].into(),
-                all: false,
+                ..Changes::default()
             };
             f.ide.follow_batch(&batch);
             let answers = &f.ide.following.worker.as_ref().unwrap().1;

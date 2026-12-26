@@ -22,6 +22,15 @@ pub struct Changes {
     pub paths: HashSet<PathBuf>,
     /// Events were lost: anything may have changed.
     pub all: bool,
+    /// What is checked out, a branch or the index changed: `HEAD`, `index`, `packed-refs` or
+    /// something in `refs/`, right below `.git`.
+    pub git: bool,
+}
+
+/// Whether `Changes::git` is about this path, given from `.git`.
+fn is_state(path: &Path) -> bool {
+    let is = |name: &str| path == Path::new(name);
+    is("HEAD") || is("index") || is("packed-refs") || path.starts_with("refs")
 }
 
 pub struct Watch {
@@ -51,10 +60,13 @@ impl Watch {
                     match event {
                         Ok(ev) => {
                             batch.all |= ev.need_rescan();
-                            let paths = ev.paths.into_iter();
-                            batch
-                                .paths
-                                .extend(paths.filter(|p| !p.starts_with(&git) && !temp(p)));
+                            for path in ev.paths {
+                                if let Ok(path) = path.strip_prefix(&git) {
+                                    batch.git |= is_state(path);
+                                } else if !temp(&path) {
+                                    batch.paths.insert(path);
+                                }
+                            }
                         }
                         Err(_) => batch.all = true,
                     }
@@ -64,7 +76,7 @@ impl Watch {
                         Err(RecvTimeoutError::Timeout)
                     };
                 }
-                if batch.all || !batch.paths.is_empty() {
+                if batch.all || batch.git || !batch.paths.is_empty() {
                     if batch_tx.send(batch).is_err() {
                         return;
                     }
@@ -100,6 +112,10 @@ impl Ide {
 
     /// Everything that follows from a change on disk.
     fn files_changed(&mut self, batch: &Changes) {
+        self.scm_batch(batch);
+        if !batch.all && batch.paths.is_empty() {
+            return;
+        }
         // First, while open documents still hold the text from before.
         self.follow_batch(batch);
         self.file_list.stale = true;
@@ -150,5 +166,29 @@ mod tests {
         }
         assert!(seen.contains("a.txt"));
         assert!(!seen.iter().any(|n| is_temp(n.as_ref())), "{seen:?}");
+    }
+
+    #[test]
+    fn what_git_does_is_told_without_its_files() {
+        for path in ["HEAD", "index", "packed-refs", "refs/heads/a/b"] {
+            assert!(is_state(Path::new(path)), "{path}");
+        }
+        for path in ["", "index.lock", "logs/HEAD", "config", "objects/ab/cd"] {
+            assert!(!is_state(Path::new(path)), "{path}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git/logs")).unwrap();
+        let watch = Watch::new(dir.path(), Arc::new(|| {})).unwrap();
+        fs::write(dir.path().join(".git/logs/HEAD"), "x").unwrap();
+        fs::write(dir.path().join(".git/HEAD.lock"), "x").unwrap();
+        let none = watch.batches.recv_timeout(Duration::from_millis(500));
+        assert!(none.is_err());
+        fs::rename(
+            dir.path().join(".git/HEAD.lock"),
+            dir.path().join(".git/HEAD"),
+        )
+        .unwrap();
+        let batch = watch.batches.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(batch.git && !batch.all && batch.paths.is_empty());
     }
 }

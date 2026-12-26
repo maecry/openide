@@ -272,6 +272,18 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - To keep a hidden pane and its scroll position: `.h(0.0).clip_y().inert().a11y_hidden()` on a wrapper, and `.min_h(100.0)` on the pane in it, or Rune
   warns of a list that is 0 pt tall. In a script a row of the search view has the key `<file>:<line>:<start>`.
 
+## Source control
+- `git status` can run programs that the repository's own `.git/config` names. `Job::Status` goes only through `Ide::refresh_status`, which asks `Scm::used`; only
+  `Ide::show_scm` sets that, and another folder starts without it. A view that is open already (`Ide::side`) is not the user opening it: it shows `scm/show`.
+  A new place that wants fresh changes calls `refresh_scm`. `Job::Head` runs no program and may go at any time.
+- `Scm::send` starts the worker, one for all jobs, in order. `Ide::send_scm` puts in the folder and the keys' names (`Ide::key_envs`) as they are at that moment.
+- `Row::entry` is a place in `Status::entries`: change both together, through `rows`. For a group it is the count. Row ids are raw paths of git; show them through `visible`.
+- While `Scm::shown` is set, all of `editor/pane` but the cover and the message bars is `.inert()`, which drops the keyboard and refuses it, and keeps the scroll position.
+  `Effect::Focus("editor/code")` then goes to `scm/close-diff`. Whatever sets `Ide::active` other than through `show_tab` sets `scm.shown = None` too, and a
+  command about the text in front belongs in `commands::about_text`.
+- `Changes::git` can come with no paths at all: a batch is not always about files.
+- In a test, state changed past `rt.update` does not run the view again: call `rt.update(|_, _| ())` before `rt.frame`.
+
 ## Auto save
 - `Ide::tick(now)` does what is due and says when to come again; `app::timers` turns that into one wake (`TIMERS`). A new timer joins `tick`. What a
   dialog or a job holds up needs no time: both poll as they end.

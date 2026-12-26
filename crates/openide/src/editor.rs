@@ -8,7 +8,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, K
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, run_command};
-use crate::{find, follow, search_view};
+use crate::{find, follow, scm_view, search_view};
 
 /// The face of code at this size, in points.
 pub fn font(size: f32, k: &Kit) -> TextStyle {
@@ -21,26 +21,10 @@ pub fn font(size: f32, k: &Kit) -> TextStyle {
 
 /// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
-    let mut pane = col()
-        .key("editor/pane")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        // The find bar needs more room than a narrow window has for it.
-        .clip_x()
-        // The find bar is in here too, so going there and back leaves nothing.
-        .on_focus_within_change(|s: &mut Ide, within, _: &mut Tx| s.left = !within)
-        .fill(k.c.bg_base);
-    if !s.docs.is_empty() {
-        pane = pane.child(tabs(s, strip_width, k));
-    }
+    let mut bars = Vec::new();
     if let Some(notice) = &s.notice {
-        pane = pane.child(notice_bar(
-            notice,
-            "editor/notice",
-            "notifications.clearAll",
-            k,
-        ));
+        let id = "notifications.clearAll";
+        bars.push(notice_bar(notice, "editor/notice", id, k));
     }
     if !s.kept.is_empty() {
         let id = "openide.kept.dismiss";
@@ -49,15 +33,23 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
             // Nothing else shows that there is more: scroll bars are hidden while idle.
             said = format!("{} messages, scroll to see them all:\n{said}", s.kept.len());
         }
-        pane = pane.child(notice_bar(&said, "notice/kept", id, k));
+        bars.push(notice_bar(&said, "notice/kept", id, k));
     }
     if let Some(said) = &s.key_problems {
         let id = "openide.keys.dismissProblems";
-        pane = pane.child(notice_bar(said, "editor/key-problems", id, k));
+        bars.push(notice_bar(said, "editor/key-problems", id, k));
+    }
+    let mut parts = Vec::new();
+    if !s.docs.is_empty() {
+        parts.push(tabs(s, strip_width, k));
+    }
+    let covered = s.scm.shown.is_some();
+    if !covered {
+        parts.append(&mut bars);
     }
     let mut marks = Vec::new();
     if let Some((bar, found)) = find::view(s, strip_width, k) {
-        pane = pane.child(bar);
+        parts.push(bar);
         marks = found;
     }
     let body = match s.active_doc() {
@@ -136,14 +128,33 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         ),
     };
     // What the inline edit hangs from.
-    pane.child(el().key("editor/top").w_full().h(0.0)).child(
+    parts.push(el().key("editor/top").w_full().h(0.0));
+    parts.push(
         col()
             .key("editor/body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .child(body),
-    )
+    );
+    if covered {
+        // They stay, for their place, but nothing typed or pressed may reach them.
+        parts = (parts.into_iter())
+            .map(|part| part.inert().a11y_hidden())
+            .collect();
+    }
+    col()
+        .key("editor/pane")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        // The find bar needs more room than a narrow window has for it.
+        .clip_x()
+        // The find bar is in here too, so going there and back leaves nothing.
+        .on_focus_within_change(|s: &mut Ide, within, _: &mut Tx| s.left = !within)
+        .fill(k.c.bg_base)
+        .children(parts)
+        .children(scm_view::change_view(s, bars, k))
 }
 
 fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {

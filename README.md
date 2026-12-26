@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -16,6 +16,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+H | Find with the Replace field: Enter replaces the match and goes to the next, Replace All changes the whole file as one undo step and does not save it |
 | Ctrl+Shift+F | Search in all files of the folder: Enter searches, a click on a result opens it |
 | Ctrl+Shift+H | The same with the Replace field: replace one result, all in a file, or all that was found |
+| Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it |
 | Ctrl+N, Ctrl+Shift+S | New untitled file, save under another name |
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
 | Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
@@ -58,7 +59,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, and split editors. macOS and Linux are untested.
+**Not in this version:** language servers, extensions, autocomplete, a debugger, staging and committing (use the terminal), and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -87,6 +88,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Untitled files are not kept when OpenIDE closes; it asks first.
 - Only the folder that was open last gets its tabs back, at most 100 and 20 MB of text, and only if OpenIDE was closed properly: after a crash it starts without tabs. Starting with a file or another folder opens without the last tabs and forgets them. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.
 - Follow mode shows no new change while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes. A diff that is already up stays beside the file tree until the changes stop; it goes when you work in the editor.
+- Source Control needs Git on the `PATH`. If the repository's `.git` is not a folder directly in the open one (the open folder is below the repository's root, or is a worktree or a submodule), a commit made in a terminal shows only when you come back to the window or press Refresh.
+- Looking for changes can run programs that the repository's own git settings name, as `git status` in a terminal does. So OpenIDE looks only after you have opened Source Control in that folder. If the view is still open from another folder, press Show Changes.
+- Source Control lists at most 5,000 files. It shows no changes of files over 512 kB, of binary files, of links and of other repositories in the folder, and compares with the file on disk, not with unsaved text.
 - A paste of several lines into WSL always asks first.
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
 - Saving writes a new file and puts it in the old one's place, so a file with half of its text is not left under its name. If OpenIDE or the computer stops in between, the file can be missing under its name, with its old and its new text beside it under names that start with `.openide-tmp-`; see above. If Windows breaks off halfway, OpenIDE puts the old file back, or keeps both and tells you where they are, in a message that stays until you dismiss it. The same message names a copy that could not be deleted. On Windows the file keeps its access rights, creation time and alternate data streams, but its owner may become you. These files are written in place instead, and can be damaged if that breaks off halfway: hard links, files with an attribute such as hidden, system or compressed, files that a cloud drive manages, files that you may not delete, files that Windows does not let be replaced or whose access rights cannot be copied, for example because another program holds them open, and files in a folder where you may not make new ones.

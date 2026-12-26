@@ -203,6 +203,7 @@ impl Ide {
         self.mark_stale(&to);
         // Follow mode may have brought another to the front, which must not get the keyboard.
         self.active = Some(i);
+        self.scm.shown = None;
         let at = self.effects.len();
         match then {
             Then::Stay => {}
