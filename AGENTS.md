@@ -65,9 +65,10 @@ App::new(AppSpec {
   `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
 - Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
   closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
-- Editor settings: `ide.cfg.editor` (`EditorConfig`), always in range. `Config::editor_read` keeps a number that was out of range in the file until the user
-  changes it. A `config.json` with a wrong type or an unknown name in it cannot be read as a whole.
-- What a save by the user tidies comes from `Ide::tidied` and goes in with `Doc::save` or `Doc::save_to`. Nothing else that writes files calls it.
+- Editor settings: `ide.cfg.editor` (`EditorConfig`), always in range; change it with `Ide::set_editor` or `Config::change_editor`. Whatever is wrong under
+  `editor` in the file counts as the nearest number or the default, and `Config::editor_kept` writes it back until the user changes that setting. A wrong type
+  anywhere else in `config.json` makes the whole file unreadable.
+- What a save by the user tidies comes from `Ide::tidied` and goes in with `Doc::save` or `Doc::save_to`, with every caret and selection. Nothing else that writes files calls it.
 - `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
 - `Config::{open_files, active_file}` are empty while a folder is open: `open_folder` clears them on disk before a file is read, so that a file that
   stops the app does so once, and only `Ide::remember_tabs` (from `shut_down`) fills them. It reads the settings file again first and changes only its own
@@ -76,10 +77,10 @@ App::new(AppSpec {
 - A document's identity is `Doc::path`: the real path, or the relative `Untitled-1` while `Doc::untitled`, which must not reach the disk. Ask
   `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for
   untitled documents and for files from outside, which only the user gets to. For names use `tab_id`; a path outside is never told to the agent.
-- A document whose path changes gets another editor element, so the keyboard is lost to the next one: push `Effect::Focus("editor/code")` (`Ide::save_as`).
+- A document whose path changes gets another editor element, so the keyboard is lost to the next one: push `Effect::Focus(EDITOR)` if `Ide::keyboard` is it (`Ide::save_as`).
 - Nothing tells state that the system theme changed; read `cx.system_dark()` in the view.
 - Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
-- `AppSpec::min_size` is the smallest window (`None`: 420 x 400). Ours leaves the find field room; headless `--size` ignores it.
+- `AppSpec::min_size` is the smallest window (`None`: 420 x 400). Ours is 640 x 400, where both side panels leave the editor 16 points; headless `--size` ignores it.
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
 
 ## Keys and commands
@@ -100,8 +101,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - `tx.focus` on an element without room (or not shown) does nothing: the keyboard stays where it was, so typing can go into the file. To notice, look at
   `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost:
   blur first and focus in `after_presented`, as `Effect::Focus(find::QUERY)` does.
-- An editor mounts with the keyboard if its `TextEdit::focused` is still set. `Ide::remove_tab` clears it; what closes a tab pushes `Effect::LeaveTab`,
-  which leaves a keyboard in the file tree there. A press on what has no focus of its own takes the keyboard from a field, unless an element around
+- An editor mounts with the keyboard if its `TextEdit::focused` is still set. `Ide::remove_tab` clears it; `Ide::keyboard` is where the
+  keyboard was as a command began (`app::KEEPS`, else the editor): what closes a tab or asks a question (`Confirm::focus`) gives it back to that. A press on what has no focus of its own takes the keyboard from a field, unless an element around
   it has `.preserve_focus_on_press(true)`.
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
 

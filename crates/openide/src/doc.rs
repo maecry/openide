@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use rune::TextEdit;
+use rune::{Caret, TextEdit};
 
 /// Larger files are not opened for editing.
 pub const MAX_LEN: u64 = 5 * 1024 * 1024;
@@ -23,6 +23,9 @@ pub enum Opened {
     Binary,
     NotUtf8,
 }
+
+/// The text to save instead of the one there is, and where the carets go in it, the first one first.
+pub type Tidied = (String, Vec<Caret>);
 
 pub struct Doc {
     /// The document's identity: the real path of its file, or `Untitled-1` if it has none.
@@ -109,23 +112,26 @@ impl Doc {
         }
     }
 
-    pub fn save(&mut self, tidied: Option<(String, usize)>) -> io::Result<()> {
+    pub fn save(&mut self, tidied: Option<Tidied>) -> io::Result<()> {
         self.has_file()?;
         self.save_to(self.path.clone(), tidied)
     }
 
     /// Writes the text to `path`, which is the document's file from then on. On an error nothing of
     /// the document changed. Makes the file's folder again if it is gone, so that unsaved text
-    /// always has a place. `tidied` is the text to save instead, and where the caret goes in it.
-    pub fn save_to(&mut self, path: PathBuf, tidied: Option<(String, usize)>) -> io::Result<()> {
+    /// always has a place.
+    pub fn save_to(&mut self, path: PathBuf, tidied: Option<Tidied>) -> io::Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
         let text = tidied.as_ref().map_or(&self.text.text, |(text, _)| text);
         fs::write(&path, denormalise(text, self.eol))?;
         let meta = fs::metadata(&path)?;
-        if let Some((text, caret)) = tidied {
-            self.replace_recorded(text, caret);
+        if let Some((text, carets)) = tidied {
+            self.text.replace_text_recorded(text);
+            if let Some((first, rest)) = carets.split_first() {
+                self.text.set_carets(*first, rest.iter().copied());
+            }
         }
         self.path = path;
         self.untitled = false;

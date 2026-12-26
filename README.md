@@ -30,7 +30,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` in another folder.
 
-**Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one.
+**Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one. For anything there that OpenIDE cannot use, such as text for a number, the default counts. The file keeps what you wrote until you change that setting in OpenIDE.
 
 **What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. Another model or server counts from your next message, not during a reply that is running. The agent's file tools cannot leave the open folder. A file from outside it that you have open, or an untitled one, is named to the agent by its file name only; its text is sent only if you select some and tick the selection, or use Ctrl+K on it. A command you allow can: it runs with your rights, like one you type yourself.
 
@@ -45,7 +45,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Files must be UTF-8 text of at most 5 MB.
 - A search shows the first 10,000 results and only finds matches within one line. It skips what `.gitignore` names, binary files, files over 5 MB and files that are not UTF-8.
 - Find in the open file also finds matches within one line only. It counts and steps through the first 100,000; Replace All replaces all of them.
-- The window does not get smaller than 800 by 480 points: below that the find field has no room beside both side panels.
+- The window does not get smaller than 640 by 400 points. At that width both side panels at their usual size leave only a strip of the editor: close one of them (Ctrl+B is the left one) or make them narrower.
 - Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
 - On Windows a file changed by Replace takes the access rights of its folder, loses attributes such as hidden and any alternate data streams, and is no longer the same file as its hard links.
 - What another program writes into a file in the instant between Replace's last look at it and its own write is lost.
@@ -64,7 +64,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
 - Only the folder that was open last gets its tabs back, at most 100 and 20 MB of text, and only if OpenIDE was closed properly: after a crash it starts without tabs. Starting with a file or another folder opens without the last tabs and forgets them. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.
-- Follow mode shows nothing while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes.
+- Follow mode shows no new change while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes. A diff that is already up stays beside the file tree until the changes stop; it goes when you work in the editor.
 - A paste of several lines into WSL always asks first.
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
 - Saving writes over the file in place. If that breaks off halfway, for example in a power cut, the file can be damaged.

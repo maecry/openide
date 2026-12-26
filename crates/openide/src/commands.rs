@@ -3,7 +3,7 @@
 use openide_agent::agent::Decision;
 use rune::{Chord, KeyEvent, Tx};
 
-use crate::app::{Effect, Ide, Overlay, Side};
+use crate::app::{EDITOR, Effect, Ide, Overlay, Side};
 use crate::save::Then;
 use crate::settings::Page;
 use crate::terminal_view::KILL;
@@ -82,8 +82,9 @@ impl Commands {
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
             if let Some(i) = s.take_target_or_active() {
                 s.close_tab(i);
-                if matches!(s.overlay, Overlay::None) {
-                    s.effects.push(Effect::LeaveTab);
+                // Elsewhere the next Delete is for a file, not for text.
+                if matches!(s.overlay, Overlay::None) && s.keyboard == EDITOR {
+                    s.effects.push(Effect::Focus(EDITOR));
                 }
             }
         });

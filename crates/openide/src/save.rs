@@ -4,9 +4,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use openide_agent::config::AutoSave;
+use rune::Caret;
 
-use crate::app::{Effect, Ide, Overlay, canonical_file, entry_path, name};
-use crate::doc::Doc;
+use crate::app::{EDITOR, Effect, Ide, Overlay, canonical_file, entry_path, name};
+use crate::doc::{Doc, Tidied};
 
 /// What the user wanted when a document turned out to need a place first.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,10 +24,15 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The text without spaces and tabs at the ends of lines, and with a line break at its end, as far
-/// as asked for, and where the caret goes. `None` if nothing changes.
-pub fn tidy(text: &str, caret: usize, trim: bool, final_newline: bool) -> Option<(String, usize)> {
+/// as asked for, and where the `carets` go, which are bytes of the text. `None` if nothing changes.
+pub fn tidy(
+    text: &str,
+    carets: &[usize],
+    trim: bool,
+    final_newline: bool,
+) -> Option<(String, Vec<usize>)> {
     let mut new = String::with_capacity(text.len() + 1);
-    let (mut at, mut to) = (0, 0);
+    let (mut at, mut to) = (0, vec![0; carets.len()]);
     for (n, line) in text.split('\n').enumerate() {
         if n > 0 {
             new.push('\n');
@@ -35,8 +41,10 @@ pub fn tidy(text: &str, caret: usize, trim: bool, final_newline: bool) -> Option
             true => line.trim_end_matches([' ', '\t']),
             false => line,
         };
-        if (at..=at + line.len()).contains(&caret) {
-            to = new.len() + (caret - at).min(kept.len());
+        for (caret, to) in carets.iter().zip(&mut to) {
+            if (at..=at + line.len()).contains(caret) {
+                *to = new.len() + (caret - at).min(kept.len());
+            }
         }
         new += kept;
         at += line.len() + 1;
@@ -49,18 +57,18 @@ pub fn tidy(text: &str, caret: usize, trim: bool, final_newline: bool) -> Option
 
 impl Ide {
     /// What a save by the user makes of document `i`. Nothing else that writes files may ask.
-    pub fn tidied(&self, i: usize) -> Option<(String, usize)> {
-        self.tidied_at(i, self.docs[i].text.focus)
-    }
-
-    /// The same, with where byte `at` goes and not the caret.
-    pub fn tidied_at(&self, i: usize, at: usize) -> Option<(String, usize)> {
+    pub fn tidied(&self, i: usize) -> Option<Tidied> {
         let (e, edit) = (&self.cfg.editor, &self.docs[i].text);
         let (trim, end) = (e.trim_trailing_whitespace, e.insert_final_newline);
         // Else each save would go through the whole text for nothing.
-        (trim || end)
-            .then(|| tidy(&edit.text, at, trim, end))
-            .flatten()
+        if !trim && !end {
+            return None;
+        }
+        let ends = |c: Caret| [c.anchor, c.focus];
+        let at: Vec<_> = edit.carets().into_iter().flat_map(ends).collect();
+        let (text, at) = tidy(&edit.text, &at, trim, end)?;
+        let carets = at.chunks(2).map(|c| Caret::selection(c[0], c[1]));
+        Some((text, carets.collect()))
     }
 
     /// Saves what was last edited longer ago than the delay, as it is: tidying would move the caret
@@ -189,7 +197,7 @@ impl Ide {
         }
         // The editor is keyed by the path, so this is another one, and the keyboard would go to
         // whatever comes next. Before the next dialog, which may be cancelled.
-        if matches!(self.overlay, Overlay::None) {
+        if matches!(self.overlay, Overlay::None) && self.keyboard == EDITOR {
             self.effects.insert(at, Effect::Focus("editor/code"));
         }
     }
@@ -211,7 +219,10 @@ mod tests {
 
     #[test]
     fn tidy_cases() {
-        let both = |text, caret| tidy(text, caret, true, true);
+        let with = |text, caret, trim, end| {
+            tidy(text, &[caret], trim, end).map(|(text, at)| (text, at[0]))
+        };
+        let both = |text, caret| with(text, caret, true, true);
         assert_eq!(both("a  \nb\t", 3), Some(("a\nb\n".into(), 1)));
         for same in ["a\n", "", "\n\n", "  a\n\n b\n"] {
             assert_eq!(both(same, 0), None, "{same:?}");
@@ -220,9 +231,37 @@ mod tests {
         assert_eq!(both("a \n\t\nไ b \n", 10), Some(("a\n\nไ b\n".into(), 8)));
         assert_eq!(both("a \nb", 4), Some(("a\nb\n".into(), 3)));
         assert_eq!(both(" \t", 2), Some((String::new(), 0)));
-        assert_eq!(tidy("a ", 2, true, false), Some(("a".into(), 1)));
-        assert_eq!(tidy("a ", 2, false, true), Some(("a \n".into(), 2)));
-        assert_eq!(tidy("a ", 2, false, false), None);
+        assert_eq!(with("a ", 2, true, false), Some(("a".into(), 1)));
+        assert_eq!(with("a ", 2, false, true), Some(("a \n".into(), 2)));
+        assert_eq!(with("a ", 2, false, false), None);
+    }
+
+    #[test]
+    fn saving_keeps_the_selection_and_every_caret() {
+        for save_as in [false, true] {
+            let mut f = tidying(b"a  \nb  c  \nd");
+            let doc = f.ide.docs[0].path.clone();
+            // "b  c" from its end, and a caret after "d".
+            let text = &mut f.ide.docs[0].text;
+            text.set_carets(Caret::selection(8, 4), [Caret::caret(12)]);
+            match save_as {
+                true => f.ide.save_as(&doc, &doc, Then::Stay),
+                false => f.run(SAVE),
+            }
+            let text = &f.ide.docs[0].text;
+            assert_eq!(text.text, "a\nb  c\nd\n");
+            assert_eq!(text.carets(), [Caret::selection(6, 2), Caret::caret(8)]);
+            assert!(!f.ide.docs[0].dirty() && f.ide.docs[0].edited.is_none());
+        }
+    }
+
+    #[test]
+    fn save_all_on_quit_tidies() {
+        let mut f = tidying(b"a ");
+        f.edit();
+        f.run("workbench.action.closeWindow");
+        f.answer("openide.quit.saveAll");
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"new a\n");
     }
 
     /// `a.txt` with these bytes, open, and both settings on.

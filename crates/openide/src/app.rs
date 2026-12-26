@@ -40,6 +40,19 @@ const MAX_TABS: usize = 100;
 /// And how many bytes, for the same reason: this takes well below a second on a local disk.
 const MAX_TAB_BYTES: u64 = 20 * 1024 * 1024;
 
+pub const EDITOR: &str = "editor/code";
+
+/// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
+/// goes to the editor.
+const KEEPS: [&str; 6] = [
+    "explorer/tree",
+    terminal_view::VIEW,
+    "agent/input",
+    "search/query",
+    "search/replace",
+    "search/tree",
+];
+
 const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
 
 /// Makes the window poll. Call it after sending something from another thread.
@@ -60,6 +73,9 @@ pub struct Ide {
     /// One message above the editor: a file that cannot be edited, or an error.
     pub notice: Option<String>,
     pub overlay: Overlay,
+    /// One of `KEEPS` or `EDITOR`: where the keyboard was as the last command began, or what gets it
+    /// back after a question.
+    pub keyboard: &'static str,
     /// What commands asked of the window, until `run_effects`.
     pub effects: Vec<Effect>,
     pub sidebar: PaneState,
@@ -155,9 +171,6 @@ pub enum Effect {
     Blur,
     /// Give the keyboard to the editor if it is in the side bar, which closes.
     LeaveSide,
-    /// A tab closed: give the keyboard to the editor, unless the file tree has it. There the next
-    /// Delete is for a file, not for text.
-    LeaveTab,
     /// Scroll the explorer to the row with this id.
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
@@ -204,6 +217,7 @@ impl Ide {
             notice: cfg_error.clone(),
             cfg_error,
             overlay: Overlay::None,
+            keyboard: EDITOR,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
             side: Side::default(),
@@ -605,7 +619,7 @@ impl Ide {
                     ("Reload", "workbench.action.files.revert"),
                     ("Cancel", "openide.confirm.cancel"),
                 ],
-                focus: "editor/code",
+                focus: self.keyboard,
             });
         } else {
             self.write(i);
@@ -625,20 +639,14 @@ impl Ide {
     /// Writes document `i` whatever is on the disk. `notice` changes only to say that it failed,
     /// and goes if it said that before.
     pub fn write_text(&mut self, i: usize, tidy: bool) {
-        let (focus, anchor) = match tidy {
-            true => (self.tidied(i), self.tidied_at(i, self.docs[i].text.anchor)),
-            false => (None, None),
-        };
+        let tidied = if tidy { self.tidied(i) } else { None };
         let doc = &mut self.docs[i];
         let file = name(&doc.path);
         let failed = format!("Could not save {file}: ");
-        if let Err(e) = doc.save(focus) {
+        if let Err(e) = doc.save(tidied) {
             doc.edited = None;
             self.notice = Some(failed + &e.to_string());
             return;
-        }
-        if let Some((_, anchor)) = anchor {
-            doc.text.set_selection(anchor, doc.text.focus);
         }
         self.learn_saved(i);
         // Unless it may be about another file of that name.
@@ -680,7 +688,7 @@ impl Ide {
                     ("Don't Save", "openide.close.discard"),
                     ("Cancel", "openide.confirm.cancel"),
                 ],
-                focus: "editor/code",
+                focus: self.keyboard,
             });
         } else {
             self.remove_tab(i);
@@ -723,7 +731,7 @@ impl Ide {
                 ("Don't Save", "openide.quit.discard"),
                 ("Cancel", "openide.confirm.cancel"),
             ],
-            focus: "editor/code",
+            focus: self.keyboard,
         });
     }
 
@@ -788,6 +796,7 @@ impl Ide {
 
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
     fn shut_down(&mut self) {
+        self.save_numbers();
         // The user chose not to save what is still unsaved, and the window may poll once more.
         for doc in &mut self.docs {
             doc.edited = None;
@@ -867,12 +876,6 @@ impl Ide {
                 Effect::LeaveSide => {
                     if tx.focus_within("side/explorer") || tx.focus_within("side/Search") {
                         self.focus_editor();
-                        self.run_effects(tx);
-                    }
-                }
-                Effect::LeaveTab => {
-                    if !tx.focus_within("explorer/tree") {
-                        self.effects.push(Effect::Focus("editor/code"));
                         self.run_effects(tx);
                     }
                 }
@@ -973,6 +976,15 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
 pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
+    if matches!(s.overlay, Overlay::None) {
+        let has = KEEPS.into_iter().find(|key| tx.focus_within(key));
+        s.keyboard = has.unwrap_or(EDITOR);
+    }
+    run_answer(s, id, tx);
+}
+
+/// The same for what a question asked: the keyboard is in that, which is no place to keep.
+fn run_answer(s: &mut Ide, id: &str, tx: &mut Tx) {
     let known = Commands::run(s, id);
     debug_assert!(known, "unknown command {id}");
     s.run_effects(tx);
@@ -1189,7 +1201,8 @@ fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
     let answer = move |s: &mut Ide, id: &str, tx: &mut Tx| {
         s.overlay = Overlay::None;
         s.effects.push(Effect::Focus(focus));
-        run_command(s, id, tx);
+        s.keyboard = focus;
+        run_answer(s, id, tx);
     };
     let buttons = c
         .buttons
@@ -1743,6 +1756,59 @@ mod tests {
         assert_eq!(place(&mut rt), Place::Editor);
         rt.update(|s, tx| run_command(s, CLOSE, tx));
         assert_eq!(place(&mut rt), Place::Editor);
+    }
+
+    /// Every answer to the question about unsaved text gives the keyboard back to what had it.
+    #[test]
+    fn closing_an_unsaved_tab_gives_the_keyboard_back() {
+        use crate::testing::{click, place, window};
+        const CLOSE: &str = "workbench.action.closeActiveEditor";
+        let answers = [
+            "confirm/openide.close.save",
+            "confirm/openide.close.discard",
+            "confirm/openide.confirm.cancel",
+        ];
+        for from in ["explorer/tree", "agent/input", EDITOR] {
+            for answer in answers {
+                let mut f = Fixture::new(&["a.txt", "b.txt"]);
+                f.open("a.txt");
+                f.open("b.txt");
+                f.edit();
+                let path = f.path("a.txt");
+                let mut rt = window(f.ide);
+                rt.state.docs[0].text.focused = true;
+                rt.update(|_, tx| tx.focus(from, false));
+                rt.frame(0.1);
+                rt.update(|s, tx| run_command(s, CLOSE, tx));
+                rt.frame(0.3);
+                click(&mut rt, answer);
+                rt.frame(0.5);
+                let left = 1 + usize::from(answer == answers[2]);
+                assert_eq!(rt.state.docs.len(), left, "{answer}");
+                let has = std::cell::Cell::new(false);
+                rt.update(|_, tx| has.set(tx.focus_within(from)));
+                assert!(has.get(), "{from} {answer}");
+                if from == "explorer/tree" {
+                    assert_eq!(place(&mut rt), Place::Explorer, "{answer}");
+                }
+                assert_eq!(fs::read_to_string(&path).unwrap(), "text\n");
+                assert!(!rt.state.docs[0].dirty());
+            }
+        }
+    }
+
+    #[test]
+    fn save_as_of_a_tab_that_closes_leaves_the_keyboard_in_the_tree() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.run("workbench.action.files.newUntitledFile");
+        f.edit();
+        f.ide.effects.clear();
+        f.ide.keyboard = "explorer/tree";
+        let doc = f.ide.docs[1].path.clone();
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::CloseTab);
+        assert_eq!(f.names(), ["a.txt"]);
+        assert!(f.ide.effects.is_empty() && !f.ide.docs[0].text.focused);
     }
 
     #[test]

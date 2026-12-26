@@ -128,12 +128,14 @@ impl Ide {
     /// What is typed on the page that goes is saved, as when another provider is chosen.
     pub fn show_settings_page(&mut self, page: Page) {
         self.save_typed();
+        self.save_numbers();
         self.settings.page = page;
         self.settings.numbers = Numbers::new(&self.cfg.editor);
     }
 
     pub fn close_settings(&mut self) {
         self.save_typed();
+        self.save_numbers();
         self.overlay = Overlay::None;
         // What is left in the fields may be a key in the wrong place.
         let s = &mut self.settings;

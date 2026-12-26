@@ -17,6 +17,8 @@ pub struct Numbers {
     font_size: TextEdit,
     tab_size: TextEdit,
     auto_save_delay: TextEdit,
+    /// A number counts already and is not in the file yet.
+    unsaved: bool,
 }
 
 impl Numbers {
@@ -25,6 +27,7 @@ impl Numbers {
             font_size: TextEdit::new(e.font_size.to_string()),
             tab_size: TextEdit::new(e.tab_size.to_string()),
             auto_save_delay: TextEdit::new(e.auto_save_delay_ms.to_string()),
+            unsaved: false,
         }
     }
 }
@@ -36,10 +39,17 @@ fn number<T: FromStr + PartialOrd>(typed: &TextEdit, range: &RangeInclusive<T>) 
 
 impl Ide {
     fn set_editor(&mut self, set: impl FnOnce(&mut EditorConfig)) {
-        let old = self.cfg.editor;
-        set(&mut self.cfg.editor);
-        if self.cfg.editor != old {
+        if self.cfg.change_editor(set) {
             self.following.set_wrap(self.cfg.editor.word_wrap);
+            self.settings.numbers.unsaved = false;
+            self.save_cfg();
+        }
+    }
+
+    /// Saves the numbers typed so far: on Enter, on leaving a field, and before the page or the
+    /// window goes. Not with each key, as saving waits for the disk.
+    pub fn save_numbers(&mut self) {
+        if std::mem::take(&mut self.settings.numbers.unsaved) {
             self.save_cfg();
         }
     }
@@ -67,7 +77,13 @@ impl<T: FromStr + PartialOrd + Display + Clone> NumberField<T> {
             .on_edit(move |s: &mut Ide| (self.typed)(&mut s.settings.numbers))
             .on_change(move |s: &mut Ide, _: &mut Tx| {
                 if let Some(n) = number((self.typed)(&mut s.settings.numbers), &range) {
-                    s.set_editor(|e| (self.set)(e, n));
+                    s.settings.numbers.unsaved |= s.cfg.change_editor(|e| (self.set)(e, n));
+                }
+            })
+            .on_submit(|s: &mut Ide, _: &mut Tx| s.save_numbers())
+            .on_focus_change(|s: &mut Ide, focused: bool, _: &mut Tx| {
+                if !focused {
+                    s.save_numbers();
                 }
             })
             .build(k)
@@ -277,21 +293,34 @@ mod tests {
             type_number(&mut rt, |n| &mut n.font_size, typed);
             assert_eq!(rt.state.settings.numbers.font_size.text, typed);
             assert_eq!(rt.state.cfg.editor.font_size, size, "{typed}");
+            // Each key would wait for the disk.
+            if typed == "13.5" {
+                assert_eq!(saved(&f).font_size, 18.0);
+            }
+            key(&mut rt, Key::Enter);
             assert_eq!(saved(&f).font_size, size, "{typed}");
         }
+        type_number(&mut rt, |n| &mut n.font_size, "21");
+        assert_eq!(rt.state.cfg.editor.font_size, 21.0);
+        assert_eq!(saved(&f).font_size, 40.0);
         rt.update(|_, tx| tx.focus("settings/tab-size", false));
         rt.frame(0.1);
+        // Leaving the field saves too.
+        assert_eq!(saved(&f).font_size, 21.0);
         for (typed, size) in [("2", 2), ("0", 2), ("17", 2), ("2.5", 2), ("16", 16)] {
             type_number(&mut rt, |n| &mut n.tab_size, typed);
+            key(&mut rt, Key::Enter);
             assert_eq!(saved(&f).tab_size, size, "{typed}");
         }
         assert!(!rt.state.docs[0].dirty());
         // The page shows what counts when it comes up again.
+        type_number(&mut rt, |n| &mut n.tab_size, "7");
         type_number(&mut rt, |n| &mut n.tab_size, "99");
         for id in ["openide.settings.models", "openide.settings.editor"] {
             assert!(Commands::run(&mut rt.state, id));
         }
-        assert_eq!(rt.state.settings.numbers.tab_size.text, "16");
+        assert_eq!(rt.state.settings.numbers.tab_size.text, "7");
+        assert_eq!(saved(&f).tab_size, 7);
     }
 
     #[test]
@@ -319,6 +348,7 @@ mod tests {
         ] {
             type_number(&mut rt, |n| &mut n.auto_save_delay, typed);
             assert_eq!(rt.state.cfg.editor.auto_save_delay_ms, delay, "{typed}");
+            key(&mut rt, Key::Enter);
             assert_eq!(saved(&f).auto_save_delay_ms, delay, "{typed}");
         }
     }
@@ -376,13 +406,33 @@ mod tests {
     fn a_settings_file_that_cannot_be_read_is_not_written() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let text = r#"{"editor":{"auto_save":"sometimes"}}"#;
+        let text = r#"{"providers":1}"#;
         fs::write(&path, text).unwrap();
         let mut ide = Ide::new(path.clone());
         assert_eq!(ide.cfg.editor, EditorConfig::default());
         ide.set_editor(|e| e.word_wrap = true);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert!(ide.notice.is_some() && ide.notice == ide.cfg_error);
+    }
+
+    #[test]
+    fn an_unknown_auto_save_shows_as_off_and_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"editor":{"auto_save":"sometimes"}}"#).unwrap();
+        let mut ide = Ide::new(path.clone());
+        assert!(ide.cfg_error.is_none() && ide.notice.is_none());
+        ide.open_settings();
+        ide.show_settings_page(Page::Editor);
+        let mut rt = window(ide);
+        click(&mut rt, "settings/wrap");
+        let shown: Vec<_> = rt.elements().iter().map(|e| e.text.clone()).collect();
+        assert!(format!("{shown:?}").contains("You save files yourself."));
+        let file = || fs::read_to_string(&path).unwrap();
+        assert!(file().contains("sometimes") && file().contains("\"word_wrap\": true"));
+        rt.state
+            .set_editor(|e| e.auto_save = AutoSave::OnFocusChange);
+        assert!(file().contains("on_focus_change") && !file().contains("sometimes"));
     }
 
     #[test]

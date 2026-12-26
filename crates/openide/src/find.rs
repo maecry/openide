@@ -545,6 +545,41 @@ mod tests {
     }
 
     #[test]
+    fn the_file_loses_the_keyboard_before_the_field_gets_it() {
+        use crate::testing::{place, window};
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.open_for_user(&f.path("a.txt"));
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        assert_eq!(place(&mut rt), crate::commands::Place::Editor);
+        rt.update(|s, tx| run_command(s, "actions.find", tx));
+        rt.frame(0.02);
+        // The first frame with the bar: neither has it, as the field may turn out to have no room.
+        let has = |rt: &mut rune::Runtime<Ide>| {
+            let has = std::cell::Cell::new((true, true));
+            rt.update(|_, tx| {
+                has.set((tx.focus_within("editor/code"), tx.focus_within(QUERY)));
+            });
+            has.get()
+        };
+        assert_eq!(has(&mut rt), (false, false));
+        // Here no window says that the frame was shown.
+        for id in rt.core_mut().take_after_presented() {
+            let shown = rune::PresentedOutcome::Presented(None);
+            rt.core_mut().answer_after_presented(id, shown);
+        }
+        rt.frame(0.02);
+        assert_eq!(has(&mut rt), (false, true));
+        rt.key(KeyEvent {
+            key: Key::Text("q".into()),
+            mods: Mods::NONE,
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.find.as_ref().unwrap().query.text, "q");
+        assert_eq!(rt.state.docs[0].text.text, "text\n");
+    }
+
+    #[test]
     fn replace_one_then_next() {
         let mut f = fixture("ab ab ab", "ab", "x");
         assert_eq!(selected(&f), 0..2);

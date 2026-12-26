@@ -1850,6 +1850,34 @@ mod tests {
     }
 
     #[test]
+    fn an_allowed_edit_is_not_tidied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        ide.cfg.editor.trim_trailing_whitespace = true;
+        ide.cfg.editor.insert_final_newline = true;
+        let ws = Workspace::new(ide.folder.as_ref().unwrap()).unwrap();
+        let path = ws.root().join("a.txt");
+        fs::write(&path, "hello world  ").unwrap();
+        ide.open_file(&path);
+        let llm = ScriptedLlm::new(vec![edit_call(), Ok(Message::assistant("ok"))]);
+        let go = Some("go".to_owned());
+        ide.agent
+            .send(Arc::new(llm), "m".into(), ws, Vec::new(), go);
+        let pump = |ide: &mut Ide, done: fn(&AgentPanel) -> bool| {
+            until(|| {
+                crate::app::poll(ide);
+                done(&ide.agent)
+            })
+        };
+        pump(&mut ide, AgentPanel::asking);
+        ide.agent.answer(Decision::Allow);
+        pump(&mut ide, |p| !p.running);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "bye world  ");
+        assert_eq!(ide.docs[0].text.text, "bye world  ");
+        assert!(!ide.docs[0].dirty());
+    }
+
+    #[test]
     fn a_finished_tool_reloads_the_editor() {
         let dir = tempfile::tempdir().unwrap();
         let mut ide = ide(&dir);

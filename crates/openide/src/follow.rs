@@ -2259,6 +2259,63 @@ mod tests {
     }
 
     #[test]
+    fn a_revert_is_not_tidied() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("a.txt"), "one  \r\ntwo ").unwrap();
+        let mut f = Fixture::open(dir, &work);
+        f.ide.cfg.editor.trim_trailing_whitespace = true;
+        f.ide.cfg.editor.insert_final_newline = true;
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.write("a.txt", "agent  \n");
+        f.until(false, showing("a.txt"));
+        assert_eq!(f.ide.docs[0].text.text, "agent  \n");
+        f.revert("a.txt");
+        f.confirm();
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"one  \r\ntwo ");
+        assert_eq!(f.ide.docs[0].text.text, "one  \ntwo ");
+    }
+
+    #[test]
+    fn font_size_and_wrap_reach_the_diffs() {
+        let heights = [12.0, 24.0].map(|size| {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.ide.cfg.editor.font_size = size;
+            f.ide.cfg.editor.word_wrap = size == 24.0;
+            f.write("a.txt", "agent\n");
+            f.until(false, showing("a.txt"));
+            assert_eq!(f.ide.following.diff.wrap(), size == 24.0);
+            let ide = std::mem::replace(&mut f.ide, Ide::new("none".into()));
+            let mut rt = testing::window(ide);
+            rt.frame(0.5);
+            let line = |rt: &rune::Runtime<Ide>, within: &str| {
+                let all = rt.elements();
+                let mut lines = all.iter().filter(|e| e.path.contains(within));
+                let line = lines.find(|e| e.text.as_deref() == Some("agent"));
+                line.expect(within).rect[3]
+            };
+            let over = line(&rt, "follow%2Fdiff");
+            rt.update(|s, _| {
+                s.show_changes();
+                s.following.selected = Some(s.follow.session()[0].path.clone());
+            });
+            let start = Instant::now();
+            while rt.state.following.review.files().is_empty() {
+                assert!(start.elapsed().as_secs() < 10);
+                rt.update(|s, _| {
+                    s.follow_step(Instant::now(), false);
+                });
+            }
+            assert_eq!(rt.state.following.review.wrap(), size == 24.0);
+            rt.frame(0.5);
+            assert_eq!(line(&rt, "follow%2Freview"), over);
+            over
+        });
+        assert_eq!(heights, [20.0, 38.0]);
+    }
+
+    #[test]
     fn revert_refuses_what_changed_since() {
         let mut f = Fixture::new(&["a.txt"]);
         f.ide.open_file(&f.root.join("a.txt"));

@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -33,8 +34,9 @@ pub enum AutoSave {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-#[serde(default)]
+#[serde(from = "Value")]
 pub struct EditorConfig {
+    #[serde(serialize_with = "in_short")]
     pub font_size: f32,
     /// How many spaces the Tab key puts in, if it puts in spaces.
     pub tab_size: usize,
@@ -61,6 +63,39 @@ impl Default for EditorConfig {
     }
 }
 
+/// As typed: 13.7 and not 13.699999809, which it becomes as an `f64`.
+fn in_short<S: Serializer>(n: &f32, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_f64(n.to_string().parse().unwrap_or(f64::from(*n)))
+}
+
+/// Takes what can be used and the default for the rest: one bad value here must not make the whole
+/// file, with the providers in it, unreadable.
+impl From<Value> for EditorConfig {
+    fn from(json: Value) -> EditorConfig {
+        let default = EditorConfig::default();
+        let number = |key: &str| json.get(key).and_then(Value::as_f64);
+        let on = |key: &str, or| json.get(key).and_then(Value::as_bool).unwrap_or(or);
+        // The casts take the nearest number there is.
+        EditorConfig {
+            font_size: number("font_size").map_or(default.font_size, |n| n as f32),
+            tab_size: number("tab_size").map_or(default.tab_size, |n| n.round() as usize),
+            insert_spaces: on("insert_spaces", default.insert_spaces),
+            word_wrap: on("word_wrap", default.word_wrap),
+            auto_save: (json.get("auto_save"))
+                .and_then(|v| AutoSave::deserialize(v).ok())
+                .unwrap_or_default(),
+            auto_save_delay_ms: number("auto_save_delay_ms")
+                .map_or(default.auto_save_delay_ms, |n| n.round() as u64),
+            trim_trailing_whitespace: on(
+                "trim_trailing_whitespace",
+                default.trim_trailing_whitespace,
+            ),
+            insert_final_newline: on("insert_final_newline", default.insert_final_newline),
+        }
+        .clamped()
+    }
+}
+
 impl EditorConfig {
     pub const FONT_SIZE: RangeInclusive<f32> = 8.0..=40.0;
     pub const TAB_SIZE: RangeInclusive<usize> = 1..=16;
@@ -81,20 +116,12 @@ impl EditorConfig {
         }
     }
 
-    /// For the file: the numbers that were `read` out of range stay there until they are changed.
-    fn with_unchanged(mut self, read: EditorConfig) -> EditorConfig {
-        let used = read.clamped();
-        if self.font_size == used.font_size {
-            // JSON has no infinity, which a number too large for an `f32` becomes.
-            self.font_size = read.font_size.clamp(f32::MIN, f32::MAX);
+    /// The values by their names in the file.
+    fn fields(self) -> Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(fields)) => fields,
+            _ => Map::new(),
         }
-        if self.tab_size == used.tab_size {
-            self.tab_size = read.tab_size;
-        }
-        if self.auto_save_delay_ms == used.auto_save_delay_ms {
-            self.auto_save_delay_ms = read.auto_save_delay_ms;
-        }
-        self
     }
 }
 
@@ -108,10 +135,12 @@ pub struct Config {
     /// The tabs of `last_folder` when the window was last closed. Empty while it is open.
     pub open_files: Vec<PathBuf>,
     pub active_file: Option<PathBuf>,
+    /// Changed through `change_editor`.
     pub editor: EditorConfig,
-    /// `editor` as the file had it, if a number there was out of range.
+    /// What the file says for `editor` where that is not what is used, such as a number out of range.
+    /// It stays there until the user changes that setting.
     #[serde(skip)]
-    pub editor_read: Option<EditorConfig>,
+    pub editor_kept: Map<String, Value>,
 }
 
 impl Config {
@@ -129,10 +158,24 @@ impl Config {
             let at = format!("not valid at line {}, column {}", e.line(), e.column());
             io::Error::new(io::ErrorKind::InvalidData, at)
         })?;
-        let read = config.editor;
-        config.editor = read.clamped();
-        config.editor_read = (config.editor != read).then_some(read);
+        let used = config.editor.fields();
+        if let Ok(Value::Object(mut all)) = serde_json::from_slice(json)
+            && let Some(Value::Object(read)) = all.remove("editor")
+        {
+            let odd = |(key, v): &(String, Value)| used.get(key).is_some_and(|used| used != v);
+            config.editor_kept = read.into_iter().filter(odd).collect();
+        }
         Ok(config)
+    }
+
+    /// Changes the editor settings. False if they were like that.
+    pub fn change_editor(&mut self, set: impl FnOnce(&mut EditorConfig)) -> bool {
+        let old = self.editor;
+        set(&mut self.editor);
+        let (was, is) = (old.fields(), self.editor.fields());
+        self.editor_kept
+            .retain(|key, _| was.get(key) == is.get(key));
+        self.editor != old
     }
 
     /// Writes pretty JSON to a temp file, then renames it over `path`.
@@ -142,14 +185,16 @@ impl Config {
         }
         let tmp = path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp)?;
-        let json = match self.editor_read {
-            Some(read) => serde_json::to_vec_pretty(&Config {
-                editor: self.editor.with_unchanged(read),
-                ..self.clone()
-            }),
-            None => serde_json::to_vec_pretty(self),
+        let json = if self.editor_kept.is_empty() {
+            serde_json::to_vec_pretty(self)?
+        } else {
+            let mut json = serde_json::to_value(self)?;
+            for (key, value) in &self.editor_kept {
+                json["editor"][key] = value.clone();
+            }
+            serde_json::to_vec_pretty(&json)?
         };
-        file.write_all(&json?)?;
+        file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
         fs::rename(tmp, path)
@@ -352,39 +397,108 @@ mod tests {
         assert_eq!(nan.clamped(), EditorConfig::default());
     }
 
-    #[test]
-    fn a_value_out_of_range_stays_in_the_file_until_it_is_changed() {
+    /// Loads this as `editor` beside a provider, and saves it twice. What was read, and what the
+    /// file says then.
+    fn load_and_save(editor: Value) -> (Config, Value) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
-        fs::write(&path, r#"{"editor":{"font_size":500,"tab_size":0}}"#).unwrap();
-        let on_disk = || {
-            let json: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            json["editor"].clone()
-        };
-        let mut config = Config::load(&path).unwrap();
+        let all = serde_json::json!({
+            "providers": [{"name": "A"}], "active": {"provider": "A", "model": "m"},
+            "dark": true, "editor": editor,
+        });
+        fs::write(&path, all.to_string()).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.providers[0].name, "A");
+        assert!(config.active.is_some() && config.dark == Some(true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), all.to_string());
         config.save(&path).unwrap();
-        assert_eq!(on_disk()["font_size"], 500.0);
-        assert_eq!(on_disk()["tab_size"], 0);
-        config.editor.font_size = 14.0;
-        config.save(&path).unwrap();
-        assert_eq!(on_disk()["font_size"], 14.0);
-        assert_eq!(on_disk()["tab_size"], 0);
-        assert_eq!(Config::load(&path).unwrap().editor.tab_size, 1);
-        // Too large even for an `f32`: what is written must be a number that can be read again.
-        fs::write(&path, r#"{"editor":{"font_size":1e300}}"#).unwrap();
         Config::load(&path).unwrap().save(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap().editor.font_size, 40.0);
+        let mut json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (config, json["editor"].take())
     }
 
     #[test]
-    fn an_unknown_auto_save_is_an_error_and_keeps_the_file() {
+    fn a_bad_editor_value_spoils_nothing_and_stays_in_the_file() {
+        use serde_json::json;
+        let default = EditorConfig::default();
+        for (value, tab, delay) in [
+            (json!(-1), 1, 200),
+            (json!(2.5), 3, 200),
+            (json!(4.0), 4, 200),
+            (json!(null), 4, 1000),
+            (json!("4"), 4, 1000),
+            (json!([4]), 4, 1000),
+            (json!(1e300), 16, 60_000),
+        ] {
+            let bad = json!({"tab_size": value, "auto_save_delay_ms": value, "word_wrap": true});
+            let (config, file) = load_and_save(bad);
+            let got = config.editor;
+            assert_eq!(
+                (got.tab_size, got.auto_save_delay_ms),
+                (tab, delay),
+                "{value}"
+            );
+            assert!(got.word_wrap);
+            assert_eq!(file["tab_size"], value);
+            assert_eq!(file["auto_save_delay_ms"], value);
+        }
+        for value in [json!("yes"), json!(null), json!(0)] {
+            let (config, file) = load_and_save(json!({
+                "insert_spaces": value, "word_wrap": value, "font_size": value,
+                "trim_trailing_whitespace": value, "insert_final_newline": value,
+            }));
+            let font_size = if value == 0 { 8.0 } else { 12.0 };
+            assert_eq!(
+                config.editor,
+                EditorConfig {
+                    font_size,
+                    ..default
+                }
+            );
+            for key in [
+                "insert_spaces",
+                "word_wrap",
+                "font_size",
+                "insert_final_newline",
+            ] {
+                assert_eq!(file[key], value, "{key}");
+            }
+        }
+        for value in [json!(null), json!(5), json!([])] {
+            assert_eq!(load_and_save(value).0.editor, default);
+        }
+        let (_, file) = load_and_save(json!({"font_size": 13.7, "tab_size": 0}));
+        assert_eq!(file["font_size"], 13.7);
+    }
+
+    #[test]
+    fn a_kept_value_goes_once_its_setting_is_changed() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
-        let text = r#"{"editor":{"auto_save":"sometimes"}}"#;
-        fs::write(&path, text).unwrap();
-        assert!(Config::load(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::write(&path, r#"{"editor":{"font_size":500,"tab_size":0}}"#).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        let mut set = |size| {
+            let changed = config.change_editor(|e| e.font_size = size);
+            config.save(&path).unwrap();
+            let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["editor"]["tab_size"], 0);
+            (changed, json["editor"]["font_size"].as_f64().unwrap())
+        };
+        // It counts as 40 already.
+        assert_eq!(set(40.0), (false, 500.0));
+        assert_eq!(set(14.0), (true, 14.0));
+        assert_eq!(set(40.0), (true, 40.0));
+    }
+
+    #[test]
+    fn an_unknown_auto_save_reads_as_off_and_stays_in_the_file() {
+        for value in ["sometimes", "OFF", ""] {
+            let (mut config, file) = load_and_save(serde_json::json!({"auto_save": value}));
+            assert_eq!(config.editor, EditorConfig::default());
+            assert_eq!(file["auto_save"], value);
+            assert!(config.change_editor(|e| e.auto_save = AutoSave::AfterDelay));
+            assert!(config.editor_kept.is_empty());
+        }
     }
 
     #[test]
