@@ -68,6 +68,8 @@ pub struct AgentPanel {
     pub tool_ended: bool,
     /// The edit asked about, for `DiffView`.
     diff: DiffState,
+    /// Some of its lines were split.
+    split: bool,
     /// When the pending question was first drawn.
     shown_at: Cell<Option<Instant>>,
     /// The outputs shown, by item.
@@ -112,6 +114,7 @@ impl AgentPanel {
             include_selection: false,
             tool_ended: false,
             diff: DiffState::default(),
+            split: false,
             shown_at: Cell::new(None),
             open: HashMap::new(),
             root: PathBuf::new(),
@@ -295,7 +298,7 @@ impl AgentPanel {
             }
             UiEvent::Ask(approval) => {
                 if let Approval::Edit(edit) = &approval {
-                    self.diff = diff(edit, &self.shown_path(edit));
+                    (self.diff, self.split) = diff(edit, &self.shown_path(edit));
                 }
                 self.items.push(Item::Ask {
                     approval,
@@ -336,7 +339,7 @@ impl Drop for AgentPanel {
 /// `text` with the characters that do not show, or that change how others show, spelled out.
 /// Line ends and tabs stay. Different texts stay different: what stands for something here is
 /// itself spelled out where it is in the text.
-fn visible(text: &str) -> String {
+pub(crate) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (i, c) in text.char_indices() {
         match c {
@@ -370,9 +373,18 @@ fn visible_command(command: &str) -> String {
     visible(command).replace('\n', "\u{240a}\n")
 }
 
+/// The title's words for a diff with split lines.
+pub(crate) fn split_hint(split: bool) -> &'static str {
+    if split {
+        " Long lines are split at \u{21b5}, so line numbers differ from the file."
+    } else {
+        ""
+    }
+}
+
 /// The two texts for the diff. Carriage returns are marked, unless every line of both ends in
 /// CRLF: the diff itself shows no difference between line ends. Long lines are split.
-fn visible_texts(before: &str, after: &str) -> [String; 2] {
+pub(crate) fn visible_texts(before: &str, after: &str) -> [String; 2] {
     let crlf = |t: &str| t.matches('\n').count() == t.matches("\r\n").count();
     let same = crlf(before) && crlf(after);
     [before, after].map(|t| {
@@ -383,7 +395,7 @@ fn visible_texts(before: &str, after: &str) -> [String; 2] {
     })
 }
 
-fn split_long_lines(text: &str) -> String {
+pub(crate) fn split_long_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for mut line in text.split_inclusive('\n') {
         while line.trim_end_matches('\n').len() > MAX_LINE {
@@ -397,8 +409,14 @@ fn split_long_lines(text: &str) -> String {
     out
 }
 
+/// Whether `split_long_lines` split anything to make `text`.
+pub(crate) fn was_split(text: &str) -> bool {
+    // A mark that was in the text itself is spelled out.
+    text.contains(SPLIT)
+}
+
 /// How many rows `line` takes when wrapped, or a few more.
-fn rows(line: &str, columns: usize) -> usize {
+pub(crate) fn rows(line: &str, columns: usize) -> usize {
     let width = |c: char| match c {
         '\t' => 4,
         _ if c.is_ascii() => 1,
@@ -413,12 +431,12 @@ fn rows(line: &str, columns: usize) -> usize {
 
 /// How many characters surely fit beside `taken` points in a panel this wide. A character is
 /// about 7 points; the rest makes up for rows that end early, at a word.
-fn columns(panel: f32, taken: f32) -> usize {
+pub(crate) fn columns(panel: f32, taken: f32) -> usize {
     ((panel - taken) / 10.0).max(1.0) as usize
 }
 
 /// Whether the diff may not fit in its box.
-fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
+pub(crate) fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
     let columns = columns(panel, 140.0);
     let mut total = diff.row_count();
     let hunks = diff.files().iter().flat_map(|f| &f.hunks);
@@ -431,17 +449,18 @@ fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
     total > 12
 }
 
-fn command_is_long(shown: &str, panel: f32) -> bool {
+pub(crate) fn command_is_long(shown: &str, panel: f32) -> bool {
     let columns = columns(panel, 64.0);
     shown.lines().map(|l| rows(l, columns)).sum::<usize>() > 10
 }
 
 // shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
-fn diff(edit: &Edit, path: &str) -> DiffState {
+/// With whether long lines were split.
+fn diff(edit: &Edit, path: &str) -> (DiffState, bool) {
     let [before, after] = visible_texts(&edit.before, &edit.after);
     let mut diff = DiffState::new(vec![FileDiff::from_texts(path, &before, &after)]);
     diff.set_wrap(true); // nothing may hide to the right
-    diff
+    (diff, was_split(&before) || was_split(&after))
 }
 
 impl Ide {
@@ -771,7 +790,7 @@ fn item_view(s: &Ide, i: usize, item: &Item, k: &Kit) -> Option<El> {
 }
 
 /// Scroll bars hide when idle, so a cut text says that there is more.
-fn scroll_hint(long: bool) -> &'static str {
+pub(crate) fn scroll_hint(long: bool) -> &'static str {
     if long {
         " It is long: scroll to read all of it."
     } else {
@@ -806,15 +825,7 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
     let (title, all_of, shown) = match approval {
         Approval::Edit(edit) => {
             let diff = &s.agent.diff;
-            let split = diff.files().iter().flat_map(|f| &f.hunks);
-            let split = split
-                .flat_map(|h| &h.lines)
-                .any(|l| l.text.ends_with(SPLIT));
-            let split = if split {
-                " Long lines are split at \u{21b5}, so line numbers differ from the file."
-            } else {
-                ""
-            };
+            let split = split_hint(s.agent.split);
             let hint = scroll_hint(diff_is_long(diff, panel));
             (
                 format!("Change {}?{hint}{split}", s.agent.shown_path(edit)),
@@ -1220,7 +1231,7 @@ mod tests {
                 before: before.into(),
                 after: after.into(),
             };
-            let d = diff(&edit, "a");
+            let (d, _) = diff(&edit, "a");
             (d.files()[0].deletions(), d.files()[0].additions())
         };
         assert_eq!(edit("a\r\nb\r\n", "a\r\nc\r\n"), (1, 1));
@@ -1236,7 +1247,7 @@ mod tests {
             before: long("OLD"),
             after: long("NEW"),
         };
-        let d = diff(&edit, "a");
+        let (d, _) = diff(&edit, "a");
         let hunks = &d.files()[0].hunks;
         let lines: Vec<_> = hunks.iter().flat_map(|h| &h.lines).collect();
         // `DiffView` makes four bytes of each of these at most, and shows 4096.
@@ -1265,7 +1276,7 @@ mod tests {
                 before: String::new(),
                 after: after.into(),
             };
-            diff_is_long(&diff(&edit, "a"), 320.0)
+            diff_is_long(&diff(&edit, "a").0, 320.0)
         };
         assert!(!long("one\ntwo\n"));
         assert!(long(&format!("{0}\n{0}\n", "word ".repeat(60))));
