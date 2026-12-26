@@ -187,6 +187,27 @@ impl Follow {
         }
         self.queue.retain(|c| c.path != path);
         self.queue.push(change);
+        self.trim_session();
+        true
+    }
+
+    /// Records that a file is gone of which nobody knows any more what the user had in it.
+    fn gone_unknown(&mut self, path: &Path) {
+        self.session.retain(|c| c.path != path);
+        self.queue.retain(|c| c.path != path);
+        self.session.push(Change {
+            path: path.to_owned(),
+            before: String::new(),
+            after: String::new(),
+            eol: Eol::Lf,
+            after_eol: Eol::Lf,
+            origin: Origin::Unknown,
+            gone: true,
+        });
+        self.trim_session();
+    }
+
+    fn trim_session(&mut self) {
         let mut bytes: usize = self.session.iter().map(Change::bytes).sum();
         while self.session.len() > MAX_SESSION || bytes > MAX_BYTES {
             let oldest = self.session.remove(0);
@@ -194,7 +215,6 @@ impl Follow {
             self.cut = true;
             self.queue.retain(|c| c.path != oldest.path);
         }
-        true
     }
 
     /// What `on_disk_change` cannot know about the change it just recorded.
@@ -234,7 +254,7 @@ impl Follow {
         }
     }
 
-    fn knows(&self, path: &Path) -> bool {
+    pub fn knows(&self, path: &Path) -> bool {
         self.baselines.iter().any(|b| b.path == path)
     }
 
@@ -989,11 +1009,18 @@ impl Ide {
                 }
                 continue;
             }
+            if gone && look.wrote.is_some() && !self.follow.knows(&look.path) {
+                self.follow.gone_unknown(&look.path);
+                continue;
+            }
             let git = || git.clone();
             let open = look.open.as_ref().map(|(text, eol)| (text.as_str(), *eol));
             if self.follow.on_disk_change(&look.path, open, &git, after) {
                 let existed = look.existed != Some(false) || look.known || look.wrote.is_some();
                 self.follow.note(&look.path, existed, gone);
+            } else if gone {
+                // Else what comes back would count as a change of an empty file.
+                self.follow.baselines.retain(|b| b.path != look.path);
             }
         }
     }
@@ -1298,6 +1325,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
         let (id, path, target) = (s.tab_id(&c.path), c.path.clone(), c.path.clone());
         let unknown = c.origin == Origin::Unknown;
         let what = match (c.gone, c.origin) {
+            (true, Origin::Unknown) => "Deleted. Can't be reverted: its earlier text is not known.",
             (_, Origin::Unknown) => {
                 "New or unknown. Can't be reverted: its earlier text is not known."
             }

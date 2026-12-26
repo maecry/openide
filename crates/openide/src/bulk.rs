@@ -846,6 +846,76 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_deletion_of_a_file_just_replaced_is_recorded() {
+        use crate::follow::Origin;
+        // More files than follow mode has baselines: the job's text for the first is forgotten.
+        let names: Vec<_> = (0..400).map(|i| format!("f{i:03}.txt")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), &b"needle\n"[..]))
+            .collect();
+        let mut f = fixture(&files);
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        let start = Instant::now();
+        while names.iter().any(|n| bytes(&f, n) != b"pin\n") {
+            assert!(start.elapsed().as_secs() < 10);
+        }
+        fs::remove_file(f.path("f000.txt")).unwrap();
+        finish(&mut f);
+        sync(&mut f.ide, false);
+        let path = f.ide.folder.clone().unwrap().join("f000.txt");
+        let listed = |f: &Fixture| {
+            let [change] = f.ide.follow.session() else {
+                panic!("{}", f.ide.follow.session().len())
+            };
+            assert_eq!(change.path, path);
+            (change.gone, change.origin, change.after.clone())
+        };
+        assert_eq!(listed(&f), (true, Origin::Unknown, String::new()));
+        assert!(!f.ide.follow.knows(&path));
+
+        // `sync` writes its file again: only after the tab for the first time has read it.
+        until(&mut f.ide, false, |s| !s.docs.is_empty());
+        // It comes back: undoing that must not empty it.
+        fs::write(&path, "back\n").unwrap();
+        sync(&mut f.ide, false);
+        assert_eq!(listed(&f), (false, Origin::Unknown, "back\n".to_owned()));
+        f.ide.target = Some(path.clone());
+        f.run("openide.follow.revert");
+        assert!(f.ide.following.refused().unwrap().contains("not known"));
+        f.run("openide.follow.confirmRevert");
+        assert_eq!(bytes(&f, "f000.txt"), b"back\n");
+    }
+
+    #[test]
+    fn renaming_and_deleting_wait_for_the_job() {
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
+        search(&mut f, "needle", "pin");
+        f.ide.files.select("c.txt");
+        f.run("renameFile"); // the name is being typed as the job starts
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        assert!(f.ide.writing());
+        f.ide.files.take_edit();
+        f.ide.rename("c.txt", "d.txt");
+        assert_eq!(notice(&f), BUSY);
+        assert!(f.path("c.txt").exists() && f.ide.files.contains("c.txt"));
+        for id in ["renameFile", "deleteFile"] {
+            f.ide.notice = None;
+            f.run(id);
+            assert_eq!(notice(&f), BUSY, "{id}");
+            assert!(!f.asks() && f.ide.files.editing().is_none(), "{id}");
+        }
+        finish(&mut f);
+        f.ide.rename("c.txt", "d.txt");
+        assert!(f.path("d.txt").exists());
+        f.run("deleteFile");
+        assert!(f.asks());
+    }
+
+    #[test]
     fn a_revert_waits_for_the_job() {
         let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
         f.open("c.txt");

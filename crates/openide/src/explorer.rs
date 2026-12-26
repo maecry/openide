@@ -219,6 +219,9 @@ impl Ide {
     }
 
     pub fn start_rename(&mut self) {
+        if self.refuse_unfinished() {
+            return;
+        }
         let Some(id) = self.selected_id() else { return };
         let Some(name) = self.files.get(&id).map(|n| n.name.clone()) else {
             return;
@@ -248,6 +251,8 @@ impl Ide {
         } else if new.is_some() {
             // Never an existing file.
             Some(fs::File::create_new(root.join(&to)).map(drop))
+        } else if self.refuse_unfinished() {
+            None
         } else {
             Some(self.move_entry(&root.join(id), &root.join(&to)))
         };
@@ -295,6 +300,9 @@ impl Ide {
     }
 
     pub fn ask_delete(&mut self) {
+        if self.refuse_unfinished() {
+            return;
+        }
         let (Some(root), Some(id)) = (&self.folder, self.selected_id()) else {
             return;
         };
