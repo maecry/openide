@@ -397,6 +397,54 @@ mod tests {
         assert!(fs::metadata(&path).unwrap().file_attributes() & HIDDEN != 0);
     }
 
+    /// What `icacls` says of the file, or `None` if it does not work here.
+    #[cfg(windows)]
+    fn rights(path: &Path, change: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(change)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(text)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_keeps_rights_streams_and_the_creation_time() {
+        use std::io::Read;
+        let (dir, path) = write(b"one");
+        let stream = PathBuf::from(format!("{}:note", path.display()));
+        fs::write(&stream, "kept").unwrap();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        // Tighter than the folder: nothing inherited, and only this user.
+        let only = format!("{user}:F");
+        let set = rights(&path, &["/inheritance:r", "/grant:r", &only]);
+        if set.is_none() {
+            println!("icacls does not work here: the rights are not checked");
+        }
+        let before = rights(&path, &[]);
+        let made = fs::metadata(&path).unwrap().created().unwrap();
+        // Else a new file could have the same time by chance.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut doc = open(&path);
+        let mut reader = fs::File::open(&path).unwrap();
+        for n in 0..2 {
+            doc.text.insert("x");
+            doc.save(None).unwrap();
+            assert_eq!(rights(&path, &[]), before, "save {n}");
+            assert_eq!(fs::read_to_string(&stream).unwrap(), "kept");
+            assert_eq!(fs::metadata(&path).unwrap().created().unwrap(), made);
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"xxone");
+        // It was replaced, not written in place.
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "one");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(set.is_none() || before.is_some_and(|b| !b.contains("(I)")));
+    }
+
     #[test]
     fn a_save_does_not_go_over_a_change_unless_told() {
         let (dir, path) = write(b"one");

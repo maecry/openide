@@ -62,26 +62,29 @@ impl From<io::Error> for Stop {
     }
 }
 
+/// A path as the system's own functions take it.
+#[cfg(windows)]
+pub fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    // For paths over 260 characters. What starts with `\\` has it already.
+    let long = if path.to_string_lossy().starts_with(r"\\") {
+        ""
+    } else {
+        r"\\?\"
+    };
+    let units = long.encode_utf16().chain(path.as_os_str().encode_wide());
+    units.chain([0]).collect()
+}
+
 /// Renames, but never onto an entry that is there, not even one made this very moment. Both are
 /// real paths, as `entry_path` gives them.
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "that name exists already");
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         unsafe extern "system" {
             fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
         }
-        let wide = |path: &Path| -> Vec<u16> {
-            // For paths over 260 characters. What starts with `\\` has it already.
-            let long = if path.to_string_lossy().starts_with(r"\\") {
-                ""
-            } else {
-                r"\\?\"
-            };
-            let units = long.encode_utf16().chain(path.as_os_str().encode_wide());
-            units.chain([0]).collect()
-        };
         let (from, to) = (wide(from), wide(to));
         // SAFETY: both end with a zero and outlive the call. `fs::rename` passes the flag that
         // replaces; without it the system refuses.
