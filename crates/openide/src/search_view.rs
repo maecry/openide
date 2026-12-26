@@ -477,7 +477,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
             "openide.search.toggleReplace",
         ))
         .child(run);
-    let ready = search.can_replace() && !s.unfinished();
+    let ready = search.can_replace() && !s.writing();
     // Of the last file of a search that was cut only some matches may be listed.
     let whole = ready && !search.cut;
     let replace = search.show_replace.then(|| {

@@ -140,7 +140,7 @@ fn were(n: usize, one: &str) -> String {
 }
 
 /// The first three.
-fn list(names: &[String]) -> String {
+pub fn list(names: &[String]) -> String {
     let shown = names[..names.len().min(3)].join(", ");
     match names.len() {
         n @ 4.. => format!("{shown} and {} more", n - 3),
@@ -153,19 +153,25 @@ fn stamp_of(path: &Path) -> io::Result<Stamp> {
     Ok((meta.modified().ok(), meta.len()))
 }
 
+/// Makes a file or folder in `dir` that does not have its name yet.
+pub fn new_temp<T>(dir: &Path, make: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
+    let mut n = 0;
+    loop {
+        let temp = dir.join(format!("{TEMP}{n}"));
+        match make(&temp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            made => return Ok((temp, made?)),
+        }
+    }
+}
+
 /// Puts `bytes` in place of what the file holds: all of them, or on any failure none. False, and
 /// nothing changed, if the file no longer has `stamp`.
 // shortcut: on Windows the new file has the folder's rights and none of the old one's attributes,
 // and other hard links to the old one keep its text; use `ReplaceFileW` if someone needs them kept.
 pub fn write_whole(path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> {
-    let mut n = 0;
-    let (mut file, temp) = loop {
-        let temp = path.with_file_name(format!("{TEMP}{n}"));
-        match File::create_new(&temp) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
-            file => break (file?, temp),
-        }
-    };
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let (temp, mut file) = new_temp(dir, |p| File::create_new(p))?;
     let write = || {
         #[cfg(unix)]
         file.set_permissions(fs::metadata(path)?.permissions())?;
@@ -289,7 +295,7 @@ impl Ide {
     /// "e": "Replace". A document with unsaved edits is changed and not saved. What is no longer as
     /// the edit says is left alone, and a notice says so.
     pub fn bulk_edit(&mut self, what: &'static str, edits: Vec<FileEdit>, ask: bool) {
-        if self.refuse_unfinished() {
+        if self.refuse_writing() {
             return;
         }
         if edits.len() > MAX_FILES {
@@ -354,6 +360,9 @@ impl Ide {
     }
 
     pub fn confirm_bulk(&mut self) {
+        if self.refuse_writing() {
+            return;
+        }
         if let Some((edits, _)) = self.bulk.asked.take() {
             self.start_bulk(edits);
         }
@@ -465,7 +474,17 @@ impl Ide {
 
     /// Whether the app writes files for the user. What the watcher tells waits until it has ended.
     pub fn writing(&self) -> bool {
-        self.bulk.running()
+        self.bulk.running() || self.copying.is_some()
+    }
+
+    /// `writing`, and says so. For what must not get in the way of a job, or must be known to
+    /// follow mode as the user's work before the job has ended.
+    pub fn refuse_writing(&mut self) -> bool {
+        let busy = self.writing();
+        if busy {
+            self.notice = Some(BUSY.to_owned());
+        }
+        busy
     }
 
     /// Whether a job runs that must not be broken off by closing the window or the folder.
@@ -486,7 +505,7 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Fixture, sync, until};
+    use crate::testing::{Fixture, link_dir, sync, until};
     use crate::text_pos::Spot;
     use rune::TextEdit;
     use std::time::{Duration, Instant};
@@ -1078,17 +1097,6 @@ mod tests {
         let stamp = stamp_of(&f.path("dir")).unwrap();
         assert!(write_whole(&f.path("dir"), b"new", stamp).is_err());
         no_temp_file(&f);
-    }
-
-    fn link_dir(target: &Path, link: &Path) -> bool {
-        #[cfg(unix)]
-        return std::os::unix::fs::symlink(target, link).is_ok();
-        #[cfg(windows)]
-        std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([link, target])
-            .output()
-            .is_ok_and(|o| o.status.success())
     }
 
     fn edit(path: PathBuf, new: &str) -> FileEdit {

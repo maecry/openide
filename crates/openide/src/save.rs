@@ -14,7 +14,7 @@ pub enum Then {
 }
 
 /// Whether both name one file, also if it is not there (any more).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     a == b || cfg!(windows) && lower(a) == lower(b)
 }

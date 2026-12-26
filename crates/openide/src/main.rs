@@ -10,6 +10,7 @@ mod commands;
 mod doc;
 mod editor;
 mod explorer;
+mod file_ops;
 mod find;
 mod follow;
 mod inline_edit;

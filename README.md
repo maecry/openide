@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree, tabs, an editor with find and replace, untitled files and Save As, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste (also from and to the Windows Explorer), tabs, an editor with find and replace, untitled files and Save As, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -20,6 +20,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
 | Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
 | Ctrl+Shift+E | Go to the file tree |
+| F2, Delete, Ctrl+C, Ctrl+V in the file tree | Rename, move to the recycle bin (asks first), copy, paste into the selected folder |
 | Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
@@ -43,7 +44,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
 - On Windows a file changed by Replace takes the access rights of its folder, loses attributes such as hidden and any alternate data streams, and is no longer the same file as its hard links.
 - What another program writes into a file in the instant between Replace's last look at it and its own write is lost.
-- If OpenIDE or the computer stops in the middle of a Replace, a file named `.openide-tmp-` and a number can stay in the folder. OpenIDE does not show it. It may be deleted.
+- A paste in the file tree never replaces: the copy gets another name. It leaves out links, stops at 10,000 files and folders or 2 GB, and ends when the window closes or another folder opens. A file that cannot be read leaves out the folder it is in. On Windows the copies do not keep times, attributes and alternate data streams, so also not the mark that a file came from the internet.
+- A click on a file gives the keyboard to the editor. Press Ctrl+Shift+E before F2, Delete, Ctrl+C or Ctrl+V are to act on the file.
+- If OpenIDE or the computer stops in the middle of a Replace or a paste, a file or folder named `.openide-tmp-` and a number can stay in the folder. OpenIDE does not show it. It may be deleted.
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.

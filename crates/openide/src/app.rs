@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use openide_agent::config::Config;
 use openide_agent::workspace::Workspace;
 use rune::{
-    CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, KeyEvent, PointerPress, Tx, Waker,
-    col, el, row,
+    ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, KeyEvent,
+    PointerPress, Tx, Waker, col, el, row,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -20,6 +20,7 @@ use crate::agent_panel::{self, AgentPanel};
 use crate::bulk::{BUSY, Bulk};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, Opened};
+use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
@@ -64,6 +65,12 @@ pub struct Ide {
     pub find: Option<Find>,
     pub search: Search,
     pub bulk: Bulk,
+    /// Files and folders being pasted.
+    pub copying: Option<CopyJob>,
+    /// What the user is asked about moving, and where to.
+    pub moving: Option<(PathBuf, PathBuf)>,
+    /// The folder a dragged row would go into now: its id, or "" for the root.
+    pub drop_on: Option<String>,
     /// Whether `Effect::ShowMatch` scrolls to the selection, also without the find bar.
     pub reveal: bool,
     pub file_list: FileList,
@@ -151,6 +158,10 @@ pub enum Effect {
     /// Move a file or folder to the recycle bin.
     Trash(PathBuf),
     Copy(String),
+    /// Put a file or folder on the clipboard, for the explorer and for other programs.
+    CopyFile(PathBuf),
+    /// Copy the clipboard's files into the explorer's folder.
+    PasteFiles,
     /// Send the clipboard's text to the terminal with this id.
     PasteIntoTerminal(u64),
 }
@@ -191,6 +202,9 @@ impl Ide {
             find: None,
             search: Search::default(),
             bulk: Bulk::default(),
+            copying: None,
+            moving: None,
+            drop_on: None,
             reveal: false,
             file_list: FileList::default(),
             watch: None,
@@ -269,6 +283,7 @@ impl Ide {
                 return;
             }
         };
+        let stopped = self.stop_copy();
         self.files = files;
         self.folder = Some(root.clone());
         self.agent.new_chat();
@@ -279,7 +294,7 @@ impl Ide {
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
         self.cfg.last_folder = Some(root.clone());
-        self.notice = None;
+        self.notice = stopped.then(|| "Copying was stopped.".to_owned());
         self.save_cfg();
         self.watch = Watch::new(&root, self.wake_handle())
             .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))
@@ -627,6 +642,7 @@ impl Ide {
     fn shut_down(&mut self) {
         self.search.stop();
         self.bulk.stop();
+        self.stop_copy();
         self.agent.shut_down();
         // Killing takes a moment each. The scope waits for all of them.
         std::thread::scope(|scope| {
@@ -714,6 +730,13 @@ impl Ide {
                 ),
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::Copy(text) => tx.copy(text),
+                Effect::CopyFile(path) => {
+                    let text = path.to_string_lossy().into_owned();
+                    tx.copy_rich(ClipboardContent::new(text).with_files([path]))
+                }
+                Effect::PasteFiles => {
+                    tx.read_clipboard(|s: &mut Ide, got, _| s.paste_entries(got.files().to_vec()))
+                }
                 Effect::PasteIntoTerminal(id) => {
                     tx.read_clipboard(move |s: &mut Ide, got, _| s.pasted(id, got.text()))
                 }
@@ -770,6 +793,7 @@ pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
 pub fn poll(ide: &mut Ide) -> bool {
     // First: the watcher's news waits for it.
     ide.pump_bulk()
+        | ide.pump_copy()
         | ide.pump_watch()
         | ide.pump_file_list()
         | ide.pump_settings()

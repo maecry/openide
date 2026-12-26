@@ -103,6 +103,9 @@ Tree::new(|s: &Ide| &s.files, |s: &mut Ide| &mut s.files, FileNode::label).name(
     .on_rename(|s: &mut Ide, id, new_name, _| ..)          // started by s.files.begin_edit_stem(&id, name)
     .build(s, k).grow(1.0).min_h(0.0)                       // .on_background_menu for the empty space below the rows
 // TreeModel has no remove: build a new model and copy what stays (`explorer::refresh`). That drops an inline edit in progress.
+// Dragging rows: .on_drag_payload(|s, id| Some(DragPayload::new(DraggedEntry(id.to_owned())))), and in .row_el(|s, node, row, el| ..)
+// el.on_payload_drop_as(|s: &mut Ide, d: &DraggedEntry, _, tx| ..).on_payload_hover(|s: &mut Ide, h: &PayloadHover, _| ..h.over()..).
+// The innermost target gets the drop. One that refuses it (`accepts_payload`) hands it to the element around it: take it and do nothing.
 // Tabs. State: tab_drag: TabDragState::new(). Tab key: "t-<id>", also what the strip measures by: do not re-key. Middle click closes.
 TabStrip::new("tabs", TabOrientation::Horizontal).tabs(s.tabs.iter().map(|t| TabItem::new(t.id.as_str(), t.name.as_str())))
     .active(s.active.as_deref()).viewport_width(cx.layout_size("tabs").map(|z| z[0])).drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
@@ -174,6 +177,18 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.
+
+- Files on the clipboard: `tx.copy_rich(ClipboardContent::new(text).with_files([path]))`, and `.files()` in `tx.read_clipboard(..)`. Windows gets the files
+  only, not the text beside them. Headless the clipboard is in memory: copy in the app, then paste. The script's `clipboard` step cannot hold files.
+
+## Files the user moves and copies
+- `Ide::refuse_writing()` first in whatever renames, moves, deletes or writes many files: one job at a time, since the watcher's news waits for the
+  job and `follow.own` holds for 3 s only. `refuse_unfinished()` is for what may break off a copy: closing the window, another folder.
+- Renaming: `Ide::move_entry` (tabs, follow mode, file list). A new name for the user's own files needs `list_files_again()` at once: a file
+  that is not in the list counts as an agent's new one, and undoing its change deletes it.
+- `Ide::open_below(path)` finds a tab whose file is there or was: its name is taken although nothing is on disk.
+- A scripted `drag` with `key` and `to` starts a payload drag. To see it halfway leave out `--settle` and end inside its `dur`.
+- A click on a file gives the keyboard to the editor. For F2, Delete, Ctrl+C and Ctrl+V in a script: `{"focus_key":"explorer/tree"}` after it.
 
 ## Terminal
 - `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user

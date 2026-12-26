@@ -103,6 +103,14 @@ pub struct Row {
 }
 
 impl Ide {
+    /// Right after the user's own files got other names: a file that is not in the list counts as
+    /// an agent's new one, and undoing that deletes it.
+    pub fn list_files_again(&mut self) {
+        if let Some(root) = self.folder.clone() {
+            self.file_list.build(root, self.wake_handle());
+        }
+    }
+
     pub fn quick_open(&mut self) {
         let Some(root) = self.folder.clone() else {
             return;

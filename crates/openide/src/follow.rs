@@ -325,6 +325,20 @@ impl Follow {
         self.own.insert(path.to_owned(), (now, hash));
     }
 
+    /// The app itself moved a file or folder. What it holds is as well known as before.
+    pub fn moved(&mut self, from: &Path, to: &Path) {
+        self.own(from);
+        self.own(to);
+        self.session.retain(|c| !c.path.starts_with(from));
+        self.queue.retain(|c| !c.path.starts_with(from));
+        self.baselines.retain(|b| !b.path.starts_with(to));
+        for b in &mut self.baselines {
+            if let Some(path) = moved_path(&b.path, from, to) {
+                b.path = path;
+            }
+        }
+    }
+
     /// Drops all that is known about a file or folder that is no longer there.
     pub fn forget(&mut self, path: &Path) {
         self.session.retain(|c| !c.path.starts_with(path));
@@ -340,6 +354,16 @@ impl Follow {
         let fresh = above.filter(|(at, _)| now < *at + OWN);
         fresh.max_by_key(|(at, _)| *at).map(|(_, hash)| *hash)
     }
+}
+
+/// Where `path` is after `from` became `to`. `None` if it was not in there.
+pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // Joining an empty path would add a separator.
+    Some(match rest.as_os_str().is_empty() {
+        true => to.to_owned(),
+        false => to.join(rest),
+    })
 }
 
 /// Of a text with `\n` line endings.
@@ -1143,7 +1167,7 @@ impl Ide {
             return;
         };
         // The job could write over this right after its last look at the file, or this over it.
-        if self.bulk.running() {
+        if self.writing() {
             return self.following.refused = Some(BUSY.to_owned());
         }
         let now = match self.revertible(&change) {

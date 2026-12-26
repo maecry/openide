@@ -34,7 +34,9 @@ pub fn applies(id: &str, place: Place) -> bool {
     match id {
         COPY | PASTE => place == Place::Terminal,
         TOGGLE_TERMINAL | FOCUS_EDITOR => true,
-        "renameFile" | "deleteFile" => place == Place::Explorer,
+        "renameFile" | "deleteFile" | "filesExplorer.copy" | "filesExplorer.paste" => {
+            place == Place::Explorer
+        }
         _ => place != Place::Terminal,
     }
 }
@@ -174,10 +176,18 @@ impl Commands {
             s.set_find_option(|o| o.regex ^= true)
         });
         add("explorer.newFile", "New File", Ide::new_file);
+        add("explorer.newFolder", "New Folder", Ide::new_folder);
+        add("openide.move.confirm", "", Ide::confirm_move);
+        add("filesExplorer.copy", "Copy File", Ide::copy_entry);
+        add("filesExplorer.paste", "Paste File", |s| {
+            s.effects.push(Effect::PasteFiles)
+        });
         add("renameFile", "Rename", Ide::start_rename);
         add("deleteFile", "Delete", Ide::ask_delete);
         add("openide.delete.confirm", "", |s| {
-            if let Some(path) = s.target.take() {
+            if s.refuse_writing() {
+                s.target = None;
+            } else if let Some(path) = s.target.take() {
                 s.effects.push(Effect::Trash(path));
             }
         });
@@ -230,6 +240,7 @@ impl Commands {
             s.overlay = Overlay::None;
             s.target = None;
             s.bulk.asked = None;
+            s.moving = None;
         });
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
@@ -290,6 +301,10 @@ impl Commands {
         c.bind("mod+,", "workbench.action.openSettings");
         c.bind("f3", "editor.action.nextMatchFindAction");
         c.bind("shift+f3", "editor.action.previousMatchFindAction");
+        c.bind("f2", "renameFile");
+        c.bind("delete", "deleteFile");
+        c.bind("mod+c", "filesExplorer.copy");
+        c.bind("mod+v", "filesExplorer.paste");
         c.bind("mod+`", TOGGLE_TERMINAL);
         c.bind("mod+1", FOCUS_EDITOR);
         c.bind("mod+shift+c", COPY);
@@ -465,6 +480,23 @@ mod tests {
                     .iter()
                     .all(|p| !applies(id, *p))
             );
+        }
+    }
+
+    #[test]
+    fn explorer_keys_count_only_in_the_explorer() {
+        let commands = Commands::default_set();
+        for (keys, id) in [
+            ("f2", "renameFile"),
+            ("delete", "deleteFile"),
+            ("mod+c", "filesExplorer.copy"),
+            ("mod+v", "filesExplorer.paste"),
+        ] {
+            assert_eq!(commands.for_keys(keys), Some(id));
+            assert!(applies(id, Place::Explorer));
+            for place in [Place::Editor, Place::Terminal, Place::Elsewhere] {
+                assert!(!applies(id, place), "{id}");
+            }
         }
     }
 

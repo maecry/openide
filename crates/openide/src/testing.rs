@@ -1,7 +1,7 @@
 //! What the tests of several modules share.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::app::{Ide, Overlay, name, poll};
@@ -18,7 +18,9 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("work")).unwrap();
         for f in files {
-            fs::write(dir.path().join("work").join(f), "text\n").unwrap();
+            let path = dir.path().join("work").join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "text\n").unwrap();
         }
         let mut ide = Ide::new(dir.path().join("cfg/config.json"));
         ide.open_folder(dir.path().join("work"));
@@ -93,4 +95,16 @@ pub(crate) fn sync(ide: &mut Ide, in_editor: bool) {
         all.any(|c| c.path == path && c.after == text)
     });
     ide.follow.unlist(&path);
+}
+
+/// False if this system lets the tests make no link.
+pub(crate) fn link_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }

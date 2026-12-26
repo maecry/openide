@@ -9,14 +9,23 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 use ignore::gitignore::Gitignore;
 use openide_agent::tools::in_git_repo;
-use rune::{El, Tx, col, text};
+use openide_agent::workspace::Workspace;
+use rune::{DragPayload, El, PayloadHover, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
 
+use crate::agent_panel::visible;
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
 use crate::bulk::TEMP;
+use crate::doc::Doc;
+use crate::follow::moved_path;
+use crate::save::same_file;
 
 /// Ends the id of the row a new file's name is typed in. A real path never holds `//`.
 const NEW: &str = "//new";
+/// The same for a new folder.
+const NEW_DIR: &str = "//newdir";
+/// What a dragged row carries: its id.
+pub struct DraggedEntry(pub String);
 
 /// Node ids are paths from the root, with `/` between names.
 pub type Files = TreeModel<FileNode<()>>;
@@ -102,9 +111,15 @@ fn insert(files: &mut Files, parent: Option<&str>, node: FileNode<()>) {
     }
 }
 
-/// A file being named, then folders, then files.
+/// The folder that holds `id`, "" for the root.
+fn parent_id(id: &str) -> &str {
+    id.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// What is being named, then folders, then files.
 fn order(a: &FileNode<()>, b: &FileNode<()>) -> Ordering {
-    let rank = |n: &FileNode<()>| (!n.path.ends_with(NEW), !n.dir);
+    let named = |id: &str| id.ends_with(NEW) || id.ends_with(NEW_DIR);
+    let rank = |n: &FileNode<()>| (!named(&n.path), !n.dir);
     rank(a)
         .cmp(&rank(b))
         .then_with(|| natural_cmp(&a.name, &b.name))
@@ -176,7 +191,7 @@ impl Ide {
     }
 
     /// Reads a folder that is opened for the first time.
-    fn load_folder(&mut self, id: &str) {
+    pub fn load_folder(&mut self, id: &str) {
         if !self.files.has_children(id)
             && let Some(root) = &self.folder
             && let Err(e) = load(&mut self.files, root, Some(id))
@@ -185,31 +200,45 @@ impl Ide {
         }
     }
 
-    fn selected_id(&self) -> Option<String> {
+    pub fn selected_id(&self) -> Option<String> {
         self.files.selected().next().map(str::to_owned)
     }
 
-    /// Adds a row for typing a name in the selected folder, or beside the selected file.
+    /// The selected folder, or that of the selected file. `None` for the root.
+    pub fn selected_folder(&self) -> Option<String> {
+        let id = self.selected_id()?;
+        if self.files.is_branch(&id) {
+            Some(id)
+        } else {
+            self.files.parent(&id).map(str::to_owned)
+        }
+    }
+
     pub fn new_file(&mut self) {
+        self.name_new(NEW);
+    }
+
+    pub fn new_folder(&mut self) {
+        if !self.refuse_writing() {
+            self.name_new(NEW_DIR);
+        }
+    }
+
+    /// Adds a row for typing a name in the selected folder, or beside the selected file.
+    fn name_new(&mut self, end: &str) {
         if self.folder.is_none() {
             return;
         }
-        let dir = self.selected_id().and_then(|id| {
-            if self.files.is_branch(&id) {
-                Some(id)
-            } else {
-                self.files.parent(&id).map(str::to_owned)
-            }
-        });
+        let dir = self.selected_folder();
         if let Some(dir) = &dir {
             self.load_folder(dir);
         }
-        let row = format!("{}{NEW}", dir.as_deref().unwrap_or(""));
+        let row = format!("{}{end}", dir.as_deref().unwrap_or(""));
         let node = FileNode {
             name: String::new(),
             path: row.clone(),
-            dir: false,
-            data: Some(()),
+            dir: end == NEW_DIR,
+            data: (end == NEW).then_some(()),
         };
         insert(&mut self.files, dir.as_deref(), node);
         self.files.sort_by(order);
@@ -219,7 +248,7 @@ impl Ide {
     }
 
     pub fn start_rename(&mut self) {
-        if self.refuse_unfinished() {
+        if self.refuse_writing() {
             return;
         }
         let Some(id) = self.selected_id() else { return };
@@ -231,13 +260,15 @@ impl Ide {
         self.effects.push(Effect::ShowRow(id));
     }
 
-    /// Gives row `id` the typed name: creates the file if the row is for a new one, else renames.
+    /// Gives row `id` the typed name: creates the file or folder if the row is for a new one,
+    /// else renames.
     pub fn rename(&mut self, id: &str, name: &str) {
         let Some(root) = self.folder.clone() else {
             return;
         };
-        let new = id.strip_suffix(NEW);
-        let dir = new.unwrap_or_else(|| id.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let new_file = id.strip_suffix(NEW);
+        let new_dir = id.strip_suffix(NEW_DIR);
+        let dir = new_file.or(new_dir).unwrap_or_else(|| parent_id(id));
         let name = name.trim();
         let to = if dir.is_empty() {
             name.to_owned()
@@ -248,22 +279,27 @@ impl Ide {
             None
         } else if name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             Some(Err(io::Error::other("this name is not allowed")))
-        } else if new.is_some() {
+        } else if new_file.is_some() {
             // Never an existing file.
             Some(fs::File::create_new(root.join(&to)).map(drop))
-        } else if self.refuse_unfinished() {
+        } else if self.refuse_writing() {
             None
+        } else if new_dir.is_some() {
+            // Not through a link that leads out of the opened folder. Fails if anything is there.
+            let path =
+                Workspace::new(&root).and_then(|ws| ws.resolve_new(&to).map_err(io::Error::other));
+            Some(path.and_then(fs::create_dir))
         } else {
             Some(self.move_entry(&root.join(id), &root.join(&to)))
         };
-        // Also takes away the row of a new file.
+        // Also takes away the row of a new one.
         refresh(&mut self.files, &root, |f| f == dir);
         match done {
             None => {}
             Some(Ok(())) => {
                 self.file_list.stale = true;
                 self.files.select(&to);
-                if new.is_some() {
+                if new_file.is_some() {
                     self.open_for_user(&root.join(&to));
                 }
             }
@@ -271,36 +307,134 @@ impl Ide {
         }
     }
 
-    /// Renames on disk, and open documents with it.
-    fn move_entry(&mut self, from: &Path, to: &Path) -> io::Result<()> {
-        let (from, to) = (entry_path(from)?, entry_path(to)?);
+    /// An open document whose file is `path`, or below it, also if that is no longer there.
+    pub fn open_below(&self, path: &Path) -> Option<&Doc> {
+        let below = |d: &&Doc| d.path.ancestors().any(|above| same_file(above, path));
+        self.docs.iter().find(below)
+    }
+
+    /// Whether `from` can become `to` and take no other entry's place.
+    fn check_free(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if same_entry(from, to) {
+            return Ok(());
+        }
         // The system would replace the other file without a word.
-        if to.symlink_metadata().is_ok() && !same_entry(&from, &to) {
+        if to.symlink_metadata().is_ok() {
             return Err(io::Error::other("that name exists already"));
         }
         // A file that was deleted may still be open.
-        if self.docs.iter().any(|d| d.path == to) {
+        if self.open_below(to).is_some() {
             return Err(io::Error::other("a file with that name is open"));
-        }
-        fs::rename(&from, &to)?;
-        self.follow.own(&from);
-        self.follow.own(&to);
-        self.follow.forget(&from);
-        for doc in &mut self.docs {
-            if let Ok(rest) = doc.path.strip_prefix(&from) {
-                // Joining an empty path would add a separator.
-                doc.path = if rest.as_os_str().is_empty() {
-                    to.clone()
-                } else {
-                    to.join(rest)
-                };
-            }
         }
         Ok(())
     }
 
+    /// Renames on disk, and open documents with it.
+    fn move_entry(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (entry_path(from)?, entry_path(to)?);
+        self.check_free(&from, &to)?;
+        fs::rename(&from, &to)?;
+        self.follow.moved(&from, &to);
+        for doc in &mut self.docs {
+            if let Some(path) = moved_path(&doc.path, &from, &to) {
+                doc.path = path;
+            }
+        }
+        self.list_files_again();
+        Ok(())
+    }
+
+    /// Asks whether to move an entry into a folder, "" for the root. For a drop, so what changes
+    /// nothing is passed over.
+    pub fn ask_move(&mut self, id: &str, folder: &str) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        if folder == id
+            || folder == parent_id(id)
+            || self.files.editing().is_some()
+            || !matches!(self.overlay, Overlay::None)
+            || self.refuse_writing()
+        {
+            return;
+        }
+        let (from, to) = match self.plan_move(&root, id, folder) {
+            Ok(plan) => plan,
+            Err(e) => {
+                let (id, e) = (visible(id), visible(&e));
+                self.notice = Some(format!("Could not move {id}: {e}"));
+                return;
+            }
+        };
+        // The same folder by way of a link.
+        if from == to {
+            return;
+        }
+        let into = match to.parent() {
+            Some(dir) if dir != root => self.tab_id(dir),
+            _ => name(&root),
+        };
+        self.overlay = Overlay::Confirm(Confirm {
+            message: format!("Move {} into {}?", visible(&name(&from)), visible(&into)),
+            buttons: vec![
+                ("Move", "openide.move.confirm"),
+                ("Cancel", "openide.confirm.cancel"),
+            ],
+            focus: "explorer/tree",
+        });
+        self.moving = Some((from, to));
+    }
+
+    /// The real paths, both in the open folder. A link that is moved is not followed.
+    fn plan_move(&self, root: &Path, id: &str, folder: &str) -> Result<(PathBuf, PathBuf), String> {
+        let ws = Workspace::new(root).map_err(|e| e.to_string())?;
+        let file = name(Path::new(id));
+        let from = ws.resolve(parent_id(id))?.join(&file);
+        from.symlink_metadata().map_err(|e| e.to_string())?;
+        let dir = ws.resolve(folder)?;
+        if dir.starts_with(&from) {
+            return Err("a folder cannot go into itself".to_owned());
+        }
+        let to = dir.join(file);
+        if from != to {
+            self.check_free(&from, &to).map_err(|e| e.to_string())?;
+        }
+        Ok((from, to))
+    }
+
+    pub fn confirm_move(&mut self) {
+        let Some((from, to)) = self.moving.take() else {
+            return;
+        };
+        if self.refuse_writing() {
+            return;
+        }
+        // A folder on the way may have become a link since the question.
+        let same = |p: &Path| self.is_inside(p) && entry_path(p).is_ok_and(|real| real == p);
+        let moved = if same(&from) && same(&to) {
+            self.move_entry(&from, &to)
+        } else {
+            Err(io::Error::other("its folder is no longer there"))
+        };
+        if let Some(root) = &self.folder {
+            refresh(&mut self.files, root, |_| true);
+        }
+        if let Err(e) = moved {
+            let file = visible(&name(&from));
+            self.notice = Some(format!("Could not move {file}: {e}"));
+            return;
+        }
+        let id = self.tab_id(&to);
+        let folder = parent_id(&id);
+        if self.files.is_branch(folder) {
+            self.load_folder(folder);
+            self.files.set_expanded(folder, true);
+        }
+        self.files.select(&id);
+    }
+
     pub fn ask_delete(&mut self) {
-        if self.refuse_unfinished() {
+        if self.refuse_writing() {
             return;
         }
         let (Some(root), Some(id)) = (&self.folder, self.selected_id()) else {
@@ -338,6 +472,26 @@ impl Ide {
     }
 }
 
+/// Takes a dragged row that is dropped on `el` into `folder`, "" for the root.
+fn drop_into(el: El, folder: String) -> El {
+    let over = folder.clone();
+    el.on_payload_drop_as(move |s: &mut Ide, dragged: &DraggedEntry, _, tx| {
+        s.ask_move(&dragged.0, &folder);
+        s.run_effects(tx);
+    })
+    .on_payload_hover(move |s: &mut Ide, hover: &PayloadHover, _| {
+        let Some(DraggedEntry(id)) = hover.downcast_ref() else {
+            return;
+        };
+        let below = Path::new(&over).starts_with(id);
+        if hover.over() && over != parent_id(id) && !below {
+            s.drop_on = Some(over.clone());
+        } else if s.drop_on.as_ref() == Some(&over) {
+            s.drop_on = None;
+        }
+    })
+}
+
 pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
     let pane = col().w_full().h_full();
     let Some(folder) = &s.folder else {
@@ -350,6 +504,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
         .unwrap_or(folder.as_os_str())
         .to_string_lossy()
         .into_owned();
+    let lit = k.alpha(k.c.text_accent, 0.16);
     let tree = Tree::new(
         |s: &Ide| &s.files,
         |s: &mut Ide| &mut s.files,
@@ -373,6 +528,16 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
         s.files.clear_selection();
         s.menu = Some(at);
     })
+    .on_drag_payload(|s: &Ide, id| {
+        let typing = s.files.editing().is_some();
+        (!typing).then(|| DragPayload::new(DraggedEntry(id.to_owned())))
+    })
+    .row_el(move |s: &Ide, node, row, el| {
+        let folder = if node.dir { row.id } else { parent_id(row.id) };
+        let el = drop_into(el, folder.to_owned());
+        let over = !folder.is_empty() && s.drop_on.as_deref() == Some(folder);
+        if over { el.fill(lit) } else { el }
+    })
     // Effects are left for the next poll: the tree takes the keyboard after this.
     .on_rename(|s: &mut Ide, id, name, _| s.rename(id, name))
     .on_rename_cancel(|s: &mut Ide, id, _| s.rename(id, ""))
@@ -393,19 +558,30 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
                 .truncate(),
         )
         .child(tree);
-    let item = |id: &'static str| {
-        MenuItem::new(s.commands.title(id))
+    let mut pane = drop_into(pane, String::new());
+    if s.drop_on.as_deref() == Some("") {
+        pane = pane.fill(lit);
+    }
+    let item = |label: &'static str, id: &'static str| {
+        MenuItem::new(label)
             .key(format!("explorer/{id}"))
             .on_select_tx(move |s: &mut Ide, tx: &mut Tx| {
                 s.menu = None;
                 run_command(s, id, tx);
             })
     };
-    let mut menu = context_menu("explorer/menu", pane, s.menu).item(item("explorer.newFile"));
-    if s.selected_id().is_some() {
+    let selected = s.selected_id().is_some();
+    let mut menu = context_menu("explorer/menu", pane, s.menu)
+        .item(item("New File", "explorer.newFile"))
+        .item(item("New Folder", "explorer.newFolder"));
+    if selected {
+        menu = menu.item(item("Copy", "filesExplorer.copy"));
+    }
+    menu = menu.item(item("Paste", "filesExplorer.paste"));
+    if selected {
         menu = menu
-            .item(item("renameFile"))
-            .item(item("deleteFile").danger(true));
+            .item(item("Rename", "renameFile"))
+            .item(item("Delete", "deleteFile").danger(true));
     }
     menu.on_close(|s: &mut Ide| s.menu = None).build(k, layer)
 }
@@ -413,6 +589,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Fixture, link_dir};
     use std::fs;
 
     fn names(files: &Files, id: Option<&str>) -> Vec<String> {
@@ -623,5 +800,231 @@ mod tests {
         ide.save_active();
         assert!(ide.notice.is_none() && !ide.docs[0].dirty());
         assert_eq!(fs::read_to_string(&file).unwrap(), "new text");
+    }
+
+    fn question(f: &Fixture) -> &str {
+        let Overlay::Confirm(c) = &f.ide.overlay else {
+            panic!("no question: {:?}", f.ide.notice)
+        };
+        &c.message
+    }
+
+    fn read(f: &Fixture, id: &str) -> String {
+        fs::read_to_string(f.path(id)).unwrap()
+    }
+
+    #[test]
+    fn new_folder_is_named_then_made() {
+        let mut f = Fixture::new(&["dir/a.txt", "b.txt"]);
+        f.run("explorer.newFolder");
+        let row = f.ide.files.editing().unwrap().to_owned();
+        assert_eq!(names(&f.ide.files, None), [&*row, "dir", "b.txt"]);
+        f.ide.rename(&row, "made");
+        assert!(f.path("made").is_dir() && f.ide.files.is_selected("made"));
+        assert_eq!(names(&f.ide.files, None), ["dir", "made", "b.txt"]);
+        assert!(f.ide.docs.is_empty() && f.ide.notice.is_none());
+
+        // In the selected folder. Never over what is there, and nothing without a name.
+        f.ide.files.select("dir");
+        for name in ["a.txt", "A.TXT", "x/y", "NUL", "dot.", ""] {
+            if !cfg!(windows) && ["A.TXT", "NUL", "dot."].contains(&name) {
+                continue;
+            }
+            f.ide.notice = None;
+            f.run("explorer.newFolder");
+            let row = f.ide.files.editing().unwrap().to_owned();
+            f.ide.files.take_edit();
+            f.ide.rename(&row, name);
+            assert_eq!(f.ide.notice.is_none(), name.is_empty(), "{name}");
+            assert_eq!(names(&f.ide.files, Some("dir")), ["dir/a.txt"], "{name}");
+        }
+        assert_eq!(read(&f, "dir/a.txt"), "text\n");
+        assert_eq!(fs::read_dir(f.path("dir")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_new_folder_stays_in_the_open_one() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let out = f.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        if !link_dir(&out, &f.path("link")) {
+            return println!("skipped: no link could be made");
+        }
+        f.ide.rename(&format!("link{NEW_DIR}"), "x");
+        assert!(f.ide.notice.unwrap().contains("outside the open folder"));
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_move_asks_and_open_tabs_follow() {
+        let mut f = Fixture::new(&["a.txt", "dir/b.txt"]);
+        f.open("a.txt");
+        f.edit();
+        f.ide.ask_move("a.txt", "dir");
+        assert_eq!(question(&f), "Move a.txt into dir?");
+        f.answer("openide.confirm.cancel");
+        assert!(f.ide.moving.is_none());
+        assert!(f.path("a.txt").exists() && !f.path("dir/a.txt").exists());
+
+        f.ide.ask_move("a.txt", "dir");
+        f.answer("openide.move.confirm");
+        assert_eq!(f.ide.notice, None);
+        assert!(!f.path("a.txt").exists());
+        assert_eq!(read(&f, "dir/a.txt"), "text\n");
+        assert_eq!(f.ide.tab_index("dir/a.txt"), Some(0));
+        let doc = &f.ide.docs[0];
+        assert!(doc.dirty() && !doc.changed_on_disk());
+        assert_eq!(doc.text.text, "new text\n");
+        assert!(f.ide.files.is_selected("dir/a.txt") && !f.ide.files.contains("a.txt"));
+        f.ide.save_active();
+        assert_eq!(read(&f, "dir/a.txt"), "new text\n");
+        assert!(!f.path("a.txt").exists());
+
+        f.ide.ask_move("dir/a.txt", "");
+        assert_eq!(question(&f), "Move a.txt into work?");
+        f.answer("openide.move.confirm");
+        assert_eq!(f.ide.tab_index("a.txt"), Some(0));
+    }
+
+    #[test]
+    fn a_folder_moves_with_its_open_tabs() {
+        let mut f = Fixture::new(&["dir/a.rs", "dir/deep/b.txt", "to/c.txt"]);
+        f.open("dir/a.rs");
+        f.edit();
+        f.open("dir/deep/b.txt");
+        f.ide.follow.learn(
+            &f.ide.docs[1].path.clone(),
+            "text\n",
+            crate::doc::Eol::Lf,
+            false,
+        );
+        f.ide.ask_move("dir", "to");
+        f.answer("openide.move.confirm");
+        assert!(!f.path("dir").exists());
+        assert_eq!(f.ide.tab_index("to/dir/a.rs"), Some(0));
+        assert_eq!(f.ide.tab_index("to/dir/deep/b.txt"), Some(1));
+        assert!(f.ide.docs[0].dirty() && !f.ide.docs[1].dirty());
+        assert_eq!(f.ide.docs[0].text.text, "new text\n");
+        assert_eq!(f.ide.docs[0].language(), "rust");
+        assert_eq!(f.ide.active, Some(1));
+        assert_eq!(read(&f, "to/dir/a.rs"), "text\n");
+        assert!(f.ide.follow.knows(&f.ide.docs[1].path));
+        f.ide.save_active();
+        assert!(!f.path("dir").exists());
+    }
+
+    #[test]
+    fn a_move_never_replaces() {
+        let mut f = Fixture::new(&["a.txt", "dir/x", "sub/dir/y"]);
+        let mut there = vec!["dir/a.txt"];
+        if cfg!(windows) {
+            there.push("dir/A.TXT");
+        }
+        for there in there {
+            fs::write(f.path(there), "other").unwrap();
+            f.ide.ask_move("a.txt", "dir");
+            assert!(!f.asks());
+            assert!(f.ide.notice.take().unwrap().contains("exists"));
+            assert_eq!(read(&f, "a.txt"), "text\n");
+            assert_eq!(read(&f, there), "other");
+            fs::remove_file(f.path(there)).unwrap();
+        }
+        // Folders are not put together.
+        f.ide.ask_move("sub/dir", "");
+        assert!(!f.asks() && f.ide.notice.take().unwrap().contains("exists"));
+        assert!(f.path("sub/dir/y").exists() && !f.path("dir/y").exists());
+        // It comes up while the question is open.
+        f.ide.ask_move("a.txt", "dir");
+        fs::write(f.path("dir/a.txt"), "other").unwrap();
+        f.answer("openide.move.confirm");
+        assert!(f.ide.notice.take().unwrap().contains("exists"));
+        assert_eq!(
+            (read(&f, "a.txt"), read(&f, "dir/a.txt")),
+            ("text\n".into(), "other".into())
+        );
+    }
+
+    #[test]
+    fn a_move_does_not_take_the_place_of_a_deleted_file_that_is_open() {
+        let mut f = Fixture::new(&["a.txt", "sub/A.txt", "sub/dir/x", "dir/b.txt"]);
+        f.open("a.txt");
+        f.edit();
+        f.open("dir/b.txt");
+        f.edit();
+        fs::remove_file(f.path("a.txt")).unwrap();
+        fs::remove_dir_all(f.path("dir")).unwrap();
+        let ids = if cfg!(windows) {
+            vec!["sub/A.txt", "sub/dir"]
+        } else {
+            vec!["sub/dir"]
+        };
+        for id in ids {
+            f.ide.ask_move(id, "");
+            assert!(!f.asks(), "{id}");
+            assert!(f.ide.notice.take().unwrap().contains("open"), "{id}");
+            assert!(f.path(id).exists());
+        }
+    }
+
+    #[test]
+    fn a_folder_does_not_go_into_itself() {
+        let mut f = Fixture::new(&["dir/sub/a.txt", "dir2/b.txt", "c.txt"]);
+        f.ide.ask_move("dir", "dir/sub");
+        assert!(!f.asks() && f.ide.notice.take().unwrap().contains("itself"));
+        // Where it is already: nothing, not even a word.
+        for (id, to) in [
+            ("dir", "dir"),
+            ("dir", ""),
+            ("dir/sub", "dir"),
+            ("c.txt", ""),
+        ] {
+            f.ide.ask_move(id, to);
+            assert!(!f.asks() && f.ide.notice.is_none(), "{id} {to}");
+        }
+        // A name that only starts the same.
+        f.ide.ask_move("dir", "dir2");
+        assert!(f.asks());
+        f.answer("openide.confirm.cancel");
+        // A drop while a name is typed.
+        f.run("explorer.newFolder");
+        f.ide.ask_move("c.txt", "dir");
+        assert!(!f.asks() && f.ide.files.editing().is_some());
+    }
+
+    #[test]
+    fn a_move_stays_in_the_open_folder() {
+        let mut f = Fixture::new(&["a.txt", "dir/b.txt"]);
+        let out = f.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("s.txt"), "x").unwrap();
+        if !link_dir(&out, &f.path("link")) {
+            return println!("skipped: no link could be made");
+        }
+        for (id, to) in [
+            ("a.txt", "link"),
+            ("link/s.txt", "dir"),
+            ("a.txt", "../out"),
+        ] {
+            f.ide.ask_move(id, to);
+            assert!(!f.asks(), "{id}");
+            assert!(
+                f.ide
+                    .notice
+                    .take()
+                    .unwrap()
+                    .contains("outside the open folder")
+            );
+        }
+        // The link itself moves, not what it leads to.
+        f.ide.ask_move("link", "dir");
+        f.answer("openide.move.confirm");
+        assert!(f.path("dir/link/s.txt").exists() && out.join("s.txt").exists());
+        // The folder becomes a link while the question is open.
+        f.ide.ask_move("a.txt", "dir");
+        fs::remove_dir_all(f.path("dir")).unwrap();
+        assert!(link_dir(&out, &f.path("dir")));
+        f.answer("openide.move.confirm");
+        assert!(f.ide.notice.is_some() && f.path("a.txt").exists());
+        assert!(!out.join("a.txt").exists());
     }
 }
