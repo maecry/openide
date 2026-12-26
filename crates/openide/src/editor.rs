@@ -28,6 +28,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         .min_w(0.0)
         // The find bar needs more room than a narrow window has for it.
         .clip_x()
+        // The find bar is in here too, so going there and back leaves nothing.
+        .on_focus_within_change(|s: &mut Ide, within, _: &mut Tx| s.left = !within)
         .fill(k.c.bg_base);
     if !s.docs.is_empty() {
         pane = pane.child(tabs(s, strip_width, k));
@@ -84,7 +86,6 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                                 d.edited = Some(Instant::now());
                             }
                         })
-                        .on_blur(|s: &mut Ide, _: &mut Tx| s.left_editor())
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))

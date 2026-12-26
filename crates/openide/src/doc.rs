@@ -7,6 +7,9 @@ use std::time::{Instant, SystemTime};
 
 use rune::{Caret, TextEdit};
 
+use crate::bulk::{stamp_in, stamp_of, write_doc};
+use crate::search::Stamp;
+
 /// Larger files are not opened for editing.
 pub const MAX_LEN: u64 = 5 * 1024 * 1024;
 
@@ -90,19 +93,32 @@ impl Doc {
         self.text.text != self.saved
     }
 
+    fn stamp(&self) -> Stamp {
+        (self.disk_mtime, self.disk_len)
+    }
+
+    /// Whether the file is as it was last read or saved. `None` if there is none.
+    fn agrees(&self) -> Option<bool> {
+        let path = (!self.untitled).then_some(&self.path)?;
+        let meta = fs::metadata(path).ok()?;
+        Some(meta.is_file() && stamp_in(&meta) == self.stamp())
+    }
+
     /// False for a file that is gone: saving puts it back and loses nothing.
     pub fn changed_on_disk(&self) -> bool {
-        !self.untitled
-            && fs::metadata(&self.path)
-                .is_ok_and(|m| (m.modified().ok(), m.len()) != (self.disk_mtime, self.disk_len))
+        self.agrees() == Some(false)
     }
 
     /// There is a file, and it is as it was last read or saved.
     pub fn same_on_disk(&self) -> bool {
-        !self.untitled
-            && fs::metadata(&self.path).is_ok_and(|m| {
-                m.is_file() && (m.modified().ok(), m.len()) == (self.disk_mtime, self.disk_len)
-            })
+        self.agrees() == Some(true)
+    }
+
+    /// Takes what is on the disk for known, though not its text: the user wants it overwritten.
+    pub fn accept_disk(&mut self) {
+        if let Ok(stamp) = stamp_of(&self.path) {
+            (self.disk_mtime, self.disk_len) = stamp;
+        }
     }
 
     fn has_file(&self) -> io::Result<()> {
@@ -114,18 +130,27 @@ impl Doc {
 
     pub fn save(&mut self, tidied: Option<Tidied>) -> io::Result<()> {
         self.has_file()?;
-        self.save_to(self.path.clone(), tidied)
+        self.put(self.path.clone(), Some(self.stamp()), tidied)
     }
 
-    /// Writes the text to `path`, which is the document's file from then on. On an error nothing of
-    /// the document changed. Makes the file's folder again if it is gone, so that unsaved text
-    /// always has a place.
+    /// Writes the text to `path`, which is the document's file from then on, whatever is there.
     pub fn save_to(&mut self, path: PathBuf, tidied: Option<Tidied>) -> io::Result<()> {
+        self.put(path, None, tidied)
+    }
+
+    /// On an error nothing of the document changed. Makes the file's folder again if it is gone, so
+    /// that unsaved text always has a place.
+    fn put(
+        &mut self,
+        path: PathBuf,
+        stamp: Option<Stamp>,
+        tidied: Option<Tidied>,
+    ) -> io::Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
         let text = tidied.as_ref().map_or(&self.text.text, |(text, _)| text);
-        fs::write(&path, denormalise(text, self.eol))?;
+        write_doc(&path, denormalise(text, self.eol).as_bytes(), stamp)?;
         let meta = fs::metadata(&path)?;
         if let Some((text, carets)) = tidied {
             self.text.replace_text_recorded(text);
@@ -310,6 +335,80 @@ mod tests {
         fs::write(&path, b"\0\0\0\0").unwrap();
         assert!(doc.reload().is_err());
         assert_eq!(doc.text.text, "one");
+    }
+
+    #[test]
+    fn a_save_puts_a_whole_file_in_place_of_the_old_one() {
+        use std::io::Read;
+        let (dir, path) = write(b"one");
+        let mut doc = open(&path);
+        doc.text.insert("x");
+        // Who reads the file meanwhile gets the old text and never half of the new one.
+        let mut reader = fs::File::open(&path).unwrap();
+        doc.save(None).unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(
+            (old.as_str(), fs::read(&path).unwrap()),
+            ("one", b"xone".into())
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(!doc.changed_on_disk());
+        // And the same for one that is replaced by Save As.
+        let other = path.with_file_name("b.txt");
+        fs::write(&other, "other").unwrap();
+        doc.save_to(other.clone(), None).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"xone");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_save_keeps_hard_links() {
+        let (dir, path) = write(b"one");
+        let link = dir.path().join("link");
+        fs::hard_link(&path, &link).unwrap();
+        let mut doc = open(&path);
+        doc.text.insert("x");
+        doc.save(None).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"xone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_keeps_attributes_and_goes_on_while_a_program_holds_the_file() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const HIDDEN: u32 = 2;
+        let (_dir, path) = write(b"one");
+        let mut doc = open(&path);
+        // Without the right to delete it, which a rename over it needs.
+        let held = fs::File::options().read(true).share_mode(3).open(&path);
+        doc.text.insert("x");
+        doc.save(None).unwrap();
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), b"xone");
+        let hide = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(&path)
+            .status();
+        assert!(hide.unwrap().success());
+        doc.text.insert("y");
+        doc.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"xyone");
+        assert!(fs::metadata(&path).unwrap().file_attributes() & HIDDEN != 0);
+    }
+
+    #[test]
+    fn a_save_does_not_go_over_a_change_unless_told() {
+        let (dir, path) = write(b"one");
+        let mut doc = open(&path);
+        doc.text.insert("x");
+        fs::write(&path, "outside").unwrap();
+        assert!(doc.save(None).is_err() && doc.dirty());
+        assert_eq!(fs::read(&path).unwrap(), b"outside");
+        doc.accept_disk();
+        doc.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"xone");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

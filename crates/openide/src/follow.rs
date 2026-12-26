@@ -245,8 +245,7 @@ impl Follow {
 
     /// Whether an agent emptied the file and its earlier text is in the list.
     fn emptied(&self, path: &Path) -> bool {
-        let agents = |b: &Baseline| b.path == path && !b.own;
-        self.change(path).is_some_and(|c| c.after.is_empty()) && self.baselines.iter().any(agents)
+        self.change(path).is_some_and(|c| c.after.is_empty()) && self.is_agents(path)
     }
 
     /// Remembers what the file holds, without recording a change. `own`: the user wrote it.
@@ -360,12 +359,18 @@ impl Follow {
         self.own.insert(path.to_owned(), own);
     }
 
+    /// Whether an agent wrote what the file held when last seen.
+    fn is_agents(&self, path: &Path) -> bool {
+        self.baselines.iter().any(|b| b.path == path && !b.own)
+    }
+
     /// Whether this is an earlier save by the user, read before the last one, which came after
     /// `asked`.
     fn is_past_save(&self, path: &Path, text: &str, asked: Instant) -> bool {
         self.own
             .get(path)
             .is_some_and(|own| own.at > asked && own.earlier.contains(&text_hash(text)))
+            && !self.is_agents(path)
     }
 
     /// A job that held back the watcher's news since `began` has ended. News of what the app did
@@ -921,7 +926,10 @@ impl Ide {
             .into_iter()
             .filter_map(|path| {
                 let id = explorer::id_of(path.strip_prefix(&root).ok()?);
-                let own = self.follow.is_own(&path, now);
+                // An agent has written there since what the app wrote: if that is back, it is news.
+                let agents = self.follow.is_agents(&path);
+                let own =
+                    (self.follow.is_own(&path, now)).filter(|own| own.hash.is_none() || !agents);
                 let known = self.follow.knows(&path);
                 if !active && own.is_none() && !known {
                     return None;
@@ -1984,6 +1992,22 @@ mod tests {
         f.until(false, showing("sync.txt"));
         f.ide.follow_step(Instant::now(), true);
         assert!(f.ide.following.stage.is_none() && f.ide.following.preview.is_none());
+    }
+
+    #[test]
+    fn a_save_that_comes_back_after_an_agents_change_is_news() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.open_file(&f.root.join("a.txt"));
+        f.ide.docs[0].text.insert("mine ");
+        f.run("workbench.action.files.save");
+        f.sync(true);
+        assert!(f.listed().is_empty());
+        f.write("a.txt", "agent\n");
+        f.until(true, |s| !s.follow.session().is_empty());
+        f.write("a.txt", "mine one\ntwo\n");
+        f.sync(true);
+        assert!(f.listed().is_empty(), "the list keeps what is no longer so");
+        assert_eq!(f.ide.docs[0].text.text, "mine one\ntwo\n");
     }
 
     #[test]

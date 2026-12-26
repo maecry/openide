@@ -38,7 +38,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 
 **Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, and split editors. macOS and Linux are untested.
 
-**Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files, and tidies them up, when the keyboard goes elsewhere in the window or to another window. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
+**Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
 **Known limits:**
 
@@ -46,7 +46,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - A search shows the first 10,000 results and only finds matches within one line. It skips what `.gitignore` names, binary files, files over 5 MB and files that are not UTF-8.
 - Find in the open file also finds matches within one line only. It counts and steps through the first 100,000; Replace All replaces all of them.
 - The window does not get smaller than 640 by 400 points. At that width both side panels at their usual size leave only a strip of the editor: close one of them (Ctrl+B is the left one) or make them narrower.
-- Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
+- Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, except by auto save if that is on, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
 - On Windows a file changed by Replace takes the access rights of its folder, loses attributes such as hidden and any alternate data streams, and is no longer the same file as its hard links.
 - What another program writes into a file in the instant between Replace's last look at it and its own write is lost.
 - A paste in the file tree never replaces: the copy gets another name. It takes files as they are on disk, without unsaved text. It leaves out links and names that Windows does not take, stops at 10,000 files and folders or 2 GB, and ends when the window closes or another folder opens; if that happens in its last step, some of the entries can be in place already. A file that cannot be read leaves out the folder it is in. On Windows the copies do not keep times, attributes and alternate data streams, so also not the mark that a file came from the internet.
@@ -67,7 +67,8 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Follow mode shows no new change while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes. A diff that is already up stays beside the file tree until the changes stop; it goes when you work in the editor.
 - A paste of several lines into WSL always asks first.
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
-- Saving writes over the file in place. If that breaks off halfway, for example in a power cut, the file can be damaged.
+- Saving writes a new file and puts it in the old one's place, so a power cut never leaves half a file. On Windows the file then has the access rights of its folder and no alternate data streams, such as the mark that it came from the internet. These files are written in place instead, and can be damaged if that breaks off halfway: hard links, files with an attribute such as hidden, system or compressed, files that a cloud drive manages, files that another program holds open, and files in a folder where you may not make new ones.
+- The agent must have read all of a file before it may replace it as a whole, and again if the file changed since. Of files over 100 kB it reads only the start, so those it can only edit in parts.
 - In a very narrow window the review of a Ctrl+K edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
 - If the key store cannot be read, OpenIDE acts as if there was no key.

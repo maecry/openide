@@ -1,9 +1,10 @@
 //! The loop: send the conversation, run the tools the model asks for, feed the results back.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -17,6 +18,8 @@ pub const MAX_TURNS: usize = 25;
 pub const HISTORY_BUDGET_BYTES: usize = 400_000;
 const DROPPED: &str = "[output dropped]";
 pub(crate) const CANCELLED: &str = "Cancelled.";
+const NOT_READ: &str = "Read the file before replacing it.";
+const CHANGED: &str = "File changed since you read it. Read it again.";
 
 #[derive(Clone, Debug)]
 pub enum Approval {
@@ -79,6 +82,14 @@ pub struct Agent {
     pub history: Vec<Message>,
     allow_edits: bool,
     allow_commands: bool,
+    /// By real path, the hash of each file as the model last read all of it or wrote it.
+    seen: HashMap<PathBuf, u64>,
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Agent {
@@ -96,12 +107,14 @@ impl Agent {
             history: vec![Message::system(prompt)],
             allow_edits: false,
             allow_commands: false,
+            seen: HashMap::new(),
         }
     }
 
     /// "New chat": keeps the system prompt and forgets the session allows.
     pub fn reset(&mut self) {
         self.history.truncate(1);
+        self.seen.clear();
         self.forget_allows();
     }
 
@@ -214,7 +227,13 @@ impl Agent {
         };
 
         let result = (|| match call.name.as_str() {
-            "read_file" => tools::read_file(ws, arg("path")?),
+            "read_file" => {
+                let (text, whole) = tools::read(ws, arg("path")?)?;
+                if let Some(path) = whole {
+                    self.seen.insert(path, hash(&text));
+                }
+                Ok(text)
+            }
             "list_dir" => tools::list_dir(ws, arg("path")?),
             "search" => tools::search(ws, arg("query")?, cancel),
             "edit_file" => {
@@ -224,6 +243,15 @@ impl Agent {
             }
             "write_file" => {
                 let edit = tools::plan_write(ws, arg("path")?, arg("content")?)?;
+                // Else what the user wrote since would go, and with changes allowed for the session
+                // nobody would see that.
+                if edit.path.exists() {
+                    match self.seen.get(&edit.path) {
+                        None => return Err(NOT_READ.into()),
+                        Some(seen) if *seen != hash(&edit.before) => return Err(CHANGED.into()),
+                        Some(_) => {}
+                    }
+                }
                 self.change(ws, host, edit, cancel)
             }
             "run_command" => {
@@ -273,6 +301,11 @@ impl Agent {
             return Err(CANCELLED.into());
         }
         tools::apply(ws, &edit)?;
+        // A part put into text that the model has not seen does not show it the rest.
+        let knew = self.seen.get(&edit.path) == Some(&hash(&edit.before));
+        if knew || edit.before.is_empty() {
+            self.seen.insert(edit.path.clone(), hash(&edit.after));
+        }
         let path = edit.path.strip_prefix(ws.root()).unwrap_or(&edit.path);
         Ok(format!("Changed {}", path.display()))
     }
@@ -542,11 +575,110 @@ mod tests {
     fn write_asks_and_applies() {
         let mut f = Fixture::new(&[Decision::Allow]);
         f.run(&script(vec![
+            call("read_file", READ),
             call("write_file", r#"{"path":"a.txt","content":"new"}"#),
             text("ok"),
         ]));
         assert_eq!(f.host.asked.len(), 1);
         assert_eq!(f.file(), "new");
+    }
+
+    const READ: &str = r#"{"path":"a.txt"}"#;
+    const WRITE: &str = r#"{"path":"a.txt","content":"whole"}"#;
+    const READ_AGAIN: &str = "File changed since you read it. Read it again.";
+    const READ_FIRST: &str = "Read the file before replacing it.";
+
+    #[test]
+    fn a_file_that_changed_since_it_was_read_is_not_replaced() {
+        let mut f = Fixture::new(&[Decision::AllowSession]);
+        // A change of another file allows them all for the session.
+        let other = r#"{"path":"new.txt","content":"x"}"#;
+        f.run(&script(vec![
+            calls(&[("read_file", READ), ("write_file", other)]),
+            text("ok"),
+        ]));
+        fs::write(f.ws.root().join("a.txt"), "hello world, and mine").unwrap();
+        f.run(&script(vec![call("write_file", WRITE), text("ok")]));
+        assert_eq!(f.file(), "hello world, and mine");
+        assert_eq!(f.results()[2], READ_AGAIN);
+        assert_eq!(f.host.asked.len(), 1);
+        // Reading it again is all it takes. On Windows another case is the same file.
+        let read = if cfg!(windows) {
+            r#"{"path":"A.TXT"}"#
+        } else {
+            READ
+        };
+        f.run(&script(vec![
+            calls(&[("read_file", read), ("write_file", WRITE)]),
+            text("ok"),
+        ]));
+        assert_eq!(f.file(), "whole");
+    }
+
+    #[test]
+    fn a_file_that_was_not_read_is_not_replaced() {
+        let mut f = Fixture::new(&[Decision::Allow]);
+        let new = r#"{"path":"sub/new.txt","content":"x"}"#;
+        f.run(&script(vec![
+            calls(&[("write_file", WRITE), ("write_file", new)]),
+            text("ok"),
+        ]));
+        assert_eq!(f.file(), "hello world");
+        assert_eq!(f.results()[0], READ_FIRST);
+        // A new file needs no reading, and only that was asked about.
+        assert_eq!(f.host.asked.len(), 1);
+        assert!(f.ws.root().join("sub/new.txt").exists());
+        // What another conversation read does not count.
+        f.run(&script(vec![call("read_file", READ), text("ok")]));
+        f.agent.reset();
+        f.run(&script(vec![call("write_file", WRITE), text("ok")]));
+        assert_eq!(f.results(), [READ_FIRST]);
+        assert_eq!(f.host.asked.len(), 1);
+    }
+
+    #[test]
+    fn its_own_writes_need_no_reading() {
+        let mut f = Fixture::new(&[Decision::AllowSession]);
+        let edit = r#"{"path":"a.txt","old_string":"whole","new_string":"edited"}"#;
+        f.run(&script(vec![
+            calls(&[
+                ("read_file", READ),
+                ("write_file", WRITE),
+                ("write_file", r#"{"path":"a.txt","content":"the whole"}"#),
+                ("edit_file", edit),
+                ("write_file", WRITE),
+            ]),
+            text("ok"),
+        ]));
+        assert_eq!(f.results()[1..], ["Changed a.txt"; 4]);
+        assert_eq!(f.file(), "whole");
+    }
+
+    #[test]
+    fn an_edit_does_not_stand_for_reading_the_rest() {
+        let mut f = Fixture::new(&[Decision::AllowSession]);
+        f.run(&script(vec![call("read_file", READ), text("ok")]));
+        fs::write(f.ws.root().join("a.txt"), "hello world, and mine").unwrap();
+        f.run(&script(vec![
+            calls(&[("edit_file", EDIT), ("write_file", WRITE)]),
+            text("ok"),
+        ]));
+        assert_eq!(f.file(), "bye world, and mine");
+        assert_eq!(f.results()[2], READ_AGAIN);
+    }
+
+    #[test]
+    fn a_file_read_in_part_is_not_replaced() {
+        let mut f = Fixture::new(&[Decision::AllowSession]);
+        let long = "line\n".repeat(30_000);
+        fs::write(f.ws.root().join("a.txt"), &long).unwrap();
+        f.run(&script(vec![
+            calls(&[("read_file", READ), ("write_file", WRITE)]),
+            text("ok"),
+        ]));
+        assert!(f.results()[0].contains("[file cut: "));
+        assert_eq!(f.results()[1], READ_FIRST);
+        assert!(f.file() == long && f.host.asked.is_empty());
     }
 
     #[test]
@@ -576,6 +708,7 @@ mod tests {
         f.agent.reset();
         assert_eq!(f.agent.history.len(), 1);
         f.run(&script(vec![
+            call("read_file", READ),
             call("write_file", r#"{"path":"a.txt","content":"x"}"#),
             text("ok"),
         ]));
@@ -611,6 +744,7 @@ mod tests {
         f.run(&script(vec![
             call("run_command", ECHO),
             call("edit_file", EDIT),
+            call("read_file", READ),
             call("write_file", r#"{"path":"a.txt","content":"x"}"#),
             text("ok"),
         ]));

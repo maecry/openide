@@ -18,7 +18,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::bulk::{BUSY, Bulk};
+use crate::bulk::{BUSY, Bulk, count, list};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
@@ -59,7 +59,7 @@ const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Ide {
-    pub cfg_path: PathBuf,
+    pub(crate) cfg_path: PathBuf,
     /// Why the settings file could not be read. While set, nothing is saved over it.
     pub cfg_error: Option<String>,
     pub cfg: Config,
@@ -72,6 +72,8 @@ pub struct Ide {
     pub target: Option<PathBuf>,
     /// One message above the editor: a file that cannot be edited, or an error.
     pub notice: Option<String>,
+    /// The last notice about files that could not be saved, and which those are.
+    not_saved: Option<(String, Vec<PathBuf>)>,
     pub overlay: Overlay,
     /// One of `KEEPS` or `EDITOR`: where the keyboard was as the last command began, or what gets it
     /// back after a question.
@@ -97,6 +99,8 @@ pub struct Ide {
     pub drop_on: Option<String>,
     /// Whether `Effect::ShowMatch` scrolls to the selection, also without the find bar.
     pub reveal: bool,
+    /// The keyboard went out of the editor's pane, and `timers` has yet to look where to.
+    pub left: bool,
     pub file_list: FileList,
     pub watch: Option<Watch>,
     /// Folders to read again in the explorer: ids, and "" for the root.
@@ -215,6 +219,7 @@ impl Ide {
             active: None,
             target: None,
             notice: cfg_error.clone(),
+            not_saved: None,
             cfg_error,
             overlay: Overlay::None,
             keyboard: EDITOR,
@@ -231,6 +236,7 @@ impl Ide {
             moving: None,
             drop_on: None,
             reveal: false,
+            left: false,
             file_list: FileList::default(),
             watch: None,
             stale_folders: HashSet::new(),
@@ -633,29 +639,48 @@ impl Ide {
             return;
         }
         self.notice = None;
-        self.write_text(i, true);
+        self.write_docs(&[i], true);
     }
 
-    /// Writes document `i` whatever is on the disk. `notice` changes only to say that it failed,
-    /// and goes if it said that before.
-    pub fn write_text(&mut self, i: usize, tidy: bool) {
-        let tidied = if tidy { self.tidied(i) } else { None };
-        let doc = &mut self.docs[i];
-        let file = name(&doc.path);
-        let failed = format!("Could not save {file}: ");
-        if let Err(e) = doc.save(tidied) {
-            doc.edited = None;
-            self.notice = Some(failed + &e.to_string());
-            return;
+    /// Writes these documents. `notice` changes only to say what failed, and goes once none of what
+    /// it said that about is unsaved.
+    pub fn write_docs(&mut self, which: &[usize], tidy: bool) {
+        let mut failed = Vec::new();
+        for &i in which {
+            let tidied = if tidy { self.tidied(i) } else { None };
+            let doc = &mut self.docs[i];
+            match doc.save(tidied) {
+                Ok(()) => self.learn_saved(i),
+                Err(e) => {
+                    doc.edited = None;
+                    failed.push((doc.path.clone(), e));
+                }
+            }
         }
-        self.learn_saved(i);
-        // Unless it may be about another file of that name.
-        let another = |d: &Doc| d.dirty() && name(&d.path) == file;
-        if self.notice.as_ref().is_some_and(|n| n.starts_with(&failed))
-            && !self.docs.iter().any(another)
-        {
-            self.notice = None;
-        }
+        let names: Vec<_> = failed.iter().map(|(p, _)| name(p)).collect();
+        let said = match &failed[..] {
+            [] => {
+                let still = |files: &[PathBuf]| {
+                    let mut docs = self.docs.iter();
+                    docs.any(|d| d.dirty() && files.contains(&d.path))
+                };
+                if let Some((said, files)) = &self.not_saved
+                    && self.notice.as_ref() == Some(said)
+                    && !still(files)
+                {
+                    self.notice = None;
+                }
+                return;
+            }
+            [(_, e)] => format!("Could not save {}: {e}", names[0]),
+            _ => format!(
+                "Could not save {}: {}.",
+                count(names.len(), "file"),
+                list(&names)
+            ),
+        };
+        self.notice = Some(said.clone());
+        self.not_saved = Some((said, failed.into_iter().map(|(p, _)| p).collect()));
     }
 
     /// What is due at `now`. Whether the state changed, and when to call this again.
@@ -765,7 +790,12 @@ impl Ide {
     }
 
     pub fn overwrite(&mut self) {
+        // Before the document takes the file for known.
+        if self.refuse_unfinished() {
+            return;
+        }
         if let Some(i) = self.take_target() {
+            self.docs[i].accept_disk();
             self.write(i);
         }
     }
@@ -966,12 +996,22 @@ pub fn poll(ide: &mut Ide) -> bool {
 /// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.
 pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
+    if s.left && !(matches!(s.overlay, Overlay::None) && s.menu.is_none()) {
+        // It gives the keyboard back as it closes, and what is typed then goes on.
+        s.left = false;
+    }
+    // Nowhere is not elsewhere: the find bar is about to get it, or Escape took it.
+    let left = s.left && !s.writing() && tx.focused().is_some();
+    if left {
+        s.left = false;
+        s.left_editor();
+    }
     let (hit, next) = s.tick(now);
     match next {
         Some(at) => tx.wake_after_key(TIMERS, at.saturating_duration_since(now)),
         None => tx.cancel_wake(TIMERS),
     }
-    hit
+    hit | left
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.

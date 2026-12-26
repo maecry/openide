@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use openide_agent::config::AutoSave;
 use openide_agent::workspace::Workspace;
 
 use crate::agent_panel::visible;
@@ -100,8 +101,8 @@ impl Tally {
             let (places, files) = (count(self.places, "place"), count(self.files, "file"));
             let unsaved = match self.unsaved {
                 0 => String::new(),
-                n if n == self.files => ", not saved".to_owned(),
-                n => format!(", {n} of them not saved"),
+                n if n == self.files => ", not saved yet".to_owned(),
+                n => format!(", {n} of them not saved yet"),
             };
             format!("{what}d {places} in {files}{unsaved}.")
         } else {
@@ -150,9 +151,12 @@ pub fn list(names: &[String]) -> String {
     }
 }
 
-fn stamp_of(path: &Path) -> io::Result<Stamp> {
-    let meta = fs::metadata(path)?;
-    Ok((meta.modified().ok(), meta.len()))
+pub fn stamp_of(path: &Path) -> io::Result<Stamp> {
+    fs::metadata(path).map(|meta| stamp_in(&meta))
+}
+
+pub fn stamp_in(meta: &fs::Metadata) -> Stamp {
+    (meta.modified().ok(), meta.len())
 }
 
 /// Makes a file or folder in `dir` that does not have its name yet. `next` is the first number to
@@ -197,6 +201,74 @@ pub fn write_whole(path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> 
         fs::remove_file(&temp).ok();
     }
     done
+}
+
+/// Writes a document. Not over a file that lost `stamp`, if one is given; one that is not there is
+/// made. Whole or not at all where that is possible without taking anything from the file.
+pub fn write_doc(path: &Path, bytes: &[u8], stamp: Option<Stamp>) -> io::Result<()> {
+    let changed = || io::Error::other("it changed on disk just now");
+    let now = match stamp_of(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::write(path, bytes),
+        now => now?,
+    };
+    if stamp.is_some_and(|s| s != now) {
+        return Err(changed());
+    }
+    if must_stay(path)? {
+        return fs::write(path, bytes);
+    }
+    // The rename needs no right to write the file itself, so this asks for it.
+    File::options().write(true).open(path)?;
+    match write_whole(path, bytes, now) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(changed()),
+        // The folder takes no new file, or a program holds this one so that it cannot be replaced.
+        // Not for other failures: on a full disk this would leave half a file.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || is_held(&e) => {
+            if stamp_of(path)? != now {
+                return Err(changed());
+            }
+            fs::write(path, bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A sharing violation.
+fn is_held(e: &io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(32)
+}
+
+/// Whether another file in its place would not be the same: a link, one of several hard links, or
+/// a file with attributes that a new one does not have.
+fn must_stay(path: &Path) -> io::Result<bool> {
+    let meta = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        // Archive, normal and not indexed say nothing about the file. All others stay: read-only,
+        // hidden, system, compressed, encrypted, links and what cloud drives use.
+        const PLAIN: u32 = 0x20 | 0x80 | 0x2000;
+        if meta.file_attributes() & !PLAIN != 0 {
+            return Ok(true);
+        }
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut [u32; 13])
+            -> i32;
+        }
+        let file = File::open(path)?;
+        let mut info = [0; 13];
+        // SAFETY: the handle is open during the call, and `BY_HANDLE_FILE_INFORMATION` is 13 `u32`.
+        let known = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+        let links = info[10];
+        Ok(!known || links > 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(meta.is_symlink() || meta.nlink() > 1 || meta.permissions().readonly())
+    }
 }
 
 /// The text with the changes made, how many those are, and how many were passed over.
@@ -347,10 +419,14 @@ impl Ide {
                 list(&changed)
             );
         }
+        let saved = match self.cfg.editor.auto_save {
+            AutoSave::Off => "changed but not saved",
+            _ => "changed, and saving is left to auto save",
+        };
         message += &match unsaved {
             0 => String::new(),
-            1 => " 1 open file has unsaved edits: it is changed but not saved.".to_owned(),
-            n => format!(" {n} open files have unsaved edits: they are changed but not saved."),
+            1 => format!(" 1 open file has unsaved edits: it is {saved}."),
+            n => format!(" {n} open files have unsaved edits: they are {saved}."),
         };
         self.overlay = Overlay::Confirm(Confirm {
             message,
@@ -747,6 +823,23 @@ mod tests {
     }
 
     #[test]
+    fn the_question_says_what_auto_save_does() {
+        let mut f = fixture(&[("a.txt", b"one needle\n")]);
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        f.open("a.txt");
+        f.edit();
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        let said = "it is changed, and saving is left to auto save.";
+        assert!(message(&f).ends_with(said), "{}", message(&f));
+        f.answer("openide.bulk.confirm");
+        finish(&mut f);
+        assert_eq!(notice(&f), "Replaced 1 place in 1 file, not saved yet.");
+        assert!(f.ide.tick(Instant::now() + Duration::from_secs(1)).0);
+        assert_eq!(bytes(&f, "a.txt"), b"new one pin\n");
+    }
+
+    #[test]
     fn unsaved_edits_are_changed_and_not_saved() {
         let mut f = fixture(&[("a.txt", b"one needle\r\n"), ("b.txt", b"needle\n")]);
         f.open("a.txt");
@@ -764,7 +857,7 @@ mod tests {
         assert_eq!(doc.text.text, "mine one pin\n");
         assert_eq!(
             f.ide.notice.as_deref().unwrap(),
-            "Replaced 2 places in 2 files, 1 of them not saved."
+            "Replaced 2 places in 2 files, 1 of them not saved yet."
         );
         assert!(doc.dirty() && !doc.changed_on_disk());
         doc.text.undo();

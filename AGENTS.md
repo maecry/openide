@@ -268,8 +268,14 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   dialog or a job holds up needs no time: both poll as they end.
 - `Doc::edited` is what auto save goes by. Whatever changes `Doc::text` for the user sets it (`replace_recorded` does), else that text is not saved by itself.
   `None` with unsaved text means a save failed, or the window closes without saving.
-- Auto save writes only what `Ide::needs_no_question` allows, through `Ide::write_text`. After a delay it never tidies.
-- `CodeEditor::on_blur` also comes when an overlay takes the keyboard; `Ide::overlay` is set by then. For the window losing it use `App::on_focus`.
+- Auto save writes only what `Ide::needs_no_question` allows, through `Ide::write_docs`. After a delay it never tidies.
+- Leaving the editor: `El::on_focus_within_change` on `editor/pane` only sets `Ide::left`; `app::timers` acts on it once something else has the keyboard.
+  It comes also when the keyboard goes nowhere for a frame (the find bar opens), when Escape takes it, and when an overlay opens: none of these is leaving.
+- The right-click menu of a text field belongs to the system, not to Rune's elements: the field keeps the focus. Headless it is `popupMenu` in the dump, and
+  a scripted Escape goes to the field and not to the menu.
+- Documents are written by `bulk::write_doc`: a rename, or in place where `must_stay` says that the file would lose something.
+- In a test `window()` has no poll: set `rt.poll`. `tx.after_presented` waits until `answer_after_presented` is called (`save.rs`, `settle`).
+- The agent's `write_file` is refused for a file not read whole since it last changed (`Agent::seen`), before any question.
 - Follow mode may read a file between two saves and take that in after the second: `Follow::is_past_save` knows the first.
 
 ## Follow mode

@@ -1396,7 +1396,11 @@ mod tests {
         for (provider, model) in [("A", "m"), ("A", "m"), ("B", "m"), ("B", "n")] {
             ide.use_model(provider, model);
             let args = r#"{"path":"a.txt","content":"x"}"#;
-            let replies = vec![call("write_file", args), Ok(Message::assistant("ok"))];
+            let replies = vec![
+                call("read_file", r#"{"path":"a.txt"}"#),
+                call("write_file", args),
+                Ok(Message::assistant("ok")),
+            ];
             let llm = Arc::new(ScriptedLlm::new(replies));
             let go = Some("go".into());
             ide.agent
@@ -1411,6 +1415,37 @@ mod tests {
             asked.push(new.iter().any(|i| matches!(i, Item::Ask { .. })));
         }
         assert_eq!(asked, [true, false, true, true]);
+    }
+
+    #[test]
+    fn the_agent_does_not_replace_what_auto_save_wrote_since_it_read() {
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        f.ide.cfg.editor.auto_save = openide_agent::config::AutoSave::AfterDelay;
+        f.open("a.txt");
+        let ws = Workspace::new(f.ide.folder.as_ref().unwrap()).unwrap();
+        let run = |ide: &mut Ide, replies| {
+            let llm = Arc::new(ScriptedLlm::new(replies));
+            let go = Some("go".into());
+            ide.agent.send(llm, "m".into(), ws.clone(), Vec::new(), go);
+            until(|| {
+                ide.pump_agent();
+                ide.agent.answer(Decision::AllowSession);
+                !ide.agent.running
+            });
+        };
+        let done = || Ok(Message::assistant("ok"));
+        let new = r#"{"path":"new.txt","content":"x"}"#;
+        let read = call("read_file", r#"{"path":"a.txt"}"#);
+        run(&mut f.ide, vec![read, call("write_file", new), done()]);
+        assert!(f.path("new.txt").exists());
+        // The user types, and pauses.
+        f.edit();
+        assert!(f.ide.tick(Instant::now() + Duration::from_secs(1)).0);
+        let old = r#"{"path":"a.txt","content":"text\nand the agent's\n"}"#;
+        run(&mut f.ide, vec![call("write_file", old), done()]);
+        let disk = std::fs::read_to_string(f.path("a.txt")).unwrap();
+        assert_eq!(disk, "new text\n");
+        assert_eq!(f.ide.docs[0].text.text, "new text\n");
     }
 
     #[test]

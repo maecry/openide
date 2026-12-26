@@ -79,7 +79,7 @@ impl Ide {
             return (false, None);
         }
         let delay = Duration::from_millis(self.cfg.editor.auto_save_delay_ms);
-        let (mut hit, mut next) = (false, None::<Instant>);
+        let (mut due, mut next) = (Vec::new(), None::<Instant>);
         for i in 0..self.docs.len() {
             let Some(at) = self.docs[i].edited.map(|t| t + delay) else {
                 continue;
@@ -87,22 +87,20 @@ impl Ide {
             if at > now {
                 next = Some(next.map_or(at, |n| n.min(at)));
             } else if self.needs_no_question(i) && !self.is_settings_file(i) {
-                self.write_text(i, false);
-                hit = true;
+                due.push(i);
             }
         }
-        (hit, next)
+        self.write_docs(&due, false);
+        (!due.is_empty(), next)
     }
 
     /// The editor or the window lost the keyboard: saves every document, not only the one in front,
     /// since one may have been passed over the last time.
     pub fn left_editor(&mut self) {
         if self.cfg.editor.auto_save == AutoSave::OnFocusChange && self.may_auto_save() {
-            for i in 0..self.docs.len() {
-                if self.needs_no_question(i) {
-                    self.write_text(i, true);
-                }
-            }
+            let all = 0..self.docs.len();
+            let due: Vec<_> = all.filter(|i| self.needs_no_question(*i)).collect();
+            self.write_docs(&due, true);
         }
     }
 
@@ -576,6 +574,104 @@ mod tests {
     }
 
     #[test]
+    fn files_that_fail_together_are_all_named() {
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        let (mut f, t) = auto(AutoSave::AfterDelay, &names);
+        let lock = |file: &str, on| {
+            let path = f.dir.path().join("work").join(file);
+            let mut rights = fs::metadata(&path).unwrap().permissions();
+            rights.set_readonly(on);
+            fs::set_permissions(path, rights).unwrap();
+        };
+        names.iter().for_each(|n| lock(n, true));
+        f.ide.tick(t + ms(1000));
+        let said = "Could not save 4 files: a.txt, b.txt, c.txt and 1 more.";
+        assert_eq!(f.ide.notice.as_deref(), Some(said));
+        names.iter().for_each(|n| lock(n, false));
+        // It stays until the last of them is saved.
+        for i in 0..4 {
+            assert_eq!(f.ide.notice.as_deref(), Some(said));
+            f.ide.docs[i].edited = Some(t);
+            f.ide.tick(t + ms(1000));
+        }
+        assert_eq!(f.ide.notice, None);
+    }
+
+    #[test]
+    fn a_save_follows_its_document() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt", "b.txt"]);
+        f.ide.docs[1].edited = Some(t + ms(500));
+        f.ide.rename("a.txt", "c.txt");
+        f.ide.move_tab(0, 1);
+        assert_eq!(f.names(), ["b.txt", "c.txt"]);
+        assert_eq!(f.ide.tick(t + ms(1000)), (true, Some(t + ms(1500))));
+        assert_eq!(disk(&f, "c.txt"), "new text\n");
+        assert!(!f.path("a.txt").exists());
+        assert_eq!(disk(&f, "b.txt"), "text\n");
+        assert_eq!(f.ide.tick(t + ms(1500)), (true, None));
+        assert_eq!(disk(&f, "b.txt"), "new text\n");
+    }
+
+    #[test]
+    fn it_waits_for_a_copy() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt"]);
+        let from = f.path("a.txt");
+        f.ide.paste_entries(vec![from]);
+        assert!(f.ide.writing());
+        assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+        assert!(f.ide.docs[0].dirty());
+        poll_until(&mut f.ide, |s| !s.writing());
+        assert_eq!(f.ide.tick(t + ms(2000)), (true, None));
+    }
+
+    #[test]
+    fn the_users_save_tidies_after_one_that_did_not() {
+        let mut f = tidying(b"a  \nb");
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        f.edit();
+        assert!(f.ide.tick(Instant::now() + ms(1000)).0);
+        assert_eq!(disk(&f, "a.txt"), "new a  \nb");
+        f.run(SAVE);
+        assert_eq!(disk(&f, "a.txt"), "new a\nb\n");
+        assert!(!f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn a_change_of_the_setting_counts_for_what_waits() {
+        let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt"]);
+        assert_eq!(f.ide.tick(t), (false, Some(t + ms(1000))));
+        f.ide.cfg.editor.auto_save = AutoSave::Off;
+        assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        assert_eq!(f.ide.tick(t + ms(2000)), NOTHING);
+        assert!(f.ide.docs[0].dirty());
+        f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
+        f.ide.cfg.editor.auto_save_delay_ms = 5000;
+        assert_eq!(f.ide.tick(t + ms(2000)), (false, Some(t + ms(5000))));
+        assert_eq!(f.ide.tick(t + ms(5000)), (true, None));
+    }
+
+    #[test]
+    fn the_window_wakes_for_the_next_save_and_no_other_time() {
+        let (f, t) = auto(AutoSave::AfterDelay, &["a.txt"]);
+        let mut rt = crate::testing::window(f.ide);
+        rt.poll = Some(|s: &mut Ide, _, tx| crate::app::timers(s, tx));
+        rt.state.cfg.editor.auto_save_delay_ms = 60_000;
+        rt.frame(0.01);
+        let wake = |rt: &rune::Runtime<Ide>| rt.wake_deadline().map(|at| at - rt.clock);
+        let first = wake(&rt).unwrap();
+        assert!((50.0..=60.0).contains(&first), "{first}");
+        // Another edit puts it off.
+        rt.state.docs[0].edited = Some(t + ms(20_000));
+        rt.frame(0.01);
+        assert!(wake(&rt).unwrap() > first + 15.0);
+        // Nothing is left to do.
+        rt.state.docs[0].edited = None;
+        rt.frame(0.01);
+        assert_eq!(wake(&rt), None);
+    }
+
+    #[test]
     fn it_waits_for_questions_and_jobs() {
         let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt", "b.txt"]);
         f.ide.close_tab(0);
@@ -659,6 +755,7 @@ mod tests {
         let path = f.path("a.txt");
         let read = || fs::read_to_string(&path).unwrap();
         let mut rt = crate::testing::window(f.ide);
+        rt.poll = Some(|s: &mut Ide, _, tx| crate::app::timers(s, tx));
         rt.update(|s, tx| s.run_effects(tx));
         rt.frame(0.1);
         let press = |rt: &mut rune::Runtime<Ide>, key| {
@@ -670,7 +767,7 @@ mod tests {
         let i = rt.state.active.unwrap();
         assert!(rt.state.docs[i].edited.is_some() && read() == "text\n");
         rt.update(|_, tx| tx.focus("agent/input", false));
-        rt.frame(0.1);
+        settle(&mut rt);
         assert_eq!(read(), "xtext\n");
         // Another tab comes to the front.
         rt.update(|_, tx| tx.focus("editor/code", false));
@@ -680,8 +777,133 @@ mod tests {
         click(&mut rt, "t-b.txt");
         rt.frame(0.1);
         rt.update(|_, tx| tx.focus("agent/input", false));
-        rt.frame(0.1);
+        settle(&mut rt);
         assert!(!rt.state.docs[i].dirty() && read().contains('y'));
+    }
+
+    /// The window with `a.txt` ("text") in front and the keyboard in it, both kinds of tidying on,
+    /// and auto save on leaving the editor.
+    fn leaving(f: Fixture) -> rune::Runtime<Ide> {
+        let mut f = f;
+        f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
+        f.ide.cfg.editor.trim_trailing_whitespace = true;
+        f.ide.cfg.editor.insert_final_newline = true;
+        f.ide.open_for_user(&f.path("a.txt"));
+        let mut rt = crate::testing::window(f.ide);
+        rt.poll = Some(|s: &mut Ide, _, tx| {
+            let hit = crate::app::timers(s, tx);
+            s.run_effects(tx);
+            hit
+        });
+        std::mem::forget(f.dir); // it outlives the window; the system clears it
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut rune::Runtime<Ide>) {
+        for _ in 0..5 {
+            rt.frame(0.1);
+            // Here no window says that the frame was shown.
+            for id in rt.core_mut().take_after_presented() {
+                let shown = rune::PresentedOutcome::Presented(None);
+                rt.core_mut().answer_after_presented(id, shown);
+            }
+        }
+    }
+
+    fn press(rt: &mut rune::Runtime<Ide>, key: rune::Key) {
+        let mods = rune::Mods::NONE;
+        rt.key(rune::KeyEvent { key, mods });
+        rt.frame(0.05);
+    }
+
+    fn command(rt: &mut rune::Runtime<Ide>, id: &str) {
+        rt.update(|s, tx| crate::app::run_command(s, id, tx));
+        settle(rt);
+    }
+
+    #[test]
+    fn the_find_bar_is_no_leaving() {
+        use rune::Key;
+        let mut rt = leaving(Fixture::new(&["a.txt"]));
+        let path = rt.state.docs[0].path.clone();
+        let read = || fs::read_to_string(&path).unwrap();
+        press(&mut rt, Key::Text("foo ".into()));
+        press(&mut rt, Key::Enter);
+        command(&mut rt, "actions.find");
+        assert!(rt.state.find.is_some());
+        press(&mut rt, Key::Text("t".into()));
+        let find = rt.state.find.as_ref().unwrap();
+        assert_eq!(find.query.text, "t", "the bar has no keyboard");
+        assert_eq!(rt.state.docs[0].text.text, "foo \ntext\n");
+        assert_eq!(read(), "text\n");
+        command(&mut rt, "closeFindWidget");
+        assert_eq!(read(), "text\n");
+        // From the bar out of the pane it is one.
+        command(&mut rt, "editor.action.startFindReplaceAction");
+        let find = rt.state.find.as_mut().unwrap();
+        // Not new ones, which would not have the keyboard.
+        find.query.replace_text("text");
+        find.replace.as_mut().unwrap().replace_text("word");
+        command(&mut rt, "editor.action.replaceAll");
+        assert_eq!(read(), "text\n");
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        settle(&mut rt);
+        assert_eq!(read(), "foo\nword\n");
+        assert!(!rt.state.docs[0].dirty());
+    }
+
+    #[test]
+    fn overlays_and_tabs_are_no_leaving() {
+        use rune::Key;
+        let f = Fixture::new(&["a.txt", "b.txt"]);
+        let mut f = f;
+        f.open("b.txt");
+        let mut rt = leaving(f);
+        let i = rt.state.active.unwrap();
+        let path = rt.state.docs[i].path.clone();
+        let read = || fs::read_to_string(&path).unwrap();
+        press(&mut rt, Key::Text("foo ".into()));
+        press(&mut rt, Key::Enter);
+        for (open, close) in [
+            ("workbench.action.quickOpen", None),
+            ("workbench.action.showCommands", None),
+            (
+                "openide.inlineEdit.start",
+                Some("openide.inlineEdit.reject"),
+            ),
+        ] {
+            rt.state.docs[i].text.set_selection(0, 3);
+            command(&mut rt, open);
+            assert!(!matches!(rt.state.overlay, Overlay::None), "{open}");
+            match close {
+                Some(id) => command(&mut rt, id),
+                None => press(&mut rt, Key::Escape),
+            }
+            settle(&mut rt);
+            assert!(matches!(rt.state.overlay, Overlay::None), "{open}");
+            assert_eq!(
+                crate::testing::place(&mut rt),
+                crate::commands::Place::Editor
+            );
+            assert_eq!(read(), "text\n", "{open}");
+        }
+        // Rune's own menu.
+        let (x, y) = rt.find("editor/code").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert_eq!(read(), "text\n");
+        crate::testing::click(&mut rt, "t-b.txt");
+        settle(&mut rt);
+        assert_eq!(rt.state.active, Some(0));
+        assert_eq!(read(), "text\n");
+        assert_eq!(rt.state.docs[i].text.text, "foo \ntext\n");
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        settle(&mut rt);
+        assert_eq!(read(), "foo\ntext\n");
     }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {

@@ -104,16 +104,23 @@ fn cut(text: &str, max: usize) -> &str {
 }
 
 pub fn read_file(ws: &Workspace, path: &str) -> Result<String, String> {
-    let text = String::from_utf8_lossy(&load(&ws.resolve(path)?, path)?).into_owned();
+    read(ws, path).map(|(text, _)| text)
+}
+
+/// What `read_file` gives, and the real path of the file if that is all of it as it is.
+pub(crate) fn read(ws: &Workspace, path: &str) -> Result<(String, Option<PathBuf>), String> {
+    let full = ws.resolve(path)?;
+    let bytes = load(&full, path)?;
+    let (text, whole) = match String::from_utf8(bytes) {
+        Ok(text) => (text, true),
+        Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
+    };
     if text.len() <= MAX_RETURN_BYTES {
-        return Ok(text);
+        return Ok((text, whole.then_some(full)));
     }
     let head = cut(&text, MAX_RETURN_BYTES);
-    Ok(format!(
-        "{head}\n[file cut: {} of {} bytes]",
-        head.len(),
-        text.len()
-    ))
+    let part = format!("{head}\n[file cut: {} of {} bytes]", head.len(), text.len());
+    Ok((part, None))
 }
 
 pub fn list_dir(ws: &Workspace, path: &str) -> Result<String, String> {
