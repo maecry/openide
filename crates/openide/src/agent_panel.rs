@@ -16,7 +16,7 @@ use openide_agent::llm::{Llm, LlmError, Role};
 use openide_agent::tools::Edit;
 use openide_agent::workspace::Workspace;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::diff::{DiffState, DiffView, FileDiff};
+use rune_kit::diff::{DiffState, FileDiff};
 use rune_kit::{
     AnsiLog, AnsiLogView, Button, ButtonVariant, Callout, Checkbox, Collapsible, ControlSize,
     IconButton, IconButtonVariant, Kit, Markdown, MissingImage, ScrollBar, ScrollBarStyle,
@@ -24,7 +24,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::app::{Effect, Ide, Wake, run_command};
+use crate::app::{Effect, Ide, Wake, new_diff, run_command};
 use crate::settings;
 
 /// A click this soon after a question appeared was meant for what was there before.
@@ -935,8 +935,7 @@ pub(crate) fn scroll_hint(long: bool) -> &'static str {
 }
 
 fn diff_box(s: &Ide, k: &Kit) -> El {
-    let view =
-        DiffView::new(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff).key("agent/diff");
+    let view = new_diff(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff).key("agent/diff");
     if s.agent.diff.row_count() > MANY_ROWS {
         let view = view.scroll_bar(true).build(s, k);
         return col().w_full().h(320.0).child(view);

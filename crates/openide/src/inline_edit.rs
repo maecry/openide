@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use openide_agent::llm::{Llm, LlmError, Message, Request};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::diff::{DiffState, DiffView, FileDiff};
+use rune_kit::diff::FileDiff;
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, Kit, Placement, Popover, ScrollBar,
     ScrollBarStyle, Spinner, TextInput,
 };
 
 use crate::agent_panel::{visible_texts, was_split};
-use crate::app::{Effect, Ide, Overlay, name, run_command};
+use crate::app::{Effect, Ide, Overlay, name, new_diff, run_command};
 use crate::doc::normalise;
 use crate::settings;
 
@@ -332,7 +332,8 @@ impl Ide {
             visible_texts(edit.selection(), &new).map(|t| split_to_rows(&t, columns));
         let split = was_split(&old) || was_split(&shown);
         let file = FileDiff::from_texts(self.tab_id(&edit.path), &old, &shown);
-        self.inline_diff = DiffState::new(vec![file]);
+        // Not a new `DiffState`: that starts its `rev` over, and Rune would keep drawing old rows.
+        self.inline_diff.set_files(vec![file]);
         self.inline_diff.set_wrap(true);
         if let Overlay::InlineEdit(edit) = &mut self.overlay {
             edit.stage = Stage::Review {
@@ -442,8 +443,8 @@ fn rows_hidden(rows: usize, cut: Option<bool>) -> bool {
 
 /// The diff, as tall as it is up to `MAX_DIFF`. Rune tells after the layout whether all of it shows.
 fn diff_box(s: &Ide, k: &Kit) -> El {
-    let view = DiffView::new(|s: &Ide| &s.inline_diff, |s: &mut Ide| &mut s.inline_diff)
-        .key("inline/diff");
+    let view =
+        new_diff(|s: &Ide| &s.inline_diff, |s: &mut Ide| &mut s.inline_diff).key("inline/diff");
     if s.inline_diff.row_count() > MANY_ROWS {
         let view = view.scroll_bar(true).build(s, k);
         return col().w_full().h(MAX_DIFF).child(view);
@@ -918,8 +919,11 @@ mod tests {
             f.ask_for(&reply);
             f.wait();
             for width in [800.0, 300.0] {
+                let rev = f.ide.inline_diff.rev();
                 f.draw(width);
-                poll(&mut f.ide); // takes in the new width
+                let new_width = poll(&mut f.ide);
+                // Else Rune would keep old rows.
+                assert_eq!(f.ide.inline_diff.rev() > rev, new_width);
                 let hunks = f.ide.inline_diff.files().iter().flat_map(|f| &f.hunks);
                 let lines: Vec<_> = hunks
                     .flat_map(|h| &h.lines)

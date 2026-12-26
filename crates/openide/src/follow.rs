@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use openide_agent::workspace::Workspace;
 use rune::{El, TextHighlight, Transition, Tx, WakeKey, col, row, text};
-use rune_kit::diff::{DiffState, DiffView, FileDiff, LineKind, PreparedDiff};
+use rune_kit::diff::{DiffState, FileDiff, LineKind, PreparedDiff};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, GutterLineFill, Kit, ListRow, Switch, TextRole,
 };
 
 use crate::agent_panel::visible_texts;
-use crate::app::{Effect, Ide, Overlay, Wake, name, run_command};
+use crate::app::{Effect, Ide, Overlay, Wake, name, new_diff, run_command};
 use crate::doc::{Doc, Eol, Opened, denormalise, normalise};
 use crate::explorer;
 use crate::procs::agent_under;
@@ -450,6 +450,19 @@ pub struct Following {
 }
 
 impl Following {
+    /// For another folder. The diffs stay, empty: a new `DiffState` starts its `rev` over, and Rune
+    /// would draw rows of the old one again.
+    pub fn restarted(self) -> Following {
+        let (mut diff, mut review) = (self.diff, self.review);
+        diff.set_files(Vec::new());
+        review.set_files(Vec::new());
+        Following {
+            diff,
+            review,
+            ..Following::default()
+        }
+    }
+
     fn send(&mut self, job: Job, wake: Wake) {
         let (jobs, _) = self.worker.get_or_insert_with(|| {
             let (tx, jobs) = channel();
@@ -822,7 +835,7 @@ impl Ide {
                 }
                 Done::Review(diff, change) => {
                     if self.following.reviewed.as_ref() == Some(&change) {
-                        self.following.review = DiffState::from_prepared(diff);
+                        self.following.review.adopt_prepared(diff);
                     }
                 }
             }
@@ -850,7 +863,7 @@ impl Ide {
         if wanted != self.following.reviewed.as_ref() {
             let wanted = wanted.cloned();
             self.following.reviewed = wanted.clone();
-            self.following.review = DiffState::default();
+            self.following.review.set_files(Vec::new());
             hit = true;
             if let Some(change) = wanted {
                 self.follow_diff(For::Review, change);
@@ -944,7 +957,7 @@ impl Ide {
         }
         self.active = Some(i);
         self.following.shown += 1;
-        self.following.diff = DiffState::from_prepared(diff);
+        self.following.diff.adopt_prepared(diff);
         self.following.stage = Some(Stage {
             path: change.path.clone(),
             until: now + SETTLE,
@@ -1113,7 +1126,7 @@ pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
 /// The diff over the editor of `path`, while it shows. Rune fades it in, and out again as it goes.
 pub fn diff_view(s: &Ide, path: &Path, k: &Kit) -> Option<El> {
     let stage = s.following.stage_for(path)?;
-    let diff = DiffView::new(
+    let diff = new_diff(
         |s: &Ide| &s.following.diff,
         |s: &mut Ide| &mut s.following.diff,
     )
@@ -1246,7 +1259,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
         let none = text("There are no changes.");
         row().child(none.font(k.ty.ui).color(k.c.text_muted))
     } else {
-        let diff = DiffView::new(
+        let diff = new_diff(
             |s: &Ide| &s.following.review,
             |s: &mut Ide| &mut s.following.review,
         )
@@ -1629,9 +1642,10 @@ mod tests {
         f.until(false, showing("a.txt"));
         assert_eq!(f.ide.following.stage.as_ref().unwrap().line, 2);
         // The same file again while its diff shows.
-        let first = f.ide.following.shown;
+        let (first, rev) = (f.ide.following.shown, f.ide.following.diff.rev());
         f.write("a.txt", "one\nTWO\nthree\nfour\n");
         f.until(false, |s| s.following.shown > first);
+        assert!(f.ide.following.diff.rev() > rev, "Rune would keep old rows");
         assert_eq!(f.ide.following.stage.as_ref().unwrap().line, 3);
         f.until(false, |s| !s.following.marks.is_empty());
         assert_eq!(f.tabs(), ["b.txt", "a.txt"]);

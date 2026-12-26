@@ -110,6 +110,9 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
 // FindBar draws the query field, count and buttons; rune_kit::search::Fold::default().find(text, query) gives the byte ranges.
 // Diff. State: diff: DiffState::new(vec![FileDiff::from_texts("src/a.rs", old, new)]). Give its parent a height.
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
+// In OpenIDE start with `app::new_diff(get, get_mut)`, never `DiffView::new`: a debug build stops in Rune (`cache_commit.rs:273`) if a
+// diff leaves the screen, the window then gets more elements, and a view asks for a size. Rune's `TreeState::rollback_undo` loses rows it kept.
+// One `DiffState` per place, for good: give it `set_files` or `adopt_prepared`. A new one starts its `rev` over and Rune draws old rows.
 // `DiffView` never shows a difference in \r or a file with a NUL (`agent_panel::visible_texts` spells them out). Long lines hide to the right unless
 // `state.set_wrap(true)`. Scroll bars are hidden while idle: say so if something important may be cut.
 // It also cuts every line at 4096 bytes, even when wrapping, and one byte can become four (`agent_panel::split_long_lines`).

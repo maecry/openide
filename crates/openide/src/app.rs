@@ -11,7 +11,7 @@ use rune::{
     CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx, Waker, col, el,
     row,
 };
-use rune_kit::diff::DiffState;
+use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
@@ -221,7 +221,7 @@ impl Ide {
         self.folder = Some(root.clone());
         self.agent.new_chat();
         self.follow = self.follow.restarted();
-        self.following = Following::default();
+        self.following = std::mem::take(&mut self.following).restarted();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
@@ -583,6 +583,23 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
     }
 }
 
+/// Every diff on the screen starts here.
+///
+/// Rune keeps rows that left the screen, in case they come back. It miscounts the kept ones when it
+/// lays out twice after the window got more elements, which stops debug builds (`rollback_undo` in
+/// `tree_state/undo.rs` cuts `parked_bits` as if it was as long as the list of elements).
+// shortcut: an empty element with `growth` in each row, which Rune does not keep; remove it once
+// `a_diff_that_goes_leaves_nothing_behind_in_rune` passes without.
+pub fn new_diff(
+    get: impl Fn(&Ide) -> &DiffState + 'static,
+    get_mut: impl Fn(&mut Ide) -> &mut DiffState + 'static,
+) -> DiffView<Ide> {
+    DiffView::new(get, get_mut).decorate_row(|_, _, row| {
+        let unkept = col().growth(rune::GrowthSpec::default());
+        row.child(unkept.pin(Some(0.0), None, None, Some(0.0)))
+    })
+}
+
 pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let k = rune_theme_opencode::kit(s.cfg.dark.unwrap_or(cx.system_dark()));
     let mut layer = Vec::new();
@@ -733,6 +750,7 @@ fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune_kit::diff::FileDiff;
     use std::fs;
 
     struct Fixture {
@@ -785,6 +803,39 @@ mod tests {
 
         fn names(&self) -> Vec<String> {
             self.ide.docs.iter().map(|d| name(&d.path)).collect()
+        }
+    }
+
+    /// Step 0: a diff. Step 1: nothing. Step 2: `filler` elements. Step 3: one more, whose size
+    /// the view asks for, so that Rune lays out twice.
+    fn diff_page(s: &Ide, cx: &mut Cx<Ide>) -> El {
+        let (step, filler) = s.terminal_size;
+        let height = cx.layout_size("late").map_or(1.0, |z| z[1]);
+        let diff = (step == 0).then(|| {
+            new_diff(|s: &Ide| &s.inline_diff, |s: &mut Ide| &mut s.inline_diff)
+                .whole(true)
+                .build(s, rune_theme_opencode::kit(true))
+        });
+        let filler = (0..if step < 2 { 0 } else { filler }).map(|i| col().key(format!("f{i}")));
+        let late = (step == 3).then(|| col().key("late").h(20.0).child(col().h(height)));
+        col().children(diff).children(filler).children(late)
+    }
+
+    /// Rune's own check stops the program if this goes wrong. It depends on how many elements there
+    /// are by multiples of 64, so this goes through all of them.
+    #[test]
+    fn a_diff_that_goes_leaves_nothing_behind_in_rune() {
+        for filler in 64..128 {
+            let mut f = Fixture::new(&[]);
+            let file = FileDiff::from_texts("a.rs", "one\ntwo\nthree\n", "one\n2\nthree\n");
+            f.ide.inline_diff.set_files(vec![file]);
+            let env = rune::Env::new(true, 1.0);
+            let mut rt = rune::Runtime::new(f.ide, diff_page, (800.0, 600.0), env);
+            for step in 0..4 {
+                rt.update(|s, _| s.terminal_size = (step, filler));
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+            }
         }
     }
 
