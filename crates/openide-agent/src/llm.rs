@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -239,7 +242,11 @@ impl HttpLlm {
     }
 
     pub fn list_models(&self) -> Result<Vec<String>, LlmError> {
-        let mut request = agent().get(self.url("models"));
+        let mut request = agent()
+            .get(self.url("models"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build();
         if let Some(key) = &self.key {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
@@ -268,23 +275,7 @@ impl HttpLlm {
     }
 
     fn scrub(&self, text: &str) -> String {
-        match self.key.as_deref().filter(|k| !k.is_empty()) {
-            Some(key) => text.replace(key, "[key]"),
-            None => text.to_string(),
-        }
-    }
-
-    fn scrub_error(&self, error: LlmError) -> LlmError {
-        use LlmError::*;
-        match error {
-            Auth(m) => Auth(self.scrub(&m)),
-            Unreachable(m) => Unreachable(self.scrub(&m)),
-            RateLimit(m) => RateLimit(self.scrub(&m)),
-            NoTools(m) => NoTools(self.scrub(&m)),
-            Stream(m) => Stream(self.scrub(&m)),
-            Other(m) => Other(self.scrub(&m)),
-            Cancelled => Cancelled,
-        }
+        scrub(self.key.as_deref(), text)
     }
 
     fn unreachable(&self, error: ureq::Error) -> LlmError {
@@ -293,7 +284,112 @@ impl HttpLlm {
 
     fn http_error(&self, status: u16, body: &str) -> LlmError {
         // Scrub before classify truncates (half a key would not match) and after it decodes JSON.
-        self.scrub_error(classify(status, &self.scrub(body)))
+        scrub_error(self.key.as_deref(), classify(status, &self.scrub(body)))
+    }
+}
+
+fn scrub(key: Option<&str>, text: &str) -> String {
+    match key.filter(|k| !k.is_empty()) {
+        Some(key) => text.replace(key, "[key]"),
+        None => text.to_string(),
+    }
+}
+
+fn scrub_error(key: Option<&str>, error: LlmError) -> LlmError {
+    use LlmError::*;
+    let scrub = |m: String| scrub(key, &m);
+    match error {
+        Auth(m) => Auth(scrub(m)),
+        Unreachable(m) => Unreachable(scrub(m)),
+        RateLimit(m) => RateLimit(scrub(m)),
+        NoTools(m) => NoTools(scrub(m)),
+        Stream(m) => Stream(scrub(m)),
+        Other(m) => Other(scrub(m)),
+        Cancelled => Cancelled,
+    }
+}
+
+/// Reads the event stream of one reply to its end.
+fn read_reply(
+    mut reader: impl Read,
+    on_text: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+    key: Option<&str>,
+) -> Result<Message, LlmError> {
+    let mut parser = SseParser::default();
+    let mut reply = Accumulator::default();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = reader.read(&mut chunk);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LlmError::Cancelled);
+        }
+        let len = match read {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // The reply was already complete; a sloppy close does not matter.
+            Err(_) if reply.finished => break,
+            Err(e) => return Err(LlmError::Stream(scrub(key, &e.to_string()))),
+        };
+        for data in parser.feed(&chunk[..len]) {
+            if reply
+                .push(&data, on_text)
+                .map_err(|e| scrub_error(key, e))?
+            {
+                return Ok(reply.finish());
+            }
+        }
+    }
+    if !reply.finished {
+        return Err(LlmError::Stream(
+            "the reply ended before it was complete".into(),
+        ));
+    }
+    Ok(reply.finish())
+}
+
+enum Event {
+    Text(String),
+    Done(Result<Message, LlmError>),
+}
+
+/// Runs blocking `work` on its own thread so that `cancel` is honored while it waits.
+/// `work` gets a flag that is set once nobody is waiting for it any more.
+// shortcut: a connection that stays silent after Stop keeps its thread until the peer closes;
+// use an async client if that ever adds up.
+fn run_cancellable(
+    cancel: &AtomicBool,
+    on_text: &mut dyn FnMut(&str),
+    work: impl FnOnce(&mut dyn FnMut(&str), &AtomicBool) -> Result<Message, LlmError> + Send + 'static,
+) -> Result<Message, LlmError> {
+    let (events, inbox) = mpsc::channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&abandoned);
+    thread::spawn(move || {
+        let mut forward = |text: &str| {
+            let _ = events.send(Event::Text(text.to_string()));
+        };
+        let result = work(&mut forward, &flag);
+        let _ = events.send(Event::Done(result));
+    });
+    loop {
+        let event = inbox.recv_timeout(Duration::from_millis(100));
+        // Checked after the wait: once Stop is pressed, no text and no other error gets through.
+        if cancel.load(Ordering::Relaxed) {
+            abandoned.store(true, Ordering::Relaxed);
+            return Err(LlmError::Cancelled);
+        }
+        match event {
+            Ok(Event::Text(text)) => on_text(&text),
+            Ok(Event::Done(result)) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(LlmError::Other(
+                    "the request thread stopped unexpectedly".into(),
+                ));
+            }
+        }
     }
 }
 
@@ -306,66 +402,53 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-impl Llm for HttpLlm {
-    // shortcut: cancel is only seen between chunks, so a silent server delays it; read on a
-    // separate thread if Stop must be instant.
-    fn stream(
+impl HttpLlm {
+    /// The blocking half of `stream`.
+    fn request_reply(
         &self,
-        req: &Request,
+        body: String,
         on_text: &mut dyn FnMut(&str),
         cancel: &AtomicBool,
     ) -> Result<Message, LlmError> {
-        let cancelled = || cancel.load(Ordering::Relaxed);
-        if cancelled() {
-            return Err(LlmError::Cancelled);
-        }
         let mut request = agent()
             .post(self.url("chat/completions"))
             .header("Content-Type", "application/json");
         if let Some(key) = &self.key {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
-        let mut response = request
-            .send(to_wire(req).to_string())
-            .map_err(|e| self.unreachable(e))?;
+        let mut response = request.send(body).map_err(|e| self.unreachable(e))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.body_mut().read_to_string().unwrap_or_default();
             return Err(self.http_error(status.as_u16(), &body));
         }
+        read_reply(
+            response.into_body().into_reader(),
+            on_text,
+            cancel,
+            self.key.as_deref(),
+        )
+    }
+}
 
-        let mut reader = response.into_body().into_reader();
-        let mut parser = SseParser::default();
-        let mut reply = Accumulator::default();
-        let mut chunk = [0; 8192];
-        loop {
-            let read = reader.read(&mut chunk);
-            if cancelled() {
-                return Err(LlmError::Cancelled);
-            }
-            let len = match read {
-                Ok(0) => break,
-                Ok(len) => len,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // The reply was already complete; a sloppy close does not matter.
-                Err(_) if reply.finished => break,
-                Err(e) => return Err(LlmError::Stream(self.scrub(&e.to_string()))),
-            };
-            for data in parser.feed(&chunk[..len]) {
-                if reply
-                    .push(&data, on_text)
-                    .map_err(|e| self.scrub_error(e))?
-                {
-                    return Ok(reply.finish());
-                }
-            }
+impl Llm for HttpLlm {
+    fn stream(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+        cancel: &AtomicBool,
+    ) -> Result<Message, LlmError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LlmError::Cancelled);
         }
-        if !reply.finished {
-            return Err(LlmError::Stream(
-                "the reply ended before it was complete".into(),
-            ));
-        }
-        Ok(reply.finish())
+        let owned = HttpLlm {
+            base_url: self.base_url.clone(),
+            key: self.key.clone(),
+        };
+        let body = to_wire(req).to_string();
+        run_cancellable(cancel, on_text, move |on_text, abandoned| {
+            owned.request_reply(body, on_text, abandoned)
+        })
     }
 }
 
@@ -531,5 +614,84 @@ mod tests {
             llm.stream(&req, &mut |_| {}, &AtomicBool::new(true)),
             Err(LlmError::Cancelled)
         );
+    }
+
+    const DELTA: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"yo\"}}]}\n\n";
+    const FINISH: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("reset sk-secret"))
+        }
+    }
+
+    fn read(reader: impl Read) -> Result<Message, LlmError> {
+        read_reply(
+            reader,
+            &mut |_| {},
+            &AtomicBool::new(false),
+            Some("sk-secret"),
+        )
+    }
+
+    #[test]
+    fn read_reply_ends() {
+        let done = format!("{DELTA}data: [DONE]\n\ndata: not json\n\n");
+        assert_eq!(read(done.as_bytes()).unwrap().content, "yo");
+        let finished = format!("{DELTA}{FINISH}");
+        assert_eq!(read(finished.as_bytes()).unwrap().content, "yo");
+        assert!(matches!(read(DELTA.as_bytes()), Err(LlmError::Stream(_))));
+        assert_eq!(
+            read(finished.as_bytes().chain(Broken)).unwrap().content,
+            "yo"
+        );
+        assert_eq!(
+            read(DELTA.as_bytes().chain(Broken)),
+            Err(LlmError::Stream("reset [key]".into()))
+        );
+        let error = "data: {\"error\":{\"message\":\"bad sk-secret\"}}\n\n";
+        assert_eq!(
+            read(error.as_bytes()),
+            Err(LlmError::Other("bad [key]".into()))
+        );
+        let cancelled = read_reply(DELTA.as_bytes(), &mut |_| {}, &AtomicBool::new(true), None);
+        assert_eq!(cancelled, Err(LlmError::Cancelled));
+    }
+
+    #[test]
+    fn cancel_does_not_wait_for_a_silent_source() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let started = std::time::Instant::now();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let got = run_cancellable(&cancel, &mut |_| {}, |_, _| {
+            thread::sleep(Duration::from_secs(20));
+            Ok(Message::assistant("late"))
+        });
+        assert_eq!(got, Err(LlmError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn run_cancellable_forwards_text_and_prefers_cancelled() {
+        let mut text = String::new();
+        let got = run_cancellable(
+            &AtomicBool::new(false),
+            &mut |t| text.push_str(t),
+            |emit, _| {
+                emit("a");
+                emit("b");
+                Ok(Message::assistant("ab"))
+            },
+        );
+        assert_eq!((got, text.as_str()), (Ok(Message::assistant("ab")), "ab"));
+        let failed = run_cancellable(&AtomicBool::new(true), &mut |_| {}, |_, _| {
+            Err(LlmError::Unreachable("gone".into()))
+        });
+        assert_eq!(failed, Err(LlmError::Cancelled));
     }
 }
