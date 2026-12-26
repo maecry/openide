@@ -15,7 +15,9 @@ use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, run_command};
-use crate::terminal::{Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste};
+use crate::terminal::{
+    Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
+};
 
 /// The element that has the keyboard while the user types into a terminal.
 pub const VIEW: &str = "terminal/view";
@@ -154,7 +156,7 @@ impl Ide {
             && send
         {
             // Asked again: the program may be another one by now.
-            let bytes = encode_paste(&text, t.bracketed_paste() && t.has_child());
+            let bytes = encode_paste(&text, mark_agreed_paste(t.bracketed_paste(), t.reader()));
             t.write(&bytes);
         }
         self.effects.push(Effect::Focus(VIEW));

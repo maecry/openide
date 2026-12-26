@@ -41,6 +41,8 @@ const OSC_MAX: usize = 4096;
 const MARKS: usize = 32;
 /// The widest and the tallest screen.
 const MAX_SIDE: u16 = 1000;
+/// Tab stops on it.
+const MAX_TABS: u32 = MAX_SIDE as u32 / 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Color {
@@ -266,7 +268,7 @@ enum State {
     Text,
     Escape,
     /// Until a byte from `end` to `~`. `seven`: there is a 7 in it, as in the mode for wrapping.
-    /// `number` is the last one, or an earlier one above `MAX_SIDE`.
+    /// `number` is the last one, or an earlier one above `MAX_TABS`.
     Sequence {
         end: u8,
         seven: bool,
@@ -354,7 +356,7 @@ impl Filter {
                     let out_of_hand = match byte {
                         b'b' => self.after_mark || number > MAX_SIDE.into(),
                         // Tabs back: without tab stops the model looks through the row each time.
-                        b'Z' => number > u32::from(MAX_SIDE) / 8,
+                        b'Z' => number > MAX_TABS,
                         _ => false,
                     };
                     if out_of_hand {
@@ -371,7 +373,7 @@ impl Filter {
                     b'0'..=b'9' => number
                         .saturating_mul(10)
                         .saturating_add(u32::from(byte - b'0')),
-                    b';' | b':' if number <= MAX_SIDE.into() => 0,
+                    b';' | b':' if number <= MAX_TABS => 0,
                     _ => number,
                 },
             },
@@ -709,12 +711,17 @@ impl Terminal {
     }
 
     /// Whether the shell, or a shell in it, runs a program, which may be the one that reads.
-    // shortcut: a program in the background or with a window of its own counts too, as does a shell
-    // that is not in `SHELLS`: a paste goes unasked then if the mode is on. Ask the console which
-    // process reads if that must be exact.
     pub fn has_child(&self) -> bool {
+        self.reader() == Reader::Program
+    }
+
+    // shortcut: a program in the background or with a window of its own counts too, as does a shell
+    // that is not in `SHELLS`: a paste goes unasked then if the mode is on. What runs inside WSL
+    // cannot be seen: a paste of several lines is always asked about there. Ask the console which
+    // process reads if that must be exact.
+    pub fn reader(&self) -> Reader {
         let (Some(pid), Ok(mut system)) = (self.pid(), System::new()) else {
-            return false;
+            return Reader::Shell;
         };
         let kind = ProcessRefreshKind::nothing();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
@@ -728,7 +735,7 @@ impl Terminal {
                 name: p.name().to_string_lossy().to_lowercase(),
             })
             .collect();
-        runs_program(pid, &all)
+        reader(pid, &all)
     }
 
     /// Starts a selection at a cell: by characters, or by words or lines for 2 or 3 clicks.
@@ -822,8 +829,17 @@ const SHELLS: [&str; 12] = [
     "openconsole",
 ];
 
-/// Whether there is anything but shells below `shell`.
-fn runs_program(shell: u32, all: &[Process]) -> bool {
+/// What may read the input of a terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reader {
+    Shell,
+    /// Something inside WSL, and no program outside.
+    Wsl,
+    Program,
+}
+
+/// What there is below `shell`.
+fn reader(shell: u32, all: &[Process]) -> Reader {
     let mut shells: Vec<_> = all.iter().filter(|p| p.pid == shell).collect();
     let mut next = 0;
     while let Some(&shell) = shells.get(next) {
@@ -834,7 +850,7 @@ fn runs_program(shell: u32, all: &[Process]) -> bool {
                 continue;
             }
             if !SHELLS.contains(&p.name.trim_end_matches(".exe")) {
-                return true;
+                return Reader::Program;
             }
             // Ids that were used again could lead in a circle.
             if !shells.iter().any(|s| s.pid == p.pid) {
@@ -842,7 +858,14 @@ fn runs_program(shell: u32, all: &[Process]) -> bool {
             }
         }
     }
-    false
+    if shells
+        .iter()
+        .any(|p| p.name.trim_end_matches(".exe") == "wsl")
+    {
+        Reader::Wsl
+    } else {
+        Reader::Shell
+    }
 }
 
 /// A program started by one that ignores Ctrl+C ignores it too, and so on down: if OpenIDE was
@@ -1068,6 +1091,12 @@ pub fn check_paste(text: &str, bracketed: bool, has_child: bool) -> Paste {
     } else {
         Paste::Send(line.into())
     }
+}
+
+/// Whether a paste that the user agreed to is marked as one. Inside WSL that is safe: either a
+/// program turned the mode on, or a shell reads that knows the marks.
+pub fn mark_agreed_paste(bracketed: bool, reader: Reader) -> bool {
+    bracketed && reader != Reader::Shell
 }
 
 /// Pasted text as typed input. If the program can tell a paste from typing, nothing in the text
@@ -1501,12 +1530,24 @@ mod tests {
             (5, 9, 8, "node.exe"),
             (6, 3, 2, "node.exe"),
         ];
-        assert!(!runs_program(1, &all(&list)));
-        assert!(!runs_program(77, &all(&list)));
+        assert_eq!(reader(1, &all(&list)), Reader::Shell);
+        assert_eq!(reader(77, &all(&list)), Reader::Shell);
+        list.push((8, 4, 8, "wsl.exe"));
+        assert_eq!(reader(1, &all(&list)), Reader::Wsl);
         list.push((7, 4, 8, "node.exe"));
-        assert!(runs_program(1, &all(&list)));
+        assert_eq!(reader(1, &all(&list)), Reader::Program);
         // A circle ends.
-        assert!(!runs_program(1, &all(&[(1, 2, 5, "sh"), (2, 1, 5, "sh")])));
+        let circle = all(&[(1, 2, 5, "sh"), (2, 1, 5, "sh")]);
+        assert_eq!(reader(1, &circle), Reader::Shell);
+    }
+
+    #[test]
+    fn an_agreed_paste_is_marked_if_that_is_understood() {
+        // At a bare cmd.exe the mode is left over.
+        assert!(!mark_agreed_paste(true, Reader::Shell));
+        assert!(mark_agreed_paste(true, Reader::Wsl));
+        assert!(mark_agreed_paste(true, Reader::Program));
+        assert!(!mark_agreed_paste(false, Reader::Wsl));
     }
 
     #[test]
@@ -1518,12 +1559,22 @@ mod tests {
             ("\x1b[65\x00535b", "x"),
             // Back to a tab stop, of which there are none.
             ("\x1b[3g\x1b[65535Z", "x"),
+            ("\x1b[3g\x1b[1000;1Z", "x"),
         ] {
             let mut term = feed(80, 24, b"");
             let start = Instant::now();
             Output::default().apply(&mut term, format!("x{}", attack.repeat(1000)).as_bytes());
             assert!(start.elapsed().as_millis() < 900, "{attack:?}");
             assert_eq!(text(&read_screen(&term).rows[0]).trim_end(), shown);
+        }
+        // The model takes the first number.
+        for (sent, passed) in [
+            ("1000;1Z", "1000;1y"),
+            ("126:1Z", "126:1y"),
+            ("125;1Z", "125;1Z"),
+        ] {
+            let out = Filter::default().pass(format!("\x1b[{sent}").as_bytes());
+            assert_eq!(out, format!("\x1b[{passed}").as_bytes());
         }
         let row = |bytes: &[u8]| text(&read_screen(&feed(80, 24, bytes)).rows[0]);
         assert_eq!(row(b"x\x1b[20by").trim_end(), "x".repeat(21) + "y");
