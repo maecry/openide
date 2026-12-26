@@ -129,6 +129,7 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .on_select(|s: &mut Ide, id, tx| {
             if let Some(i) = s.tab_index(id) {
                 s.show_tab(i);
+                s.following.keep(&s.docs[i].path);
                 s.effects.push(Effect::Focus("editor/code"));
                 s.run_effects(tx);
             }

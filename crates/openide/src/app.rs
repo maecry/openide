@@ -19,7 +19,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::{self, AgentPanel};
 use crate::bulk::{BUSY, Bulk};
 use crate::commands::{Commands, Place};
-use crate::doc::{Doc, Opened};
+use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
@@ -36,6 +36,8 @@ use crate::{editor, explorer};
 
 /// How many of the last tabs a start opens at most: it reads them before the window shows.
 const MAX_TABS: usize = 100;
+/// And how many bytes, for the same reason: this takes well below a second on a local disk.
+const MAX_TAB_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Makes the window poll. Call it after sending something from another thread.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -275,6 +277,8 @@ impl Ide {
         self.open_folder(path);
         if let (Some(folder), Some(last)) = (&self.folder, &last)
             && same_file(folder, last)
+            // Else a file that stops the app would do so at every start.
+            && Config::load(&self.cfg_path).is_ok_and(|c| c.open_files.is_empty() && c.active_file.is_none())
         {
             self.restore_tabs(files, active);
         }
@@ -284,34 +288,47 @@ impl Ide {
     /// focus. The list comes from disk and may hold anything.
     pub fn restore_tabs(&mut self, files: Vec<PathBuf>, active: Option<PathBuf>) {
         let notice = self.notice.take();
-        for path in files.iter().take(MAX_TABS) {
-            if self.may_restore(path) {
-                self.open_file(path);
+        let files = &files[..files.len().min(MAX_TABS)];
+        let mut left = MAX_TAB_BYTES;
+        // The one in front first, so that the limits never leave it out.
+        for path in active.iter().chain(files) {
+            if self.docs.iter().any(|d| d.path == *path) {
+                continue;
             }
+            let Some(len) = self.may_restore(path) else {
+                continue;
+            };
+            let Some(rest) = left.checked_sub(len) else {
+                break;
+            };
+            left = rest;
+            self.open_file(path);
         }
         self.notice = notice;
-        if let Some(i) = self
-            .docs
-            .iter()
-            .position(|d| Some(&d.path) == active.as_ref())
-        {
-            self.active = Some(i);
-        }
+        let place = |d: &Doc| files.iter().position(|p| *p == d.path);
+        self.docs
+            .sort_by_cached_key(|d| place(d).unwrap_or(MAX_TABS));
+        let front = |d: &Doc| Some(&d.path) == active.as_ref();
+        let last = self.docs.len().checked_sub(1);
+        self.active = self.docs.iter().position(front).or(last);
     }
 
-    /// Only a plain file, and only under its real path, as `remember_tabs` wrote it: a link put in
-    /// its place since could lead anywhere.
-    fn may_restore(&self, path: &Path) -> bool {
+    /// The length of a file that may be opened again. Only a plain file, and only under its real
+    /// path, as `remember_tabs` wrote it: a link put in its place since could lead anywhere.
+    fn may_restore(&self, path: &Path) -> Option<u64> {
         use std::path::{Component, Prefix};
-        // Refused before touching the disk: a server gets the user's credentials, and one that is
-        // away holds up the start.
+        // Not even looked at: a server gets the user's credentials, and one that is away holds up
+        // the start. Nor is a link followed that took the file's place. One that took the place of
+        // a folder above it is: the system follows that before the real path is known.
         if let Some(Component::Prefix(p)) = path.components().next()
             && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
             && !self.is_inside(path)
         {
-            return false;
+            return None;
         }
-        path.is_file() && canonical_file(path).is_ok_and(|real| same_file(&real, path))
+        let meta = path.symlink_metadata().ok().filter(|m| m.is_file())?;
+        let real = canonical_file(path).ok()?;
+        (meta.len() <= MAX_LEN && same_file(&real, path)).then_some(meta.len())
     }
 
     /// Writes down which files are open, for the next start. Only paths of files, never a text.
@@ -418,7 +435,8 @@ impl Ide {
     /// opened: otherwise the editor shows another document, which must not get the typing.
     pub fn open_for_user(&mut self, path: &Path) {
         self.open_file(path);
-        if self.notice.is_none() {
+        if let (None, Some(i)) = (&self.notice, self.active) {
+            self.following.keep(&self.docs[i].path);
             self.effects.push(Effect::Focus("editor/code"));
         }
     }
@@ -1211,7 +1229,7 @@ mod tests {
         f.ide.new_untitled();
         f.edit();
         f.open("a.txt");
-        f.edit(); // closed with "Don't Save"
+        f.edit(); // that is not on disk, and must not come back
         f.ide.shut_down();
 
         let path = f.dir.path().join("cfg/config.json");
@@ -1228,9 +1246,96 @@ mod tests {
             assert!(ide.effects.is_empty() && ide.notice.is_none());
             assert!(ide.docs.iter().all(|d| !d.dirty() && !d.text.focused));
             assert_eq!(ide.docs[0].text.text, "text\n");
-            poll(&mut ide);
+            // Follow mode, had it been on, has nothing to tell of them.
+            ide.follow.forced = Some(true);
+            crate::testing::sync(&mut ide, false);
             assert_eq!(ide.followed_files(), 0);
         }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_cleared_brings_no_tabs() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.shut_down();
+        // Settings are written there first.
+        fs::create_dir(f.dir.path().join("cfg/config.json.tmp")).unwrap();
+        let ide = start(&f, None);
+        assert!(ide.folder.is_some() && ide.docs.is_empty());
+        assert!(ide.notice.unwrap().contains("Could not save the settings"));
+    }
+
+    #[test]
+    fn a_start_reads_only_so_much_and_the_front_tab_always() {
+        let names = ["0", "1", "2", "3", "4", "5", "front", "6"];
+        let mut f = Fixture::new(&names);
+        for n in names {
+            fs::write(f.path(n), "x".repeat(4 * 1024 * 1024)).unwrap();
+            f.open(n);
+        }
+        f.open("front");
+        f.ide.shut_down();
+        let ide = start(&f, None);
+        // 20 MB: the one in front and four more, in their order.
+        assert_eq!(tabs(&ide), ["0", "1", "2", "3", "front"]);
+        assert_eq!(front(&ide).as_deref(), Some("front"));
+        assert!(ide.notice.is_none());
+    }
+
+    #[test]
+    fn tabs_are_kept_only_once_the_window_really_closes() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let path = f.dir.path().join("cfg/config.json");
+        let kept = || Config::load(&path).unwrap().open_files.len();
+        let ask = |f: &mut Fixture| {
+            let answer = on_close_request(&mut f.ide, &mut Tx::default());
+            assert!(matches!(answer, CloseResponse::Defer) && f.asks());
+            assert_eq!(kept(), 0);
+        };
+        f.open("a.txt");
+        f.open("b.txt");
+        f.edit();
+        ask(&mut f);
+        f.answer("openide.confirm.cancel");
+        f.ide.run_effects(&mut Tx::default());
+        assert_eq!(kept(), 0);
+        ask(&mut f);
+        f.answer("openide.quit.discard");
+        assert_eq!(f.ide.effects, [Effect::CloseWindow]);
+        f.ide.run_effects(&mut Tx::default());
+
+        let mut again = start(&f, None);
+        assert_eq!(tabs(&again), ["a.txt", "b.txt"]);
+        assert_eq!(again.docs[1].text.text, "text\n");
+        assert_eq!(kept(), 0);
+        let answer = on_close_request(&mut again, &mut Tx::default());
+        assert!(matches!(answer, CloseResponse::Close));
+        assert_eq!(kept(), 2);
+    }
+
+    #[test]
+    fn save_all_on_closing_keeps_the_file_an_untitled_document_became() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.edit();
+        for _ in 0..2 {
+            f.ide.new_untitled();
+        }
+        f.edit(); // the other one stays empty
+        let doc = f.ide.active_doc().unwrap().path.clone();
+        on_close_request(&mut f.ide, &mut Tx::default());
+        f.ide.effects.clear();
+        f.answer("openide.quit.saveAll");
+        let asked = std::mem::take(&mut f.ide.effects);
+        assert!(matches!(&asked[..], [Effect::PickSavePath { doc: d, .. }] if *d == doc));
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::Quit);
+        assert_eq!(f.ide.effects.last(), Some(&Effect::CloseWindow));
+        f.ide.run_effects(&mut Tx::default());
+        let kept = fs::read_to_string(f.dir.path().join("cfg/config.json")).unwrap();
+        assert!(!kept.contains("Untitled"));
+        let again = start(&f, None);
+        assert_eq!(tabs(&again), ["a.txt", "n.txt"]);
+        assert_eq!(front(&again).as_deref(), Some("n.txt"));
     }
 
     #[test]
@@ -1247,7 +1352,7 @@ mod tests {
         fs::write(f.path("bin"), b"\0").unwrap();
         fs::write(f.path("latin"), b"\xe9").unwrap();
         let big = fs::File::create(f.path("big")).unwrap();
-        big.set_len(crate::doc::MAX_LEN + 1).unwrap();
+        big.set_len(MAX_LEN + 1).unwrap();
         let ide = start(&f, None);
         assert_eq!(tabs(&ide), ["b.txt"]);
         // Its own tab is gone, so another one is in front.
@@ -1332,6 +1437,30 @@ mod tests {
         f.ide.shut_down();
         let ide = start(&f, None);
         assert_eq!((tabs(&ide), ide.active), (vec!["a.txt".into()], Some(0)));
+    }
+
+    #[test]
+    fn a_tab_that_follow_mode_opened_is_kept_once_the_user_chose_it() {
+        for strip in [true, false] {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            f.open("a.txt");
+            f.ide.follow.forced = Some(true);
+            let path = f.path("b.txt");
+            fs::write(&path, "agent\n").unwrap();
+            crate::testing::until(&mut f.ide, false, |s| s.docs.len() == 2);
+            f.open("a.txt");
+            if strip {
+                let mut rt = crate::testing::window(f.ide);
+                crate::testing::click(&mut rt, "t-b.txt");
+                assert_eq!(front(&rt.state).as_deref(), Some("b.txt"));
+                rt.update(|s, _| s.shut_down());
+            } else {
+                f.ide.open_for_user(&path);
+                f.ide.shut_down();
+            }
+            let path = f.dir.path().join("cfg/config.json");
+            assert_eq!(Config::load(&path).unwrap().open_files.len(), 2, "{strip}");
+        }
     }
 
     #[test]
