@@ -316,7 +316,10 @@ pub fn first_changed_line(before: &str, after: &str) -> usize {
     if before == after {
         return 0;
     }
-    let same = before.split('\n').zip(after.split('\n'));
+    // With their line ends: a last line that only gets one differs too.
+    let same = before
+        .split_inclusive('\n')
+        .zip(after.split_inclusive('\n'));
     same.take_while(|(a, b)| a == b).count()
 }
 
@@ -666,8 +669,10 @@ fn git_head(
     // shortcut: a file that has CRLF by .gitattributes only, and that the agent turned into LF, goes
     // back with LF; ask `git check-attr eol` if that matters.
     if eol == Eol::Lf {
-        let auto = || git(root, &["config", "--get", "core.autocrlf"]);
-        if after == Some(Eol::CrLf) || auto()?.is_some_and(|a| a.trim() == "true") {
+        let ask = ["config", "--type=bool", "--get", "core.autocrlf"];
+        // Without an answer in time the text is still worth having.
+        let auto = || git(root, &ask).ok().flatten();
+        if after == Some(Eol::CrLf) || auto().is_some_and(|a| a.trim() == "true") {
             eol = Eol::CrLf;
         }
     }
@@ -1093,7 +1098,7 @@ impl Ide {
     fn follow_pause(&self) -> Option<String> {
         let why = match self.following.paused {
             _ if !self.follow_active() && self.follow.queue.is_empty() => return None,
-            (true, _) => "you type in the editor".to_owned(),
+            (true, _) => "the editor has the keyboard".to_owned(),
             (_, true) => format!("{} is unsaved", name(&self.active_doc()?.path)),
             _ => return None,
         };
@@ -1461,8 +1466,12 @@ mod tests {
         for (before, after, line) in [
             ("a\nb\nc", "a\nb\nc", 0),
             ("a\nb\nc", "a\nX\nc", 1),
-            ("a", "a\nb", 1),
             ("", "a\nb", 0),
+            ("a\nb\n", "a\nb\nc\n", 2),
+            ("a\nb\n", "a\n", 1),
+            // The last line gets a line end, and maybe more after it.
+            ("a\nb", "a\nb\n", 1),
+            ("a\nb", "a\nb\nc", 1),
         ] {
             assert_eq!(
                 first_changed_line(before, after),
@@ -1706,7 +1715,12 @@ mod tests {
             (f.tabs(), f.ide.active),
             (vec!["a.txt".to_owned()], Some(0))
         );
-        assert!(f.ide.follow_pause().unwrap().contains("you type"));
+        assert!(
+            f.ide
+                .follow_pause()
+                .unwrap()
+                .contains("the editor has the keyboard")
+        );
         // Going elsewhere brings up only the newest of what waited.
         let newest = f.ide.follow.queue.last().unwrap().path.clone();
         f.until(false, |s| s.following.stage.is_some());
@@ -2069,6 +2083,10 @@ mod tests {
         // The agent wrote LF, or deleted the file.
         assert_eq!(eol(Some(Eol::Lf)), Eol::CrLf);
         assert_eq!(eol(None), Eol::CrLf);
+        git(&["config", "core.autocrlf", "yes"]);
+        assert_eq!(eol(None), Eol::CrLf);
+        git(&["config", "core.autocrlf", "input"]);
+        assert_eq!(eol(None), Eol::Lf);
         fs::write(
             work.join("big"),
             "version https://git-lfs.github.com/spec/v1\noid x\n",

@@ -385,6 +385,18 @@ mod tests {
     }
 
     #[test]
+    fn hides_ignored_files_in_a_folder_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.path().join("src/x.log"), "").unwrap();
+        fs::write(dir.path().join("src/x.rs"), "").unwrap();
+        let mut files = open(dir.path()).unwrap();
+        load(&mut files, dir.path(), Some("src")).unwrap();
+        assert_eq!(names(&files, Some("src")), ["src/x.rs"]);
+    }
+
+    #[test]
     fn lists_lazily_without_git_and_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

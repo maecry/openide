@@ -26,6 +26,8 @@ pub struct FileList {
     building: Option<Receiver<Vec<String>>>,
     /// Something changed on disk since the list was started.
     pub stale: bool,
+    /// Another list was asked for while this one is made.
+    again: bool,
 }
 
 impl FileList {
@@ -39,8 +41,14 @@ impl FileList {
         listed.then(|| self.paths.binary_search_by(|p| p.as_str().cmp(id)).is_ok())
     }
 
-    /// Lists again. The old list stays until the new one arrives.
+    /// Lists again, after the list that is being made if there is one. The old list stays until the
+    /// new one arrives.
     pub fn build(&mut self, root: PathBuf, wake: Wake) {
+        if self.building.is_some() {
+            self.again = true;
+            return;
+        }
+        self.again = false;
         let (tx, rx) = channel();
         self.building = Some(rx);
         self.stale = false;
@@ -218,6 +226,12 @@ impl Ide {
 
     pub fn pump_file_list(&mut self) -> bool {
         let hit = self.file_list.pump();
+        if self.file_list.again
+            && self.file_list.building.is_none()
+            && let Some(root) = self.folder.clone()
+        {
+            self.file_list.build(root, self.wake_handle());
+        }
         if hit && matches!(self.overlay, Overlay::QuickOpen(_)) {
             self.fill_picker();
         }
@@ -427,6 +441,32 @@ mod tests {
     fn empty_query_keeps_the_order() {
         assert_eq!(fuzzy_rank("", &paths(&["b", "a"])), [0, 1]);
         assert_eq!(fuzzy_rank("  ", &paths(&["b", "a"])), [0, 1]);
+    }
+
+    #[test]
+    fn a_list_asked_for_during_another_comes_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let mut ide = Ide::new(dir.path().join("cfg/config.json"));
+        ide.folder = Some(dir.path().to_owned());
+        let (tx, rx) = channel();
+        ide.file_list.building = Some(rx);
+        for _ in 0..3 {
+            let wake = ide.wake_handle();
+            ide.file_list.build(dir.path().to_owned(), wake);
+        }
+        // The first one still runs, and nothing beside it.
+        tx.send(paths(&["first"])).unwrap();
+        assert!(ide.pump_file_list());
+        assert_eq!(ide.file_list.paths(), ["first"]);
+        assert!(ide.file_list.building.is_some());
+        let start = std::time::Instant::now();
+        while !ide.pump_file_list() {
+            assert!(start.elapsed().as_secs() < 5, "nothing arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ide.file_list.paths(), ["a.txt"]);
+        assert!(ide.file_list.building.is_none());
     }
 
     #[test]

@@ -401,9 +401,9 @@ fn what_runs(pasted: &str) -> String {
         n => format!("{n} lines"),
     };
     if pasted.ends_with('\n') {
-        format!("{lines} would run.")
+        format!("{lines} may run.")
     } else {
-        format!("{lines} would run, and the last one would wait for Enter.")
+        format!("{lines} may run, and the last one would wait for Enter.")
     }
 }
 
@@ -752,10 +752,10 @@ mod tests {
 
     #[test]
     fn the_question_says_what_runs() {
-        assert_eq!(what_runs("a\nb\n"), "2 lines would run.");
+        assert_eq!(what_runs("a\nb\n"), "2 lines may run.");
         assert_eq!(
             what_runs("a\nb"),
-            "1 line would run, and the last one would wait for Enter."
+            "1 line may run, and the last one would wait for Enter."
         );
     }
 
