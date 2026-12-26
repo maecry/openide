@@ -69,10 +69,15 @@ pub struct AgentPanel {
     pub include_selection: bool,
     /// A tool ended since this was last cleared: files may have changed.
     pub tool_ended: bool,
-    /// The edit asked about, for `DiffView`.
+    /// The edit asked about, for `DiffView`. Always the same one, with other files: a new one starts
+    /// its `rev` over, by which Rune knows whether a row that it drew before is still right.
     diff: DiffState,
     /// Some of its lines were split.
     split: bool,
+    /// Of the panel, in points, as laid out. The lines of `diff` are split to fit in it.
+    width: f32,
+    /// The `width` that `diff` was made for.
+    diff_width: f32,
     /// Whether part of the question has been out of sight below the end of its box. `None` until
     /// the first layout has told.
     cut: Option<bool>,
@@ -121,6 +126,8 @@ impl AgentPanel {
             tool_ended: false,
             diff: DiffState::default(),
             split: false,
+            width: 320.0,
+            diff_width: 320.0,
             cut: None,
             shown_at: Cell::new(None),
             open: HashMap::new(),
@@ -215,7 +222,7 @@ impl AgentPanel {
         }) = self.items.last_mut()
         {
             *answered = Some(d);
-            self.diff = DiffState::default();
+            self.diff.set_files(Vec::new());
             if let Some(reply) = &self.reply {
                 reply.send(d).ok();
             }
@@ -304,13 +311,11 @@ impl AgentPanel {
                 }
             }
             UiEvent::Ask(approval) => {
-                if let Approval::Edit(edit) = &approval {
-                    (self.diff, self.split) = diff(edit, &self.shown_path(edit));
-                }
                 self.items.push(Item::Ask {
                     approval,
                     answered: None,
                 });
+                self.make_diff();
                 self.shown_at.set(None);
                 self.cut = None;
                 // Asked just before Stop was pressed.
@@ -318,6 +323,21 @@ impl AgentPanel {
                     self.answer(Decision::Deny);
                 }
             }
+        }
+    }
+
+    /// Makes the diff for the pending question, if that is about an edit.
+    fn make_diff(&mut self) {
+        if let Some(Item::Ask {
+            approval: Approval::Edit(edit),
+            answered: None,
+        }) = self.items.last()
+        {
+            let (diff, split) = diff(edit, &self.shown_path(edit), self.width);
+            self.diff.set_shared_files(diff.shared_files());
+            self.diff.set_wrap(true); // nothing may hide to the right
+            self.split = split;
+            self.diff_width = self.width;
         }
     }
 
@@ -431,18 +451,70 @@ pub(crate) fn was_split(text: &str) -> bool {
     text.contains(SPLIT)
 }
 
-/// How many rows `line` takes when wrapped, or a few more.
-pub(crate) fn rows(line: &str, columns: usize) -> usize {
-    let width = |c: char| match c {
+/// The columns that `text` takes in a row, or more.
+fn width(text: &str) -> usize {
+    let of = |c: char| match c {
         '\t' => 4,
         _ if c.is_ascii() => 1,
         _ => 2,
     };
-    line.chars()
-        .map(width)
-        .sum::<usize>()
-        .div_ceil(columns)
-        .max(1)
+    text.chars().map(of).sum()
+}
+
+/// How many rows `line` takes when wrapped, or a few more.
+pub(crate) fn rows(line: &str, columns: usize) -> usize {
+    width(line).div_ceil(columns).max(1)
+}
+
+/// How many columns surely fit in a row of the diff, in a panel this wide. A column is a little
+/// under 8 points, and there are two line numbers of at least 3 digits.
+fn diff_columns(panel: f32, digits: u32) -> usize {
+    ((panel - 170.0) / 8.0 - 2.0 * (digits as f32 - 3.0)).max(6.0) as usize
+}
+
+/// Splits every line that does not fit in a row of the diff. Wrapping is not relied on: a line
+/// that Rune finds no break in hides its end.
+fn split_to_rows(texts: &[String; 2], panel: f32) -> [String; 2] {
+    let mut digits = 3;
+    loop {
+        let columns = diff_columns(panel, digits);
+        let split = texts.each_ref().map(|t| split_at_columns(t, columns));
+        // Splitting makes more lines, and so longer line numbers.
+        let lines = split.iter().map(|t| t.lines().count()).max().unwrap_or(0);
+        let needed = lines.max(1).ilog10() + 1;
+        if needed <= digits {
+            return split;
+        }
+        digits = needed;
+    }
+}
+
+fn split_at_columns(text: &str, columns: usize) -> String {
+    let room = columns - 1; // the mark takes one
+    let mut out = String::with_capacity(text.len());
+    let mut taken = 0;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // A character that is spelled out stays in one piece, if a row has room for it.
+        let spelled = rest.starts_with("<U+").then(|| rest.find('>')).flatten();
+        let len = spelled
+            .map(|end| end + 1)
+            .filter(|&len| len <= room)
+            .unwrap_or(c.len_utf8());
+        let (piece, after) = rest.split_at(len);
+        if matches!(c, '\n' | SPLIT) {
+            taken = 0;
+        } else {
+            if taken + width(piece) > room {
+                out.extend([SPLIT, '\n']);
+                taken = 0;
+            }
+            taken += width(piece);
+        }
+        out.push_str(piece);
+        rest = after;
+    }
+    out
 }
 
 /// How many characters of a line surely fill a row beside `taken` points in a panel this wide.
@@ -471,17 +543,21 @@ pub(crate) fn command_is_long(shown: &str, panel: f32) -> bool {
 }
 
 // shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
-/// With whether long lines were split.
-fn diff(edit: &Edit, path: &str) -> (DiffState, bool) {
-    let [before, after] = visible_texts(&edit.before, &edit.after);
-    let mut diff = DiffState::new(vec![FileDiff::from_texts(path, &before, &after)]);
-    diff.set_wrap(true); // nothing may hide to the right
+/// For a panel this wide. With whether long lines were split.
+fn diff(edit: &Edit, path: &str, panel: f32) -> (DiffState, bool) {
+    let [before, after] = split_to_rows(&visible_texts(&edit.before, &edit.after), panel);
+    let diff = DiffState::new(vec![FileDiff::from_texts(path, &before, &after)]);
     (diff, was_split(&before) || was_split(&after))
 }
 
 impl Ide {
     pub fn pump_agent(&mut self) -> bool {
-        let hit = self.agent.pump();
+        let mut hit = self.agent.pump();
+        if self.agent.width != self.agent.diff_width {
+            self.agent.diff_width = self.agent.width;
+            self.agent.make_diff();
+            hit = true;
+        }
         if std::mem::take(&mut self.agent.tool_ended) {
             self.reload_clean_docs();
         }
@@ -592,7 +668,13 @@ pub fn view(s: &Ide, k: &Kit) -> El {
         .on_press(press("openide.agent.newChat"))
         .build(k)
         .key("agent/new");
-    let panel = col().key("agent/panel").w_full().h_full().min_w(0.0).child(
+    let measured = col()
+        .key("agent/panel")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .on_layout(|s: &mut Ide, [_, _, width, _]| s.agent.width = width);
+    let panel = measured.child(
         row()
             .w_full()
             .h(40.0)
@@ -912,6 +994,8 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
         .child(shown)
         .child(
             row()
+                .key("agent/answers")
+                .flex_wrap()
                 .w_full()
                 .gap(8.0)
                 .child(answer("Allow", "agent/allow", "openide.agent.allow"))
@@ -1275,7 +1359,7 @@ mod tests {
                 before: before.into(),
                 after: after.into(),
             };
-            let (d, _) = diff(&edit, "a");
+            let (d, _) = diff(&edit, "a", 320.0);
             (d.files()[0].deletions(), d.files()[0].additions())
         };
         assert_eq!(edit("a\r\nb\r\n", "a\r\nc\r\n"), (1, 1));
@@ -1291,7 +1375,7 @@ mod tests {
             before: long("OLD"),
             after: long("NEW"),
         };
-        let (d, _) = diff(&edit, "a");
+        let (d, _) = diff(&edit, "a", 320.0);
         let hunks = &d.files()[0].hunks;
         let lines: Vec<_> = hunks.iter().flat_map(|h| &h.lines).collect();
         // `DiffView` makes four bytes of each of these at most, and shows 4096.
@@ -1326,6 +1410,85 @@ mod tests {
     }
 
     #[test]
+    fn every_line_fits_in_a_row_of_the_diff() {
+        let texts = [
+            "QmFz".repeat(75) + "TAIL",
+            format!("{} ;{}TAIL", "a".repeat(18), "b".repeat(16)),
+            format!("{} ){}TAIL\n", "a".repeat(18), " ".repeat(200)),
+            "\t\u{6f22}x".repeat(50) + "TAIL",
+            "a\u{202e}".repeat(20) + "TAIL",
+            "0123456789abcdef\n".repeat(1200) + "TAIL", // line numbers of 4 digits
+        ];
+        for (text, panel) in texts
+            .iter()
+            .flat_map(|t| [240.0, 320.0, 560.0].map(|p| (t, p)))
+        {
+            let edit = Edit {
+                path: "a".into(),
+                before: String::new(),
+                after: text.clone(),
+            };
+            let (d, split) = diff(&edit, "a", panel);
+            let lines: Vec<_> = d.files()[0].hunks.iter().flat_map(|h| &h.lines).collect();
+            // Panel, less the paddings, two line numbers and the mark at the side.
+            let digits = (lines.len().ilog10() + 1).max(3) as f32;
+            let room = panel - 116.0 - 2.0 * (digits * 7.8);
+            let mut shown = String::new();
+            for line in &lines {
+                let (code, mark) = match line.text.strip_suffix(SPLIT) {
+                    Some(code) => (code, "."),
+                    None => (&*line.text, "\n"),
+                };
+                let columns = width(code) + usize::from(mark == ".");
+                assert!(
+                    columns as f32 * 7.8 <= room,
+                    "{columns} columns at {panel}: {code}"
+                );
+                shown.push_str(code);
+                shown.push_str(mark.trim_start_matches('.'));
+            }
+            assert_eq!(
+                shown.trim_end_matches('\n'),
+                visible(text).trim_end_matches('\n')
+            );
+            assert_eq!(split, lines.len() != text.lines().count());
+        }
+        // A character that is spelled out stays in one piece.
+        for before in 0..20 {
+            let text = visible(&format!("{}\u{202e}b", "a".repeat(before)));
+            assert!(split_at_columns(&text, 18).contains("<U+202E>"));
+        }
+        // Nothing to split.
+        assert_eq!(split_at_columns("fn f() {}\n\tx\n", 18), "fn f() {}\n\tx\n");
+    }
+
+    #[test]
+    fn the_diff_follows_the_width_of_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        ide.agent.apply_event(UiEvent::Ask(Approval::Edit(Edit {
+            path: "a".into(),
+            before: String::new(),
+            after: "a".repeat(40),
+        })));
+        let rows = |ide: &Ide| ide.agent.diff.files()[0].hunks[0].lines.len();
+        assert_eq!(rows(&ide), 3);
+        assert!(ide.agent.diff.wrap() && !ide.pump_agent());
+        // Rune draws a row anew only if this grew.
+        let rev = ide.agent.diff.rev();
+        ide.agent.width = 240.0;
+        assert!(ide.pump_agent() && ide.agent.diff.rev() > rev);
+        assert_eq!(rows(&ide), 6);
+        ide.agent.width = 560.0;
+        assert!(ide.pump_agent() && !ide.agent.split);
+        assert_eq!(rows(&ide), 1);
+        assert!(!ide.pump_agent());
+        let rev = ide.agent.diff.rev();
+        ide.agent.answer(Decision::Deny);
+        assert!(ide.agent.diff.rev() > rev);
+    }
+
+    #[test]
     fn wrapped_lines_count_as_long() {
         let long = |after: &str| {
             let edit = Edit {
@@ -1333,7 +1496,7 @@ mod tests {
                 before: String::new(),
                 after: after.into(),
             };
-            diff_is_long(&diff(&edit, "a").0, 320.0)
+            diff_is_long(&diff(&edit, "a", 320.0).0, 320.0)
         };
         assert!(!long("one\ntwo\n"));
         assert!(long(&format!("{0}\n{0}\n", "word ".repeat(60))));
