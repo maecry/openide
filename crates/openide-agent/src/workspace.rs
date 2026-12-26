@@ -75,18 +75,36 @@ impl Workspace {
         path.extend(tail);
 
         let inside = path.strip_prefix(&self.root).map_err(|_| outside())?;
-        // Windows drops trailing dots and spaces and reads ':' as a stream name, so such a
-        // name would open something other than what was checked.
+        // Windows drops trailing dots and spaces, reads ':' as a stream name and takes some names
+        // for devices, so such a name would open something other than what was checked.
         if cfg!(windows)
             && inside.components().any(|c| {
                 let name = c.as_os_str().to_string_lossy();
-                name.ends_with(['.', ' ']) || name.contains(':')
+                name.ends_with(['.', ' ']) || name.contains(':') || is_device(&name)
             })
         {
             return Err(format!("{shown}: invalid file name"));
         }
         Ok(path)
     }
+}
+
+/// Whether Windows takes this for a device, whatever the folder: "NUL", and on some versions also
+/// "nul.txt".
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let port = |rest: &str| {
+        let mut digit = rest.chars();
+        digit
+            .next()
+            .is_some_and(|c| matches!(c, '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'))
+            && digit.next().is_none()
+    };
+    matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"]
+            .iter()
+            .any(|p| stem.strip_prefix(p).is_some_and(port))
 }
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {
@@ -105,6 +123,7 @@ fn canonical(path: &Path) -> io::Result<PathBuf> {
 pub(crate) mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::AtomicBool;
 
     fn ws() -> (tempfile::TempDir, Workspace) {
         let d = tempfile::tempdir().unwrap();
@@ -186,6 +205,39 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn device_names_refused() {
+        let (_d, w) = ws();
+        fs::create_dir(w.root().join("sub")).unwrap();
+        for p in [
+            "NUL",
+            "sub/NUL",
+            "sub/nul.txt",
+            "sub/nul .txt",
+            "con",
+            "Prn.tar.gz",
+            "aux/x",
+            "missing/COM1",
+            "lpt9.log",
+            "com\u{b9}",
+            "CONIN$",
+        ] {
+            assert!(w.resolve_new(p).is_err(), "{p}");
+        }
+        for p in [
+            "null",
+            "console.txt",
+            "com",
+            "com0",
+            "com10",
+            "lpt",
+            "x.nul",
+        ] {
+            assert!(w.resolve_new(p).is_ok(), "{p}");
+        }
+    }
+
     #[test]
     fn resolve_new_in_missing_subdir_ok() {
         let (_d, w) = ws();
@@ -232,7 +284,10 @@ pub(crate) mod tests {
         assert!(w.resolve("link").is_err());
         assert!(w.resolve_new("link/new.txt").is_err());
         assert!(w.resolve_new("link/a/new.txt").is_err());
-        assert_eq!(crate::tools::search(&w, "needle").unwrap(), "no matches");
+        assert_eq!(
+            crate::tools::search(&w, "needle", &AtomicBool::new(false)).unwrap(),
+            "no matches"
+        );
         assert!(crate::tools::read_file(&w, "link/secret.txt").is_err());
         assert!(crate::tools::plan_write(&w, "link/new.txt", "x").is_err());
 

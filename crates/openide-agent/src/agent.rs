@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 pub const MAX_TURNS: usize = 25;
 pub const HISTORY_BUDGET_BYTES: usize = 400_000;
 const DROPPED: &str = "[output dropped]";
-const CANCELLED: &str = "Cancelled.";
+pub(crate) const CANCELLED: &str = "Cancelled.";
 
 #[derive(Clone, Debug)]
 pub enum Approval {
@@ -102,6 +102,11 @@ impl Agent {
     /// "New chat": keeps the system prompt and forgets the session allows.
     pub fn reset(&mut self) {
         self.history.truncate(1);
+        self.forget_allows();
+    }
+
+    /// From here on every change and command is asked about again.
+    pub fn forget_allows(&mut self) {
         self.allow_edits = false;
         self.allow_commands = false;
     }
@@ -211,7 +216,7 @@ impl Agent {
         let result = (|| match call.name.as_str() {
             "read_file" => tools::read_file(ws, arg("path")?),
             "list_dir" => tools::list_dir(ws, arg("path")?),
-            "search" => tools::search(ws, arg("query")?),
+            "search" => tools::search(ws, arg("query")?, cancel),
             "edit_file" => {
                 let edit =
                     tools::plan_edit(ws, arg("path")?, arg("old_string")?, arg("new_string")?)?;
@@ -598,6 +603,40 @@ mod tests {
         assert_eq!(f.host.asked.len(), 1);
         assert!(f.ws.root().join("ran.txt").exists());
         assert!(f.results()[1].starts_with("two"));
+    }
+
+    #[test]
+    fn allowing_commands_does_not_allow_edits() {
+        let mut f = Fixture::new(&[Decision::AllowSession, Decision::Deny, Decision::Deny]);
+        f.run(&script(vec![
+            call("run_command", ECHO),
+            call("edit_file", EDIT),
+            call("write_file", r#"{"path":"a.txt","content":"x"}"#),
+            text("ok"),
+        ]));
+        assert!(matches!(
+            &f.host.asked[..],
+            [Approval::Command(_), Approval::Edit(_), Approval::Edit(_)]
+        ));
+        assert_eq!(f.file(), "hello world");
+    }
+
+    #[test]
+    fn commands_do_not_see_scrubbed_variables() {
+        let mut f = Fixture::new(&[Decision::Allow]);
+        // Set by cargo for every test process.
+        let command = if cfg!(windows) {
+            r#"{"command":"echo [%CARGO_MANIFEST_DIR%][%CARGO_PKG_NAME%]"}"#
+        } else {
+            r#"{"command":"echo [$CARGO_MANIFEST_DIR][$CARGO_PKG_NAME]"}"#
+        };
+        let llm = script(vec![call("run_command", command), text("ok")]);
+        let scrub = ["CARGO_MANIFEST_DIR".to_string()];
+        let cancel = AtomicBool::new(false);
+        f.agent.run(&llm, &f.ws, &mut f.host, None, &scrub, &cancel);
+        assert!(f.results()[0].contains("[openide-agent]"));
+        let dir = env!("CARGO_MANIFEST_DIR");
+        assert!(!f.results()[0].contains(dir), "{}", f.results()[0]);
     }
 
     #[test]

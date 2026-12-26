@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+use openide_agent::tools::in_git_repo;
 use rune::{El, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
 
@@ -28,6 +29,7 @@ pub fn walker(dir: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(dir);
     walk.hidden(false)
         .ignore(false)
+        .require_git(in_git_repo(dir))
         .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
     walk
 }

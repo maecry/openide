@@ -1,5 +1,6 @@
 //! The six things the agent can do. Every file path goes through `Workspace`.
 
+use crate::agent::CANCELLED;
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::fs;
@@ -139,22 +140,32 @@ fn is_git(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 
-pub fn search(ws: &Workspace, query: &str) -> Result<String, String> {
+/// Whether git looks after this folder. Outside a repository a `.gitignore` still says what not to
+/// show; inside one, git's own rule holds that those above the repository do not count.
+pub fn in_git_repo(folder: &Path) -> bool {
+    folder.ancestors().any(|a| a.join(".git").exists())
+}
+
+pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String, String> {
     if query.is_empty() {
         return Err("query must not be empty".into());
     }
     let walk = ignore::WalkBuilder::new(ws.root())
         .hidden(false)
+        .require_git(in_git_repo(ws.root()))
         .filter_entry(|e| !is_git(e.file_name()))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
     let mut out = String::new();
     let mut hits = 0;
     // Links are not followed, and `is_file` is false for them, so nothing outside is read.
-    for entry in walk
-        .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-    {
+    for entry in walk.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
         let rel = entry.path().strip_prefix(ws.root()).unwrap_or(entry.path());
         let rel = rel
             .to_string_lossy()
@@ -219,6 +230,9 @@ pub fn plan_edit(ws: &Workspace, path: &str, old: &str, new: &str) -> Result<Edi
     // Models send LF; files checked out on Windows often have CRLF.
     if !before.contains(&old) && before.contains("\r\n") && !old.contains('\r') {
         old = old.replace('\n', "\r\n");
+    }
+    // Unless the text to replace is one of the parts that have LF in a file with both.
+    if before.contains("\r\n") && !old.replace("\r\n", "").contains('\n') {
         new = new.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     match before.matches(&old).count() {
@@ -249,6 +263,9 @@ pub fn plan_write(ws: &Workspace, path: &str, content: &str) -> Result<Edit, Str
 
 /// Writes a planned edit, creating parent directories. The path is checked again: the user
 /// may have taken minutes to approve it.
+// shortcut: another program can change the file or swap in a link between the check and the write,
+// and a hard link to a file outside is written through; open once and check the handle if the
+// folder has to be safe from programs that run on this machine.
 pub fn apply(ws: &Workspace, edit: &Edit) -> Result<(), String> {
     let shown = edit.path.display().to_string();
     let full = writable(ws, &edit.path)?;
@@ -417,6 +434,10 @@ mod tests {
         fs::write(p, text).unwrap();
     }
 
+    fn search(w: &Workspace, query: &str) -> Result<String, String> {
+        super::search(w, query, &AtomicBool::new(false))
+    }
+
     fn run(w: &Workspace, cmd: &str) -> String {
         run_command(w, cmd, COMMAND_TIMEOUT, &AtomicBool::new(false), &[]).unwrap()
     }
@@ -495,6 +516,24 @@ mod tests {
         assert_eq!(
             plan_edit(&w, "f", "a\nb", "a\nB").unwrap().after,
             "a\r\nB\r\nc\r\n"
+        );
+    }
+
+    #[test]
+    fn edit_keeps_crlf_when_only_the_new_text_has_line_ends() {
+        let (_d, w) = ws();
+        put(&w, "f", "a\r\nb\r\nc\r\n");
+        for (old, new) in [("b", "b1\nb2"), ("b\r\n", "b1\nb2\r\n")] {
+            assert_eq!(
+                plan_edit(&w, "f", old, new).unwrap().after,
+                "a\r\nb1\r\nb2\r\nc\r\n"
+            );
+        }
+        // In a file with both, the lines keep the ending they have.
+        put(&w, "mixed", "a\r\nb\nc\n");
+        assert_eq!(
+            plan_edit(&w, "mixed", "b\nc", "B\nC").unwrap().after,
+            "a\r\nB\nC\n"
         );
     }
 
@@ -621,6 +660,33 @@ mod tests {
         assert_eq!(search(&w, "needle").unwrap(), "src/a.txt:1: needle");
         put(&w, ".hidden", "other\n");
         assert_eq!(search(&w, "other").unwrap(), ".hidden:1: other");
+    }
+
+    #[test]
+    fn search_respects_gitignore_without_a_repository() {
+        let (_d, w) = ws();
+        put(&w, ".gitignore", "ignored/\n");
+        put(&w, "src/a.txt", "needle\n");
+        put(&w, "ignored/b.txt", "needle\n");
+        assert_eq!(search(&w, "needle").unwrap(), "src/a.txt:1: needle");
+    }
+
+    #[test]
+    fn search_in_a_repository_ignores_rules_from_above_it() {
+        let (_d, w) = ws();
+        put(&w, ".gitignore", "*\n");
+        put(&w, "repo/.git/HEAD", "");
+        put(&w, "repo/a.txt", "needle\n");
+        let repo = Workspace::new(&w.root().join("repo")).unwrap();
+        assert_eq!(search(&repo, "needle").unwrap(), "a.txt:1: needle");
+    }
+
+    #[test]
+    fn search_stops_when_cancelled() {
+        let (_d, w) = ws();
+        put(&w, "a", "needle\n");
+        let stopped = super::search(&w, "needle", &AtomicBool::new(true));
+        assert_eq!(stopped, Err("Cancelled.".into()));
     }
 
     #[test]
