@@ -22,12 +22,18 @@ pub fn read(json: &str, commands: &Commands) -> Loaded {
     let (mut keys, mut problems) = (Vec::new(), Vec::new());
     // Some editors on Windows put a byte order mark in front.
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
-    let entries: Vec<Value> = serde_json::from_slice(&without_comments(json)).unwrap_or_else(|e| {
-        problems.push(format!(
-            "Line {}, column {}: this is not a list of key bindings in JSON. The default keys count.",
-            e.line(),
-            e.column()
-        ));
+    let list = without_comments(json).map_err(|at| {
+        let line = json[..at].matches('\n').count() + 1;
+        format!("Line {line}: the comment that begins here has no end")
+    });
+    let list = list.and_then(|json| {
+        serde_json::from_slice::<Vec<Value>>(&json).map_err(|e| {
+            let (line, column) = (e.line(), e.column());
+            format!("Line {line}, column {column}: this is not a list of key bindings in JSON")
+        })
+    });
+    let entries = list.unwrap_or_else(|why| {
+        problems.push(format!("{why}. The default keys count."));
         Vec::new()
     });
     if entries.len() > MAX_KEYS {
@@ -51,15 +57,15 @@ pub fn read(json: &str, commands: &Commands) -> Loaded {
 
 /// The text with blanks for comments and for a comma after the last item, which VS Code allows in its
 /// own file. All else stays in its line and column.
-fn without_comments(json: &str) -> Vec<u8> {
+/// The place of a comment that does not end, if there is one.
+fn without_comments(json: &str) -> Result<Vec<u8>, usize> {
     let mut out = json.as_bytes().to_vec();
     // The last comma, while nothing has come after it.
     let (mut i, mut comma) = (0, None);
     while i < out.len() {
         let comment = match &json.as_bytes()[i..] {
             [b'/', b'/', ..] => json[i..].find('\n').unwrap_or(json.len() - i),
-            // One without an end stays, and is an error.
-            [b'/', b'*', ..] => json[i + 2..].find("*/").map_or(0, |n| n + 4),
+            [b'/', b'*', ..] => json[i + 2..].find("*/").ok_or(i)? + 4,
             _ => 0,
         };
         if comment > 0 {
@@ -86,7 +92,7 @@ fn without_comments(json: &str) -> Vec<u8> {
         }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 fn binding<'a>(
@@ -257,6 +263,17 @@ mod tests {
         assert_eq!(got.problems.len(), 1);
         let said = &got.problems[0];
         assert!(said.contains(r#"a//b /* c */ " // ,]"#), "{said}");
+    }
+
+    #[test]
+    fn a_comment_without_an_end_is_named() {
+        let got = load(&format!("[\n1, {}", "/*".repeat(200_000)));
+        assert!(
+            got.problems[0].starts_with("Line 2: the comment"),
+            "{:?}",
+            got.problems
+        );
+        assert_eq!((got.keys.len(), got.problems.len()), (0, 1));
     }
 
     #[test]

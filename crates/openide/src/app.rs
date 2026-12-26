@@ -2515,10 +2515,7 @@ mod tests {
     fn sent(f: &Fixture) -> Result<Option<String>, String> {
         let active = f.ide.cfg.active.as_ref().unwrap();
         let p = f.ide.cfg.provider(&active.provider).unwrap();
-        match crate::keys::refusal(p) {
-            Some(why) => Err(why),
-            None => Ok(crate::keys::get_key(p)),
-        }
+        crate::keys::to_send(p)
     }
 
     /// A settings file with one provider of this name and server.
@@ -2553,10 +2550,9 @@ mod tests {
             save_own(&mut f, "config.json", &one(name, other));
             assert!(f.ide.agent.forget_allows);
             let why = sent(&f).unwrap_err();
-            let want =
-                "This provider's server changed. Confirm it in Settings to use the saved key.";
+            let want = "Nothing sent. Moved by hand's server changed. Confirm it in Settings to use the saved key.";
             assert_eq!(why, want);
-            let of = crate::keys::key_server(name);
+            let of = crate::keys::key_server(name).unwrap();
             assert_eq!(of.as_deref(), Some("https://a.example"), "{other}");
             // The same after a restart.
             f.ide = start(&f, None);
@@ -2648,7 +2644,7 @@ mod tests {
         on_focus(&mut f.ide, false, &mut Tx::default());
         std::thread::sleep(std::time::Duration::from_millis(100));
         let p = f.ide.cfg.providers[0].clone();
-        assert!(crate::keys::get_key(&p).is_some());
+        assert!(crate::keys::tests::get_key(&p).is_some());
         assert_eq!(p.base_url, "https://a.example/v1");
         assert!(f.ide.docs[i].dirty());
         assert_eq!(fs::read_to_string(&f.ide.cfg_path).unwrap(), text);

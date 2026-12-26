@@ -1,16 +1,18 @@
 //! API keys: in the system's credential store, or in an environment variable the user names.
-//! `set_key`, `delete_key` and `get_key` can block for long (the system may ask for a password):
-//! never call them, nor `refusal`, `confirm` and `key_server`, on the UI thread.
+//! All but `queue`, `server` and `is_stuck` can block for long (the system may ask for a password):
+//! never call them on the UI thread.
 //!
 //! A stored key is kept together with the server it is for, in one entry of the store, and goes to
 //! no other. The settings file cannot say so: whoever changes an address there could change that too.
+//! So another address only holds the key back. Nothing deletes a key but the user, by name.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use openide_agent::config::Provider;
-use rune::credentials::Credentials;
+use rune::credentials::{Credential, Credentials};
+use zeroize::Zeroizing;
 
 const SERVICE: &str = "openide";
 
@@ -57,39 +59,60 @@ pub fn server(url: &str) -> String {
     url[..end].to_ascii_lowercase()
 }
 
-/// Stores the provider's key in place of the old one, for the server the provider has now. A blank
-/// key deletes it.
+/// Stores the provider's key in place of the old one, for the server the provider has now.
 pub fn set_key(p: &Provider, key: &str) -> Result<(), String> {
     let Some(key) = trim_key(key) else {
-        return delete_key(&p.name);
+        return Err("it is empty".into());
     };
-    write(&p.name, &format!("{MARK}{}\n{key}", server(&p.base_url)))?;
+    let server = server(&p.base_url);
+    let parts = [MARK, &server, "\n", key];
+    // With room for all of it: a buffer that grows leaves a copy behind.
+    let mut entry = Zeroizing::new(String::with_capacity(parts.map(str::len).iter().sum()));
+    parts.iter().for_each(|part| entry.push_str(part));
+    write(&p.name, &entry)?;
     stuck().remove(&p.name);
     Ok(())
 }
 
-/// The stored key, and the server it is for if that was noted. A store that cannot be read counts as
-/// empty; the server then says that the key is missing.
-fn stored(provider: &str) -> Option<(Option<String>, String)> {
-    let entry = store().read_account(SERVICE, provider).ok().flatten()?;
-    let entry = String::from_utf8(entry.secret().to_vec()).ok()?;
-    let (server, key) = match entry.strip_prefix(MARK).and_then(|e| e.split_once('\n')) {
-        Some((server, key)) => (Some(server.to_owned()), key),
-        None => (None, entry.as_str()),
+/// An entry of the store with a key in it. Wiped when dropped, so nothing copies the key out of it
+/// but what sends it.
+struct Stored(Credential);
+
+impl Stored {
+    /// The server, "" if that was not noted, and the key.
+    fn parts(&self) -> (&str, &str) {
+        let entry = str::from_utf8(self.0.secret()).unwrap_or_default();
+        let noted = entry.strip_prefix(MARK).and_then(|e| e.split_once('\n'));
+        let (server, key) = noted.unwrap_or(("", entry));
+        (server, key.trim())
+    }
+}
+
+/// `None` if there is no key. An error is not that: there may be one.
+fn stored(provider: &str) -> Result<Option<Stored>, String> {
+    #[cfg(test)]
+    tests::fail("read", provider)?;
+    let entry = store().read_account(SERVICE, provider);
+    let Some(entry) = entry.map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
-    Some((server, trim_key(key)?.to_owned()))
+    if str::from_utf8(entry.secret()).is_err() {
+        return Err("it is not text".into());
+    }
+    Ok(Some(Stored(entry)).filter(|s| !s.parts().1.is_empty()))
 }
 
 /// The server that the stored key is for, "" if that was not noted. `None` without a key.
-pub fn key_server(provider: &str) -> Option<String> {
-    stored(provider).map(|(server, _)| server.unwrap_or_default())
+pub fn key_server(provider: &str) -> Result<Option<String>, String> {
+    Ok(stored(provider)?.map(|s| s.parts().0.to_owned()))
 }
 
 /// Lets the stored key go to the server the provider has now. Only for a user who was shown it.
-pub fn confirm(p: &Provider) -> Result<(), String> {
-    match stored(&p.name) {
-        Some((_, key)) => set_key(p, &key),
-        None => Ok(()),
+/// Whether there is a key.
+pub fn confirm(p: &Provider) -> Result<bool, String> {
+    match stored(&p.name)? {
+        Some(s) => set_key(p, s.parts().1).map(|()| true),
+        None => Ok(false),
     }
 }
 
@@ -126,48 +149,39 @@ pub fn is_stuck(provider: &str) -> bool {
     stuck().contains(provider)
 }
 
-/// Why nothing may be sent for this provider, until a key is saved, confirmed or deleted.
-pub fn refusal(p: &Provider) -> Option<String> {
-    if pick_key(env_key(p), None).is_some() {
-        return None;
+/// The key to send, if there is one: from the provider's environment variable, else the stored one.
+/// Or why nothing may be sent, until a key is saved, confirmed or deleted.
+pub fn to_send(p: &Provider) -> Result<Option<String>, String> {
+    if let Some(key) = env_key(p) {
+        return Ok(Some(key));
     }
-    if is_stuck(&p.name) {
-        return Some(format!(
-            "Nothing sent. An old key for {}, maybe for another server, could not be deleted. Save \
-             the right key or delete the old one in Settings.",
-            p.name
+    let name = &p.name;
+    if is_stuck(name) {
+        return Err(format!(
+            "Nothing sent. An old key for {name}, maybe for another server, could not be deleted. \
+             Save the right key or delete the old one in Settings."
         ));
     }
-    match stored(&p.name)?.0 {
-        Some(at) if at == server(&p.base_url) => None,
-        Some(_) => Some(
-            "This provider's server changed. Confirm it in Settings to use the saved key.".into(),
-        ),
-        None => Some(format!(
-            "Nothing sent. The key for {} was saved by an earlier OpenIDE, which did not note for \
-             which server. Confirm the server once in Settings to use the saved key.",
-            p.name
+    let stored = stored(name)
+        .map_err(|_| format!("Could not read the saved key for {name}. Nothing sent."))?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    match stored.parts() {
+        ("", _) => Err(format!(
+            "Nothing sent. The key for {name} was saved by an earlier OpenIDE, which did not note \
+             for which server. Confirm the server once in Settings to use the saved key."
+        )),
+        (at, key) if at == server(&p.base_url) => Ok(Some(key.to_owned())),
+        _ => Err(format!(
+            "Nothing sent. {name}'s server changed. Confirm it in Settings to use the saved key."
         )),
     }
 }
 
 fn env_key(p: &Provider) -> Option<String> {
-    p.key_env.as_ref().and_then(|name| std::env::var(name).ok())
-}
-
-/// The key to send: from the provider's environment variable, else the stored one if it is for the
-/// server the provider has now. Ask `refusal` first.
-pub fn get_key(p: &Provider) -> Option<String> {
-    let here = Some(server(&p.base_url));
-    let stored = stored(&p.name).filter(|(at, _)| *at == here);
-    pick_key(env_key(p), stored.map(|(_, key)| key))
-}
-
-fn pick_key(env: Option<String>, stored: Option<String>) -> Option<String> {
-    [env, stored]
-        .into_iter()
-        .flatten()
-        .find_map(|key| trim_key(&key).map(str::to_owned))
+    let key = std::env::var(p.key_env.as_ref()?).ok()?;
+    trim_key(&key).map(str::to_owned)
 }
 
 fn trim_key(key: &str) -> Option<&str> {
@@ -178,7 +192,12 @@ fn trim_key(key: &str) -> Option<&str> {
 pub mod tests {
     use super::*;
 
-    /// What the test store refuses: "write" or "delete", and for which provider.
+    /// A key as an earlier version stored it.
+    pub fn write_bare(provider: &str, key: &str) {
+        write(provider, key).unwrap();
+    }
+
+    /// What the test store refuses: "read", "write" or "delete", and for which provider.
     pub static BROKEN: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
 
     pub fn fail(what: &str, provider: &str) -> Result<(), String> {
@@ -192,6 +211,7 @@ pub mod tests {
     fn a_key_that_cannot_be_deleted_is_made_blank_or_blocked() {
         let p = Provider {
             name: "stuck key".into(),
+            base_url: "https://a.example".into(),
             ..Provider::default()
         };
         set_key(&p, "old").unwrap();
@@ -216,13 +236,50 @@ pub mod tests {
     }
 
     #[test]
+    fn a_store_that_cannot_be_read_sends_and_confirms_nothing() {
+        let p = Provider {
+            name: "unreadable".into(),
+            base_url: "https://a.example".into(),
+            ..Provider::default()
+        };
+        set_key(&p, "k").unwrap();
+        let b = Provider {
+            base_url: "https://b.example".into(),
+            ..p.clone()
+        };
+        BROKEN.lock().unwrap().push(("read", "unreadable"));
+        for p in [&p, &b] {
+            let why = refusal(p).expect("refused");
+            assert_eq!(
+                why,
+                "Could not read the saved key for unreadable. Nothing sent."
+            );
+            assert_eq!(get_key(p), None);
+        }
+        assert!(confirm(&b).is_err());
+        BROKEN.lock().unwrap().retain(|b| b.1 != "unreadable");
+        assert_eq!(get_key(&p).as_deref(), Some("k"));
+        delete_key(&p.name).unwrap();
+    }
+
+    pub fn refusal(p: &Provider) -> Option<String> {
+        to_send(p).err()
+    }
+
+    pub fn get_key(p: &Provider) -> Option<String> {
+        to_send(p).ok().flatten()
+    }
+
+    #[test]
     fn environment_wins_over_the_store() {
-        let some = |s: &str| Some(s.to_owned());
-        assert_eq!(pick_key(some(" env "), some("stored")), some("env"));
-        assert_eq!(pick_key(some(" "), some("\tstored\n")), some("stored"));
-        assert_eq!(pick_key(None, some("stored")), some("stored"));
-        assert_eq!(pick_key(None, some("  ")), None);
-        assert_eq!(pick_key(None, None), None);
+        let p = Provider {
+            name: "env wins".into(),
+            key_env: Some("CARGO_PKG_NAME".into()),
+            ..Provider::default()
+        };
+        write_bare(&p.name, "stored");
+        assert_eq!(get_key(&p).as_deref(), Some("openide"));
+        delete_key(&p.name).unwrap();
     }
 
     #[test]
@@ -235,13 +292,16 @@ pub mod tests {
     fn stored_keys_are_per_provider_and_deletable() {
         let provider = |name: &str| Provider {
             name: name.into(),
+            base_url: "https://a.example".into(),
             ..Provider::default()
         };
         let (a, b) = (provider("keys test A"), provider("keys test B"));
         set_key(&a, " one ").unwrap();
         set_key(&b, "two").unwrap();
         assert_eq!(get_key(&a).as_deref(), Some("one"));
-        set_key(&a, " ").unwrap();
+        assert!(set_key(&a, " ").is_err());
+        assert_eq!(get_key(&a).as_deref(), Some("one"));
+        delete_key(&a.name).unwrap();
         assert_eq!(get_key(&a), None);
         delete_key(&a.name).unwrap(); // none there: not an error
         assert_eq!(get_key(&b).as_deref(), Some("two"));
@@ -287,14 +347,14 @@ pub mod tests {
         confirm(&b).unwrap();
         assert_eq!((get_key(&b).as_deref(), get_key(&a)), (Some("k"), None));
         delete_key(&a.name).unwrap();
-        assert_eq!((refusal(&a), key_server(&a.name)), (None, None));
-        confirm(&b).unwrap();
-        assert_eq!(key_server(&b.name), None);
+        assert_eq!((refusal(&a), key_server(&a.name)), (None, Ok(None)));
+        assert_eq!(confirm(&b), Ok(false));
+        assert_eq!(key_server(&b.name), Ok(None));
     }
 
     #[test]
     fn a_key_from_an_earlier_version_is_asked_about_once() {
-        for url in ["https://a.example/v1", ""] {
+        for url in ["https://a.example/v1", "https://b.example"] {
             let p = Provider {
                 name: "early key".into(),
                 base_url: url.into(),
@@ -304,7 +364,7 @@ pub mod tests {
             assert_eq!(get_key(&p), None);
             let why = refusal(&p).unwrap();
             assert!(why.contains("earlier OpenIDE") && !why.contains("sk-early"));
-            assert_eq!(key_server(&p.name).as_deref(), Some(""));
+            assert_eq!(key_server(&p.name), Ok(Some(String::new())));
             confirm(&p).unwrap();
             assert_eq!(
                 (get_key(&p).as_deref(), refusal(&p)),

@@ -26,9 +26,16 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
-**Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Keys are stored in the Windows Credential Manager, never in a file. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. If you change a provider's address in Settings to another server, the saved key is removed. Each saved key is stored together with its server and is sent to no other. A key saved by an earlier OpenIDE has no server noted: open the provider in Settings once and press Use the Saved Key for This Server. A key from an environment variable has no such guard: it goes to whatever server the provider names.
+**Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. A key from such a variable goes to whatever server the provider names.
 
-**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open Settings File in the command palette opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start. If you give a provider another server there, its saved key stays but is not sent: OpenIDE asks you to confirm the new server in Settings first. With the old address back it is used again.
+**Saved keys:** a key is stored in the Windows Credential Manager, never in a file, together with the server it was saved for, and is sent to no other.
+
+- If a provider gets another server, in Settings or in `config.json`, the key stays but is held back, and nothing is sent. Use the Saved Key for This Server, in Settings, lets it go to the new server and no longer to the old one. With the old address back it is used again without asking.
+- A key saved by an earlier OpenIDE has no server noted, so it is held back until you press that button once, whatever the address. An older OpenIDE cannot use keys saved by this version.
+- Only Delete Key and Remove Provider and Key, both in Settings, delete a key. Saving another key replaces it.
+- A provider removed only in `config.json` leaves its key in the store. To delete that, add a provider of the same name again and press Delete Key.
+
+**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open Settings File in the command palette opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start.
 
 **Your own keys:** Open Key Bindings File in the command palette opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
 
@@ -86,7 +93,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - The agent must have read all of a file before it may replace it as a whole, and again if the file changed since. Of files over 100 kB it reads only the start, so those it can only edit in parts.
 - In a very narrow window the review of a Ctrl+K edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
-- If the key store cannot be read, OpenIDE acts as if there was no key.
+- If the key store cannot be read, OpenIDE says so and sends nothing, also to a server that needs no key. A key from an environment variable still works.
 - If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open Settings File and save it there, or until OpenIDE is started again with a file it can read.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.

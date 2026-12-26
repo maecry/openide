@@ -613,6 +613,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
