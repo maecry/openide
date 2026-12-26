@@ -824,6 +824,12 @@ fn diff_box(s: &Ide, k: &Kit) -> El {
     scroll_box(s, 320.0, view.whole(true).build(s, k), k)
 }
 
+/// Whether the diff's box hides rows. `cut` says nothing about a box with many rows, which is not
+/// measured: it is from when the diff had fewer, such as while its file was collapsed.
+fn rows_hidden(rows: usize, cut: Option<bool>, estimate: impl FnOnce() -> bool) -> bool {
+    rows > MANY_ROWS || cut.unwrap_or_else(estimate)
+}
+
 /// As tall as `content`, up to `max`. Rune tells after the layout whether all of it shows.
 fn scroll_box(s: &Ide, max: f32, content: El, k: &Kit) -> El {
     let all = col()
@@ -850,7 +856,13 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
         Approval::Edit(edit) => {
             let diff = &s.agent.diff;
             let split = split_hint(s.agent.split);
-            let hint = scroll_hint(s.agent.cut.unwrap_or_else(|| diff_is_long(diff, panel)));
+            let hint = if diff.collapsed(0) {
+                " The change is folded away: click the arrow by the file name to read it."
+            } else {
+                scroll_hint(rows_hidden(diff.row_count(), s.agent.cut, || {
+                    diff_is_long(diff, panel)
+                }))
+            };
             (
                 format!("Change {}?{hint}{split}", s.agent.shown_path(edit)),
                 "Allow all changes for this session",
@@ -1332,6 +1344,21 @@ mod tests {
         assert!(command_is_long(&["seventeen-letters"; 11].join(" "), 320.0));
         assert!(command_is_long(&"echo a\n".repeat(12), 320.0));
         assert!(!command_is_long("cargo test", 320.0));
+    }
+
+    #[test]
+    fn hidden_rows_are_always_known() {
+        for (rows, cut, estimate, hidden) in [
+            (MANY_ROWS + 1, Some(false), false, true), // measured while collapsed
+            (MANY_ROWS + 1, None, false, true),
+            (MANY_ROWS, Some(true), false, true),
+            (MANY_ROWS, Some(false), true, false),
+            (MANY_ROWS, None, true, true),
+            (MANY_ROWS, None, false, false),
+        ] {
+            let got = rows_hidden(rows, cut, || estimate);
+            assert_eq!(got, hidden, "{rows} {cut:?} {estimate}");
+        }
     }
 
     fn ide(dir: &tempfile::TempDir) -> Ide {
