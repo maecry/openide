@@ -19,7 +19,42 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || cfg!(windows) && lower(a) == lower(b)
 }
 
+/// The text without spaces and tabs at the ends of lines, and with a line break at its end, as far
+/// as asked for, and where the caret goes. `None` if nothing changes.
+pub fn tidy(text: &str, caret: usize, trim: bool, final_newline: bool) -> Option<(String, usize)> {
+    let mut new = String::with_capacity(text.len() + 1);
+    let (mut at, mut to) = (0, 0);
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            new.push('\n');
+        }
+        let kept = match trim {
+            true => line.trim_end_matches([' ', '\t']),
+            false => line,
+        };
+        if (at..=at + line.len()).contains(&caret) {
+            to = new.len() + (caret - at).min(kept.len());
+        }
+        new += kept;
+        at += line.len() + 1;
+    }
+    if final_newline && !new.is_empty() && !new.ends_with('\n') {
+        new.push('\n');
+    }
+    (new != text).then_some((new, to))
+}
+
 impl Ide {
+    /// What a save by the user makes of document `i`. Nothing else that writes files may ask.
+    pub fn tidied(&self, i: usize) -> Option<(String, usize)> {
+        let (e, edit) = (&self.cfg.editor, &self.docs[i].text);
+        let (trim, end) = (e.trim_trailing_whitespace, e.insert_final_newline);
+        // Else each save would go through the whole text for nothing.
+        (trim || end)
+            .then(|| tidy(&edit.text, edit.focus, trim, end))
+            .flatten()
+    }
+
     pub fn new_untitled(&mut self) {
         let taken = |n: &usize| {
             let doc = Doc::new_untitled(*n);
@@ -71,7 +106,8 @@ impl Ide {
             ));
             return;
         }
-        if let Err(e) = self.docs[i].save_to(to.clone()) {
+        let tidied = self.tidied(i);
+        if let Err(e) = self.docs[i].save_to(to.clone(), tidied) {
             self.notice = Some(format!("Could not save {}: {e}", name(&to)));
             return;
         }
@@ -107,6 +143,110 @@ mod tests {
 
     const NEW: &str = "workbench.action.files.newUntitledFile";
     const SAVE: &str = "workbench.action.files.save";
+
+    #[test]
+    fn tidy_cases() {
+        let both = |text, caret| tidy(text, caret, true, true);
+        assert_eq!(both("a  \nb\t", 3), Some(("a\nb\n".into(), 1)));
+        for same in ["a\n", "", "\n\n", "  a\n\n b\n"] {
+            assert_eq!(both(same, 0), None, "{same:?}");
+        }
+        // The caret stays beside the same character.
+        assert_eq!(both("a \n\t\nไ b \n", 10), Some(("a\n\nไ b\n".into(), 8)));
+        assert_eq!(both("a \nb", 4), Some(("a\nb\n".into(), 3)));
+        assert_eq!(both(" \t", 2), Some((String::new(), 0)));
+        assert_eq!(tidy("a ", 2, true, false), Some(("a".into(), 1)));
+        assert_eq!(tidy("a ", 2, false, true), Some(("a \n".into(), 2)));
+        assert_eq!(tidy("a ", 2, false, false), None);
+    }
+
+    /// `a.txt` with these bytes, open, and both settings on.
+    fn tidying(bytes: &[u8]) -> Fixture {
+        let mut f = Fixture::new(&["a.txt"]);
+        fs::write(f.path("a.txt"), bytes).unwrap();
+        f.open("a.txt");
+        f.ide.cfg.editor.trim_trailing_whitespace = true;
+        f.ide.cfg.editor.insert_final_newline = true;
+        f
+    }
+
+    #[test]
+    fn saving_tidies_and_undo_gives_it_back() {
+        let mut f = tidying(b"a  \nb");
+        f.ide.docs[0].text.set_caret(5);
+        f.edit();
+        f.run(SAVE);
+        let read = |f: &Fixture| fs::read_to_string(f.path("a.txt")).unwrap();
+        assert_eq!(read(&f), "a\nbnew\n");
+        let doc = &mut f.ide.docs[0];
+        assert_eq!((doc.text.text.as_str(), doc.text.focus), ("a\nbnew\n", 6));
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+        doc.text.undo();
+        assert_eq!(doc.text.text, "a  \nbnew ");
+        assert!(doc.dirty());
+        doc.text.undo();
+        assert_eq!(doc.text.text, "a  \nb");
+        assert_eq!(read(&f), "a\nbnew\n");
+        // Follow mode knows it for the user's work.
+        assert!(f.ide.follow.knows(&f.ide.docs[0].path));
+    }
+
+    #[test]
+    fn crlf_files_stay_crlf_when_tidied() {
+        let mut f = tidying(b"a \r\nb");
+        assert!(!f.ide.docs[0].dirty());
+        f.run(SAVE);
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn with_both_off_the_bytes_are_untouched() {
+        let mut f = tidying(b"a \r\nb\t");
+        f.ide.cfg.editor = Default::default();
+        f.run(SAVE);
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"a \r\nb\t");
+        assert!(!f.ide.docs[0].text.has_history());
+    }
+
+    #[test]
+    fn save_as_tidies_too() {
+        let mut f = tidying(b"a ");
+        let doc = f.ide.docs[0].path.clone();
+        f.ide.save_as(&doc, &f.path("b.txt"), Then::Stay);
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"a ");
+        assert_eq!(fs::read(f.path("b.txt")).unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_text() {
+        let mut f = tidying(b"a ");
+        let doc = f.ide.docs[0].path.clone();
+        fs::create_dir(f.path("dir")).unwrap();
+        f.ide.save_as(&doc, &f.path("dir"), Then::Stay);
+        assert!(f.ide.notice.is_some());
+        assert_eq!(f.ide.docs[0].text.text, "a ");
+        assert!(!f.ide.docs[0].text.has_history());
+    }
+
+    #[test]
+    fn only_a_save_tidies() {
+        let mut f = tidying(b"a ");
+        // What another program or an agent writes is read as it is.
+        fs::write(f.path("a.txt"), "ab ").unwrap();
+        poll_until(&mut f.ide, |s| s.docs[0].text.text == "ab ");
+        // Search and replace over files changes the matches and nothing else.
+        f.run("workbench.action.replaceInFiles");
+        f.ide.search.query = rune::TextEdit::new("ab");
+        f.ide.search.replace = rune::TextEdit::new("cd");
+        f.ide.run_search();
+        poll_until(&mut f.ide, |s| !s.search.running());
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        poll_until(&mut f.ide, |s| !s.bulk.running());
+        assert_eq!(fs::read(f.path("a.txt")).unwrap(), b"cd ");
+        assert_eq!(f.ide.docs[0].text.text, "cd ");
+        assert!(!f.ide.docs[0].dirty());
+    }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {
         std::mem::take(&mut f.ide.effects)

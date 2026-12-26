@@ -96,20 +96,24 @@ impl Doc {
         }
     }
 
-    pub fn save(&mut self) -> io::Result<()> {
+    pub fn save(&mut self, tidied: Option<(String, usize)>) -> io::Result<()> {
         self.has_file()?;
-        self.save_to(self.path.clone())
+        self.save_to(self.path.clone(), tidied)
     }
 
     /// Writes the text to `path`, which is the document's file from then on. On an error nothing of
     /// the document changed. Makes the file's folder again if it is gone, so that unsaved text
-    /// always has a place.
-    pub fn save_to(&mut self, path: PathBuf) -> io::Result<()> {
+    /// always has a place. `tidied` is the text to save instead, and where the caret goes in it.
+    pub fn save_to(&mut self, path: PathBuf, tidied: Option<(String, usize)>) -> io::Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        fs::write(&path, denormalise(&self.text.text, self.eol))?;
+        let text = tidied.as_ref().map_or(&self.text.text, |(text, _)| text);
+        fs::write(&path, denormalise(text, self.eol))?;
         let meta = fs::metadata(&path)?;
+        if let Some((text, caret)) = tidied {
+            self.replace_recorded(text, caret);
+        }
         self.path = path;
         self.untitled = false;
         self.saved = self.text.text.clone();
@@ -191,7 +195,7 @@ mod tests {
         assert_eq!(doc.text.text, "a\nb\n");
         doc.text.set_caret(3);
         doc.text.insert("c");
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"a\r\nbc\r\n");
     }
 
@@ -200,7 +204,7 @@ mod tests {
         let (_dir, path) = write(b"a\nb\n");
         let mut doc = open(&path);
         doc.text.insert("x\n");
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"x\na\nb\n");
     }
 
@@ -209,7 +213,7 @@ mod tests {
         let (_dir, path) = write(b"a\r\n");
         let mut doc = open(&path);
         doc.text.paste("x\r\ny");
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"x\r\nya\r\n");
         assert!(!doc.dirty());
     }
@@ -229,7 +233,7 @@ mod tests {
         doc.text.set_caret(2);
         doc.text.insert("c");
         assert!(doc.dirty());
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert!(!doc.dirty());
         doc.text.insert("d");
         assert!(doc.dirty());
@@ -274,7 +278,7 @@ mod tests {
         assert_eq!(doc.text.text, "longer");
         assert!(!doc.dirty() && !doc.changed_on_disk());
         doc.text.insert("x");
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert!(!doc.changed_on_disk());
     }
 
@@ -305,7 +309,7 @@ mod tests {
         let mut doc = open(&path);
         doc.text.insert("x");
         fs::remove_dir_all(dir.path().join("a")).unwrap();
-        doc.save().unwrap();
+        doc.save(None).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "xone");
         assert!(!doc.dirty() && !doc.changed_on_disk());
     }
@@ -316,13 +320,13 @@ mod tests {
         assert!(!doc.dirty() && !doc.changed_on_disk());
         doc.text.insert("a\n");
         assert!(doc.dirty());
-        assert!(doc.save().is_err() && doc.reload().is_err());
+        assert!(doc.save(None).is_err() && doc.reload().is_err());
         assert!(!Path::new("Untitled-1").exists());
         let dir = tempfile::tempdir().unwrap();
-        assert!(doc.save_to(dir.path().to_owned()).is_err());
+        assert!(doc.save_to(dir.path().to_owned(), None).is_err());
         assert!(doc.untitled && doc.dirty());
         assert_eq!(doc.path, Path::new("Untitled-1"));
-        doc.save_to(dir.path().join("n.rs")).unwrap();
+        doc.save_to(dir.path().join("n.rs"), None).unwrap();
         assert!(!doc.untitled && !doc.dirty() && !doc.changed_on_disk());
         assert_eq!(doc.text.text, "a\n");
     }
@@ -337,7 +341,7 @@ mod tests {
         doc.text.insert("x");
         fs::remove_dir_all(&folder).unwrap();
         fs::write(&folder, "").unwrap(); // a file where the folder was
-        assert!(doc.save().is_err());
+        assert!(doc.save(None).is_err());
         assert!(doc.dirty());
         assert_eq!(doc.text.text, "xone");
     }

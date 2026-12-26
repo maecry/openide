@@ -9,6 +9,7 @@ mod bulk;
 mod commands;
 mod doc;
 mod editor;
+mod editor_page;
 mod explorer;
 mod file_ops;
 mod find;

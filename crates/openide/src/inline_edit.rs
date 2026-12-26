@@ -790,7 +790,7 @@ mod tests {
 
         // The same while it is being reviewed: here the file changes on disk.
         f.select("two");
-        f.ide.docs[0].save().unwrap();
+        f.ide.docs[0].save(None).unwrap();
         f.ask_for("2");
         f.wait();
         fs::write(f.dir.path().join("a.rs"), "something else").unwrap();

@@ -5,6 +5,7 @@ use rune::{Chord, KeyEvent, Tx};
 
 use crate::app::{Effect, Ide, Overlay, Side};
 use crate::save::Then;
+use crate::settings::Page;
 use crate::terminal_view::KILL;
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
@@ -191,6 +192,12 @@ impl Commands {
             Ide::open_settings,
         );
         add("openide.settings.close", "", Ide::close_settings);
+        add("openide.settings.models", "", |s| {
+            s.show_settings_page(Page::Models)
+        });
+        add("openide.settings.editor", "", |s| {
+            s.show_settings_page(Page::Editor)
+        });
         add("openide.model.pick", "Select Model", |s| {
             s.show_picker(Overlay::Models)
         });

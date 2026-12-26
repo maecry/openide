@@ -25,9 +25,9 @@ use crate::agent_panel::visible_texts;
 use crate::app::{Effect, Ide, Overlay, Wake, name, new_diff, run_command};
 use crate::bulk::BUSY;
 use crate::doc::{Doc, Eol, Opened, denormalise, normalise};
-use crate::explorer;
 use crate::procs::agent_under;
 use crate::watch::Changes;
+use crate::{editor, explorer};
 
 /// Each change is on screen at least this long before the next takes its place.
 pub const MIN_SHOW: Duration = Duration::from_millis(700);
@@ -642,6 +642,12 @@ impl Following {
         self.preview.as_deref() == Some(path)
     }
 
+    /// Whether long lines wrap, in what shows now too.
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.diff.set_wrap(wrap);
+        self.review.set_wrap(wrap);
+    }
+
     /// The user goes somewhere else, so the diff does not come along.
     pub fn leave(&mut self) {
         self.stage = None;
@@ -1019,6 +1025,7 @@ impl Ide {
                 Done::Review(diff, change) => {
                     if self.following.reviewed.as_ref() == Some(&change) {
                         self.following.review.adopt_prepared(diff);
+                        self.following.review.set_wrap(self.cfg.editor.word_wrap);
                     }
                 }
             }
@@ -1159,6 +1166,7 @@ impl Ide {
         self.active = Some(i);
         self.following.shown += 1;
         self.following.diff.adopt_prepared(diff);
+        self.following.diff.set_wrap(self.cfg.editor.word_wrap);
         self.following.stage = Some(Stage {
             path: change.path.clone(),
             until: now + SETTLE,
@@ -1334,6 +1342,11 @@ pub fn poll(s: &mut Ide, tx: &mut Tx) -> bool {
     hit
 }
 
+/// One point larger than in the editor, as Rune's diffs are at the default size.
+fn diff_font(s: &Ide, k: &Kit) -> rune::TextStyle {
+    editor::font(s.cfg.editor.font_size + 1.0, k)
+}
+
 /// The diff over the editor of `path`, while it shows. Rune fades it in, and out again as it goes.
 pub fn diff_view(s: &Ide, path: &Path, k: &Kit) -> Option<El> {
     let stage = s.following.stage_for(path)?;
@@ -1342,6 +1355,7 @@ pub fn diff_view(s: &Ide, path: &Path, k: &Kit) -> Option<El> {
         |s: &mut Ide| &mut s.following.diff,
     )
     .key("follow/diff")
+    .code_font(diff_font(s, k))
     .scroll_bar(true)
     .build(s, k);
     let cover = col()
@@ -1476,6 +1490,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
             |s: &mut Ide| &mut s.following.review,
         )
         .key("follow/review")
+        .code_font(diff_font(s, k))
         .scroll_bar(true)
         .build(s, k);
         let diff = col().grow(1.0).min_w(0.0).h_full().child(diff);

@@ -615,8 +615,9 @@ impl Ide {
             self.notice = Some(BUSY.to_owned());
             return;
         }
+        let tidied = self.tidied(i);
         let doc = &mut self.docs[i];
-        let saved = doc.save();
+        let saved = doc.save(tidied);
         self.notice =
             (saved.as_ref().err()).map(|e| format!("Could not save {}: {e}", name(&doc.path)));
         if saved.is_ok() {
@@ -1433,9 +1434,11 @@ mod tests {
         let mut other = Config::load(&path).unwrap();
         other.dark = Some(true);
         other.last_folder = None;
+        other.editor.font_size = 20.0;
         other.save(&path).unwrap();
         f.ide.shut_down();
-        assert_eq!(Config::load(&path).unwrap().dark, Some(true));
+        let kept = Config::load(&path).unwrap();
+        assert_eq!((kept.dark, kept.editor), (Some(true), other.editor));
         assert_eq!(tabs(&start(&f, None)), ["a.txt"]);
     }
 

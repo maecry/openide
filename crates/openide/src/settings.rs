@@ -1,4 +1,5 @@
-//! The settings screen: LLM providers, their keys and models, and which model is active.
+//! The settings screen, and its first page: LLM providers, their keys and models, and which model
+//! is active.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,14 +18,25 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, Overlay, run_command};
+use crate::editor_page::{self, Numbers};
 use crate::keys;
 
 const CUSTOM: &str = "Custom";
 
 const KEY_DROPPED: &str = "Key not saved: correct the base URL first, then paste the key again.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Page {
+    #[default]
+    Models,
+    Editor,
+}
+
 /// What the settings screen holds between frames. The settings themselves are in `Ide::cfg`.
 pub struct Settings {
+    pub page: Page,
+    /// Of the Editor page.
+    pub numbers: Numbers,
     /// Index of the provider shown.
     selected: Option<usize>,
     /// The form for a new provider is shown instead.
@@ -73,6 +85,8 @@ enum Answer {
 impl Settings {
     pub fn new() -> Settings {
         Settings {
+            page: Page::default(),
+            numbers: Numbers::default(),
             selected: None,
             adding: false,
             preset: CUSTOM.into(),
@@ -96,6 +110,7 @@ impl Settings {
 impl Ide {
     pub fn open_settings(&mut self) {
         self.overlay = Overlay::Settings;
+        self.settings.page = Page::Models;
         let active = self.cfg.active.as_ref().map(|a| a.provider.as_str());
         let i = self
             .cfg
@@ -108,6 +123,13 @@ impl Ide {
         } else {
             self.effects.push(Effect::Focus("settings/add"));
         }
+    }
+
+    /// What is typed on the page that goes is saved, as when another provider is chosen.
+    pub fn show_settings_page(&mut self, page: Page) {
+        self.save_typed();
+        self.settings.page = page;
+        self.settings.numbers = Numbers::new(&self.cfg.editor);
     }
 
     pub fn close_settings(&mut self) {
@@ -748,43 +770,34 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
     if !matches!(s.overlay, Overlay::Settings) {
         return;
     }
-    let mut right = col()
-        .key("settings/details")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .gap(16.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-    if let Some(notice) = &s.notice {
-        right = right.child(
-            Callout::danger()
-                .title(notice.clone())
-                .wrap_anywhere()
-                .on_close_tx(|s: &mut Ide, tx: &mut Tx| {
-                    run_command(s, "notifications.clearAll", tx)
-                })
-                .build(k)
-                .key("settings/notice"),
-        );
-    }
-    // Keyed by what it is about, so that one form's fields are not taken for another's.
-    let form = |key: String| col().key(key).w_full().gap(16.0);
-    right = right.child(if s.settings.adding {
-        add_form(s, form("settings/new".into()), k, layer)
-    } else if let Some(p) = s.selected() {
-        details(s, p, form(format!("settings/details/{}", p.name)), k)
-    } else {
-        muted("Add a provider to connect a model.", k)
-    });
-    let body = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(24.0)
-        .child(sidebar(s, k))
-        .child(right);
+    let pages = [
+        (Page::Models, "openide.settings.models"),
+        (Page::Editor, "openide.settings.editor"),
+    ];
+    let page = s.settings.page;
+    let switch = SegmentedControl::new(
+        &["Models", "Editor"],
+        pages.iter().position(|(p, _)| *p == page),
+    )
+    .label("Page")
+    .on_pick(move |s: &mut Ide, i, tx| run_command(s, pages[i].1, tx))
+    .width(Some(200.0))
+    .key("settings/page")
+    .build(k);
+    let body = match page {
+        Page::Models => models_page(s, k, layer),
+        Page::Editor => col()
+            .key("settings/editor")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(16.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .children(notice(s, k))
+            .child(editor_page::view(s, k)),
+    };
     Dialog::new("settings/dialog", "Settings")
         .width(780.0)
         .height(600.0)
@@ -792,8 +805,48 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
         .body_scrollable(false)
         .open(true)
         .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.settings.close", tx))
-        .child(body)
+        .child(col().w_full().h_full().gap(16.0).child(switch).child(body))
         .build(k, layer);
+}
+
+/// What could not be saved: the bar above the editor is behind the dialog.
+fn notice(s: &Ide, k: &Kit) -> Option<El> {
+    let notice = s.notice.as_ref()?;
+    let callout = Callout::danger()
+        .title(notice.clone())
+        .wrap_anywhere()
+        .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "notifications.clearAll", tx));
+    Some(callout.build(k).key("settings/notice"))
+}
+
+fn models_page(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
+    let right = col()
+        .key("settings/details")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .gap(16.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(notice(s, k));
+    // Keyed by what it is about, so that one form's fields are not taken for another's.
+    let form = |key: String| col().key(key).w_full().gap(16.0);
+    let right = right.child(if s.settings.adding {
+        add_form(s, form("settings/new".into()), k, layer)
+    } else if let Some(p) = s.selected() {
+        details(s, p, form(format!("settings/details/{}", p.name)), k)
+    } else {
+        muted("Add a provider to connect a model.", k)
+    });
+    row()
+        .key("settings/models")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(24.0)
+        .child(sidebar(s, k))
+        .child(right)
 }
 
 fn sidebar(s: &Ide, k: &Kit) -> El {
@@ -1424,6 +1477,37 @@ mod tests {
             "{:?}",
             rt.elements().iter().map(|e| &e.text).collect::<Vec<_>>()
         )
+    }
+
+    #[test]
+    fn the_editor_page_leaves_nothing_typed_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "page key".into();
+        let mut rt = screen(dir.path(), &cfg);
+        click(&mut rt, "settings/key-env");
+        type_text(&mut rt, "sk-wrong-place");
+        rt.state.settings.key.replace("sk-typed");
+        rt.update(|s, _| run(s, "openide.settings.editor"));
+        settle(&mut rt);
+        assert!(rt.find("settings/font-size").is_some() && rt.find("settings/key").is_none());
+        poll_until(&mut rt.state, |s| {
+            s.settings.has_key.get("page key") == Some(&true)
+        });
+        assert_eq!(keys::get_key(&cfg.providers[0]).unwrap(), "sk-typed");
+        assert!(rt.state.notice.as_ref().unwrap().contains("Not saved"));
+        rt.frame(0.1);
+        click(&mut rt, "settings/wrap");
+        assert!(!shown(&rt).contains("sk-"));
+        let file = fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(file.contains("\"word_wrap\": true") && !file.contains("sk-"));
+        // Back again, a form half filled in is still there.
+        run(&mut rt.state, "openide.settings.models");
+        run(&mut rt.state, "openide.provider.add");
+        rt.state.settings.name.replace_text("half");
+        run(&mut rt.state, "openide.settings.editor");
+        run(&mut rt.state, "openide.settings.models");
+        assert!(rt.state.settings.adding && rt.state.settings.name.text == "half");
     }
 
     #[test]

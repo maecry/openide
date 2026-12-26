@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -30,6 +30,8 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` in another folder.
 
+**Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until you save that file. In `config.json` they are under `editor`; the font size goes from 8 to 40 and the spaces for a Tab from 1 to 16, and a number outside that counts as the nearest one.
+
 **What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. Another model or server counts from your next message, not during a reply that is running. The agent's file tools cannot leave the open folder. A file from outside it that you have open, or an untitled one, is named to the agent by its file name only; its text is sent only if you select some and tick the selection, or use Ctrl+K on it. A command you allow can: it runs with your rights, like one you type yourself.
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
@@ -51,6 +53,10 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - The file tree does not delete links: remove them in the terminal, so that what they lead to stays. It does not create, rename, move or delete anything in a linked folder outside the open one.
 - If OpenIDE or the computer stops in the middle of a Replace or a paste, a file or folder named `.openide-tmp-` and a number can stay in the folder. OpenIDE does not show it. It may be deleted.
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
+- A tab character always shows four columns wide.
+- Tidying on save also removes the two spaces that make a line break in Markdown. It is off unless you turn it on.
+- Font size and line wrapping count for the editor and for the diffs of follow mode. The agent's questions, the review of a Ctrl+K edit, the chat and the terminal keep their own size.
+- With two OpenIDE windows open, a setting changed in one replaces what the other saved since the first one started.
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
 - Only the folder that was open last gets its tabs back, at most 100 and 20 MB of text, and only if OpenIDE was closed properly: after a crash it starts without tabs. Starting with a file or another folder opens without the last tabs and forgets them. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.

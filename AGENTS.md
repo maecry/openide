@@ -65,6 +65,9 @@ App::new(AppSpec {
   `rune::task::spawn("name", move || ..)?` uses a small shared pool; use `std::thread` for something that runs for long.
 - Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
   closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
+- Editor settings: `ide.cfg.editor` (`EditorConfig`), always in range. `Config::editor_read` keeps a number that was out of range in the file until the user
+  changes it. A `config.json` with a wrong type or an unknown name in it cannot be read as a whole.
+- What a save by the user tidies comes from `Ide::tidied` and goes in with `Doc::save` or `Doc::save_to`. Nothing else that writes files calls it.
 - `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
 - `Config::{open_files, active_file}` are empty while a folder is open: `open_folder` clears them on disk before a file is read, so that a file that
   stops the app does so once, and only `Ide::remember_tabs` (from `shut_down`) fills them. It reads the settings file again first and changes only its own
@@ -129,6 +132,9 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
     .on_edit(|s: &mut Ide| &mut s.code).on_change(|s: &mut Ide, _| s.dirty = true).build(k)
 // .text_highlights([k.find_highlight(range, current).key("editor/match")]): tx.scroll_center_unless_visible_in("editor/body", "editor/match")
 // scrolls to one without the focus. .reveal_caret_on_focus(true) scrolls to the caret; off by default.
+// .style(TextStyle) sets size and line height, also of the line numbers. .wrap(true) leaves a long word cut off with nothing to scroll:
+// use .wrap_anywhere(on). .indent(IndentStyle::Spaces(n) | Tabs) is only for the Tab key and Enter. A tab character is drawn four columns wide:
+// `El::mono_tab_columns` does not reach the text in a CodeEditor, and the line numbers of wrapped lines count on four (from source).
 // FindBar draws the query field, count and buttons, `.option(el)` adds toggles. Matches come from `search::Matcher`, as in the Search view.
 // It does not wrap: without room its field shrinks to nothing, cannot take the focus (`find::NARROW`, `find::MIN_WIDTH`).
 // `TextEdit::content_revision` starts over with each `TextEdit`: it does not tell two texts of one file apart.
@@ -137,6 +143,8 @@ DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // 
 // In OpenIDE start with `app::new_diff(get, get_mut)`, never `DiffView::new`: a debug build stops in Rune (`cache_commit.rs:273`) if a
 // diff leaves the screen, the window then gets more elements, and a view asks for a size. Rune's `TreeState::rollback_undo` loses rows it kept.
 // One `DiffState` per place, for good: give it `set_files` or `adopt_prepared`. A new one starts its `rev` over and Rune draws old rows.
+// .code_font(TextStyle) sets a diff's face (13 on 20 points if not set). `adopt_prepared` also takes over the wrap of what was prepared: call
+// `set_wrap` after it. The agent's and the inline edit's diffs keep the default face: they split long lines by its width.
 // `DiffView` never shows a difference in \r or a file with a NUL (`agent_panel::visible_texts` spells them out). Long lines hide to the right unless
 // `state.set_wrap(true)`. Scroll bars are hidden while idle: say so if something important may be cut.
 // It also cuts every line at 4096 bytes, even when wrapping, and one byte can become four (`agent_panel::split_long_lines`).
@@ -162,6 +170,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   keys to the field: `rune_kit::list_nav::NavPolicy::search_list(false).decode(ev, 10)` in the input's `on_key_preview` (`quick_open.rs`).
 - A `Dialog`'s body has no padding: `.body_padded(true)`. A `Select` in it is built into the same `layer`, before the dialog; its trigger is keyed
   `<key>-trigger`, its rows `<key>-option-<id>` (`Select::options` with `SelectOption::new(id, label)`).
+- An unticked `Checkbox` can hardly be seen in a dark dialog; a `Switch` can. With `.label` and `.description` it lines up at the right of its text.
+- The parts of `SegmentedControl::key("settings/page")` are `segment0`, `segment1`; a script taps `"key":"settings/page/segment1"`.
 - Box at an element: `Popover::new(key).anchor_key("editor/top").width(w).open(true).close_on_escape(true).on_close_tx(..).child(..).build_overlay(k, &mut layer)`
   (`inline_edit.rs`). Its scrim blocks the rest of the window; a press on it closes, like Escape. It shrinks to a narrow `.boundary(key)`.
 - Escape in a `TextInput` only takes its focus away, and an `on_key` of an element around it does not see that key: use `TextInput::on_key`.
