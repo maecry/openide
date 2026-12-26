@@ -70,7 +70,8 @@ pub struct AgentPanel {
     pub input: TextEdit,
     /// From `send` until the agent's `Done`.
     pub running: bool,
-    pub include_selection: bool,
+    /// The document whose selection goes with the next message. The choice is for that one only.
+    pub include_selection: Option<PathBuf>,
     /// A tool ended since this was last cleared: files may have changed.
     pub tool_ended: bool,
     /// Another model or server was chosen: what was allowed for the session ends with the next run.
@@ -128,7 +129,7 @@ impl AgentPanel {
             items: Vec::new(),
             input: TextEdit::default(),
             running: false,
-            include_selection: false,
+            include_selection: None,
             tool_ended: false,
             forget_allows: false,
             diff: DiffState::default(),
@@ -599,6 +600,10 @@ fn diff(edit: &Edit, path: &str, panel: f32) -> (DiffState, bool) {
 impl Ide {
     pub fn pump_agent(&mut self) -> bool {
         let mut hit = self.agent.pump();
+        // This runs after every handler: going back to the document takes a new choice too.
+        if !self.selection_included() {
+            self.agent.include_selection = None;
+        }
         let columns = |panel| diff_columns(panel, 3);
         if columns(self.agent.width) != columns(self.agent.diff_width) {
             self.agent.diff_width = self.agent.width;
@@ -620,7 +625,7 @@ impl Ide {
         let message = self.agent_context() + typed;
         if self.run_agent(Some(message)) {
             self.agent.input = TextEdit::default();
-            self.agent.include_selection = false;
+            self.agent.include_selection = None;
         }
     }
 
@@ -675,10 +680,7 @@ impl Ide {
             format!("{} (outside the open folder)", name(&doc.path))
         };
         let mut context = format!("Open file: {file}\n\n");
-        if let Some(selected) = self
-            .selected_text()
-            .filter(|_| self.agent.include_selection)
-        {
+        if let Some(selected) = self.selected_text().filter(|_| self.selection_included()) {
             // Longer than any run of backticks inside, so that the text cannot end the block.
             let inside = selected.split(|c| c != '`').map(str::len).max();
             let fence = "`".repeat(inside.unwrap_or(0).max(2) + 1);
@@ -689,6 +691,16 @@ impl Ide {
             );
         }
         context
+    }
+
+    fn selection_included(&self) -> bool {
+        let active = self.active_doc().map(|d| &d.path);
+        active.is_some() && active == self.agent.include_selection.as_ref()
+    }
+
+    pub fn toggle_selection(&mut self) {
+        let active = self.active_doc().map(|d| d.path.clone());
+        self.agent.include_selection = active.filter(|_| !self.selection_included());
     }
 
     fn selected_text(&self) -> Option<&str> {
@@ -823,7 +835,7 @@ fn composer(s: &Ide, k: &Kit) -> El {
     let mut composer = col().w_full().padding(12.0).gap(8.0).child(input);
     if s.selected_text().is_some() {
         composer = composer.child(
-            Checkbox::new(s.agent.include_selection)
+            Checkbox::new(s.selection_included())
                 .label("Include selection")
                 .on_toggle_tx(|s: &mut Ide, tx: &mut Tx| {
                     run_command(s, "openide.agent.toggleSelection", tx)
@@ -1722,7 +1734,7 @@ mod tests {
         ide.agent.input = TextEdit::new(" hi ");
         assert!(Commands::run(&mut ide, "openide.agent.toggleSelection"));
         assert!(Commands::run(&mut ide, "openide.agent.send"));
-        assert!(ide.agent.input.text.is_empty() && !ide.agent.include_selection);
+        assert!(ide.agent.input.text.is_empty() && ide.agent.include_selection.is_none());
         let Item::User(sent) = &ide.agent.items[0] else {
             panic!("no message")
         };

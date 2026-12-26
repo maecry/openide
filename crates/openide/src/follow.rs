@@ -232,6 +232,12 @@ impl Follow {
         }
     }
 
+    /// Whether an agent emptied the file and its earlier text is in the list.
+    fn emptied(&self, path: &Path) -> bool {
+        let agents = |b: &Baseline| b.path == path && !b.own;
+        self.change(path).is_some_and(|c| c.after.is_empty()) && self.baselines.iter().any(agents)
+    }
+
     /// Remembers what the file holds, without recording a change. `own`: the user wrote it.
     pub fn learn(&mut self, path: &Path, text: &str, eol: Eol, own: bool) {
         self.baselines.retain(|b| b.path != path);
@@ -582,6 +588,11 @@ impl Following {
         if text.len() <= MAX_TEXT && !self.held.contains_key(path) {
             self.held.insert(path.to_owned(), (text.to_owned(), eol));
         }
+    }
+
+    /// The user works with this document, so no change takes its tab.
+    pub fn keep(&mut self, path: &Path) {
+        self.preview.take_if(|p| p == path);
     }
 
     /// The user goes somewhere else, so the diff does not come along.
@@ -1037,11 +1048,15 @@ impl Ide {
                 self.follow.gone_unknown(&look.path);
                 continue;
             }
+            let emptied = self.follow.emptied(&look.path);
             let git = || git.clone();
             let open = look.open.as_ref().map(|(text, eol)| (text.as_str(), *eol));
             if self.follow.on_disk_change(&look.path, open, &git, after) {
                 let existed = look.existed != Some(false) || look.known || look.wrote.is_some();
                 self.follow.note(&look.path, existed, gone);
+            } else if gone && emptied {
+                // Its text did not change, but what is written there next has the same `before`.
+                self.follow.note(&look.path, true, true);
             } else if gone {
                 // Else what comes back would count as a change of an empty file.
                 self.follow.baselines.retain(|b| b.path != look.path);
@@ -2166,6 +2181,75 @@ mod tests {
         assert_eq!(back, "one\ntwo\n");
         f.sync(false);
         assert_eq!(f.listed(), ["old.txt"]);
+    }
+
+    #[test]
+    fn emptied_deleted_and_written_again_a_file_keeps_its_first_text() {
+        for open in [true, false] {
+            let mut f = Fixture::new(&["a.txt"]);
+            let path = f.root.join("a.txt");
+            f.ide.follow.learn(&path, "one\ntwo\n", Eol::Lf, true);
+            if open {
+                f.ide.open_file(&path);
+            }
+            for text in [Some(""), None, Some("new\n")] {
+                match text {
+                    Some(text) => f.write("a.txt", text),
+                    None => fs::remove_file(&path).unwrap(),
+                }
+                f.batch(&["a.txt".to_owned()]);
+                f.ide.reload_clean_docs();
+                f.ide.following.held.clear();
+                let change = f.ide.follow.change(&path).unwrap();
+                let got = (&*change.before, change.origin, change.gone);
+                let want = ("one\ntwo\n", Origin::Known, text.is_none());
+                assert_eq!(got, want, "{open} {text:?}");
+            }
+            f.revert("a.txt");
+            f.confirm();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n", "{open}");
+        }
+    }
+
+    #[test]
+    fn a_file_the_user_emptied_does_not_come_back_with_an_older_text() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.root.join("a.txt");
+        f.ide.follow.learn(&path, "one\n", Eol::Lf, true);
+        let step = |f: &mut Fixture, text: Option<&str>| {
+            match text {
+                Some(text) => f.write("a.txt", text),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            f.batch(&["a.txt".to_owned()]);
+        };
+        step(&mut f, Some(""));
+        // The user saves it empty too: from here on that is the text to go back to.
+        f.ide.follow.learn(&path, "", Eol::Lf, true);
+        step(&mut f, None);
+        step(&mut f, Some("new\n"));
+        assert_ne!(f.ide.follow.change(&path).unwrap().before, "one\n");
+    }
+
+    #[test]
+    fn a_tab_that_is_being_saved_as_is_not_taken_over() {
+        use crate::save::Then;
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.write("a.txt", "x\n");
+        f.until(false, showing("a.txt"));
+        let doc = f.root.join("a.txt");
+        f.run("workbench.action.files.saveAs");
+        // The dialog is open, and the agent goes on.
+        f.write("b.txt", "x\n");
+        f.until(false, showing("b.txt"));
+        assert_eq!(f.tabs(), ["a.txt", "b.txt"]);
+        f.ide.effects.clear();
+        f.ide.save_as(&doc, &f.root.join("copy.txt"), Then::Stay);
+        assert_eq!(f.tabs(), ["copy.txt", "b.txt"]);
+        // The keyboard goes to the editor, which must show what was saved.
+        assert_eq!(f.ide.active, Some(0));
+        assert_eq!(f.ide.effects, [Effect::Focus("editor/code")]);
+        assert_eq!(fs::read_to_string(f.root.join("copy.txt")).unwrap(), "x\n");
     }
 
     #[test]

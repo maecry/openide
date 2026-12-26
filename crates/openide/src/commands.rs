@@ -208,9 +208,7 @@ impl Commands {
         add("openide.agent.newChat", "New Agent Chat", |s| {
             s.agent.new_chat()
         });
-        add("openide.agent.toggleSelection", "", |s| {
-            s.agent.include_selection ^= true
-        });
+        add("openide.agent.toggleSelection", "", Ide::toggle_selection);
         add("openide.agent.allow", "", |s| {
             s.answer_agent(Decision::Allow)
         });

@@ -38,6 +38,8 @@ impl Ide {
             return;
         }
         let doc = self.docs[i].path.clone();
+        // Agents go on while the dialog is open.
+        self.following.keep(&doc);
         self.effects.push(Effect::PickSavePath { doc, then });
     }
 
@@ -45,6 +47,8 @@ impl Ide {
     /// to replace a file that is there has been asked by the dialog.
     pub fn save_as(&mut self, doc: &Path, to: &Path, then: Then) {
         let Some(i) = self.docs.iter().position(|d| d.path == doc) else {
+            let file = name(doc);
+            self.notice = Some(format!("{file} is no longer open, so it was not saved."));
             return;
         };
         // Also for a job that began since: see `write`.
@@ -75,6 +79,8 @@ impl Ide {
         self.learn_saved(i);
         self.file_list.stale = true;
         self.mark_stale(&to);
+        // Follow mode may have brought another to the front, which must not get the keyboard.
+        self.active = Some(i);
         let at = self.effects.len();
         match then {
             Then::Stay => {}
@@ -93,7 +99,7 @@ impl Ide {
 mod tests {
     use super::*;
     use crate::app::on_focus;
-    use crate::testing::Fixture;
+    use crate::testing::{Fixture, link_dir, poll_until};
     use openide_agent::workspace::Workspace;
     use rune::Tx;
     use std::fs;
@@ -298,6 +304,130 @@ mod tests {
         let doc = f.ide.docs[0].path.clone();
         f.ide.save_as(&doc, &doc, Then::Stay);
         assert!(f.ide.notice.is_none() && !f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn save_as_of_a_tab_that_is_gone_says_so() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let doc = f.ide.docs[0].path.clone();
+        f.ide.remove_tab(0);
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::Stay);
+        assert!(f.ide.notice.as_ref().unwrap().contains("not saved"));
+        assert!(!f.path("n.txt").exists() && effects(&mut f).is_empty());
+    }
+
+    #[test]
+    fn follow_mode_learns_a_save_as_inside_the_folder_only() {
+        let mut f = Fixture::new(&[]);
+        let doc = untitled(&mut f);
+        let root = f.ide.folder.clone().unwrap();
+        let (inside, out) = (root.join("n.txt"), root.with_file_name("n.txt"));
+        f.ide.save_as(&doc, &inside, Then::Stay);
+        assert!(f.ide.follow.knows(&inside));
+        f.ide.save_as(&inside, &out, Then::Stay);
+        assert_eq!(f.ide.docs[0].path, out);
+        assert!(!f.ide.follow.knows(&out));
+    }
+
+    /// Else opening it under its real name would make a second document of it.
+    #[cfg(windows)]
+    #[test]
+    fn save_as_onto_a_file_takes_its_name_as_the_disk_has_it() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let doc = untitled(&mut f);
+        f.ide.save_as(&doc, &f.path("A.TXT"), Then::Stay);
+        f.open("a.txt");
+        assert_eq!(f.names(), ["a.txt"]);
+    }
+
+    #[test]
+    fn save_as_through_a_link_is_the_file_it_leads_to() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let root = f.ide.folder.clone().unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        if link_dir(&root.join("real"), &root.join("link")) {
+            let doc = untitled(&mut f);
+            f.ide
+                .save_as(&doc, &root.join("link/n.txt"), Then::CloseTab);
+            assert!(root.join("real/n.txt").exists());
+            f.ide.open_file(&root.join("real/n.txt"));
+            let doc = untitled(&mut f);
+            f.ide.save_as(&doc, &root.join("link/n.txt"), Then::Stay);
+            assert!(f.ide.notice.take().unwrap().contains("another tab"));
+            f.ide.docs.clear();
+        }
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("a.txt", root.join("l.txt"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("a.txt", root.join("l.txt"));
+        if let Err(e) = made {
+            println!("skipped, no link could be made: {e}");
+            return;
+        }
+        let doc = untitled(&mut f);
+        f.ide.save_as(&doc, &root.join("l.txt"), Then::Stay);
+        let docs: Vec<_> = f.ide.docs.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(docs, [root.join("a.txt")]);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "new ");
+        assert!(root.join("l.txt").symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    fn a_file_from_outside_saved_inside_belongs_to_the_folder() {
+        let mut f = Fixture::new(&[]);
+        let out = outside(&mut f);
+        let to = f.ide.folder.as_ref().unwrap().join("n.txt");
+        f.ide.save_as(&out, &to, Then::Stay);
+        assert_eq!(f.ide.tab_index("n.txt"), Some(0));
+        assert!(f.ide.is_inside(&to) && f.ide.follow.knows(&to));
+        assert_eq!(f.ide.agent_context(), "Open file: n.txt\n\n");
+        fs::write(&to, "from elsewhere\n").unwrap();
+        poll_until(&mut f.ide, |s| s.docs[0].text.text == "from elsewhere\n");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn opening_an_open_file_from_outside_shows_its_tab() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = outside(&mut f);
+        f.edit();
+        f.open("a.txt");
+        effects(&mut f);
+        // As the dialog may name it.
+        f.ide.open_for_user(&f.path("../out.txt"));
+        assert_eq!((f.names().len(), f.ide.active), (2, Some(0)));
+        assert_eq!(f.ide.docs[0].path, path);
+        assert!(f.ide.docs[0].dirty());
+        assert_eq!(effects(&mut f), [Effect::Focus("editor/code")]);
+    }
+
+    #[test]
+    fn a_selection_goes_to_the_agent_only_if_ticked_for_that_document() {
+        const TICK: &str = "openide.agent.toggleSelection";
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.docs[0].text.set_selection(0, 4);
+        f.run(TICK);
+        assert!(f.ide.agent_context().contains("text"));
+        let path = outside(&mut f);
+        f.ide.docs[1].text.set_selection(0, 3);
+        let named = "Open file: out.txt (outside the open folder)\n\n";
+        assert_eq!(f.ide.agent_context(), named);
+        crate::app::poll(&mut f.ide);
+        f.open("a.txt");
+        assert_eq!(f.ide.agent_context(), "Open file: a.txt\n\n");
+
+        f.open("../out.txt");
+        f.run(TICK);
+        let sent = f.ide.agent_context();
+        assert_eq!(
+            sent,
+            format!("{named}Selected text:\n```text\none\n```\n\n")
+        );
+        assert!(!sent.contains(&*path.parent().unwrap().to_string_lossy()));
+        f.run(TICK);
+        assert_eq!(f.ide.agent_context(), named);
     }
 
     #[test]

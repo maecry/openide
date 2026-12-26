@@ -653,9 +653,9 @@ impl Ide {
     }
 
     /// The answer of a file dialog, if there is one. `notice` says if none could show.
-    fn chosen(&mut self, got: FileDialogResult) -> Option<PathBuf> {
+    fn chosen(&mut self, got: FileDialogResult, what: &str) -> Option<PathBuf> {
         got.unwrap_or_else(|e| {
-            self.notice = Some(format!("Could not show the file dialog: {e}"));
+            self.notice = Some(format!("Could not show the {what} dialog: {e}"));
             None
         })
     }
@@ -665,7 +665,7 @@ impl Ide {
             match effect {
                 Effect::PickFolder => {
                     tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, _| {
-                        if let Some(dir) = s.chosen(got) {
+                        if let Some(dir) = s.chosen(got, "folder") {
                             s.open_folder(dir);
                         }
                     })
@@ -676,7 +676,7 @@ impl Ide {
                         ..FileDialogOptions::new()
                     };
                     tx.open_file(options, |s: &mut Ide, got, tx| {
-                        if let Some(path) = s.chosen(got) {
+                        if let Some(path) = s.chosen(got, "file") {
                             s.open_for_user(&path);
                             s.run_effects(tx);
                         }
@@ -690,7 +690,7 @@ impl Ide {
                         ..FileDialogOptions::new()
                     };
                     tx.save_file(options, move |s: &mut Ide, got, tx| {
-                        if let Some(to) = s.chosen(got) {
+                        if let Some(to) = s.chosen(got, "save") {
                             s.save_as(&doc, &to, then);
                             s.run_effects(tx);
                         }
