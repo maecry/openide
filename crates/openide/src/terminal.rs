@@ -6,21 +6,23 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{Color as Ansi, CursorShape, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{
+    Color as Ansi, CursorShape, NamedColor, Processor, Rgb, StdSyncHandler,
+};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::app::Wake;
@@ -32,6 +34,10 @@ const CHUNKS: usize = 16;
 const CHUNK: usize = 64 * 1024;
 /// Writes waiting for a program that does not read. More are dropped.
 const WRITES: usize = 1024;
+/// Bytes kept of one OSC string. The screen model stores titles and links whole, many times over.
+const OSC_MAX: usize = 4096;
+/// Accents and the like kept on one character.
+const MARKS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Color {
@@ -74,6 +80,10 @@ pub struct Terminal {
     pub cwd: PathBuf,
     shared: Arc<Shared>,
     writes: SyncSender<Vec<u8>>,
+    /// Whether input was dropped, and whether anyone was told.
+    lost: (bool, bool),
+    /// A paste that waits for the user's consent.
+    pub asked_paste: Option<String>,
     size: (u16, u16),
     pid: Option<u32>,
     /// Holds the process, so that its id is not given to another one while this exists.
@@ -82,9 +92,42 @@ pub struct Terminal {
     master: Box<dyn MasterPty + Send>,
 }
 
+/// The colours of the theme, for programs that ask.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Theme {
+    pub fg: [u8; 3],
+    pub bg: [u8; 3],
+    pub ansi: [[u8; 3]; 16],
+}
+
+impl Theme {
+    /// By the screen model's numbers. The upper ones of the 256 are xterm's.
+    fn color(&self, index: usize) -> Option<Rgb> {
+        const FG: usize = NamedColor::Foreground as usize;
+        const BG: usize = NamedColor::Background as usize;
+        const CURSOR: usize = NamedColor::Cursor as usize;
+        let step = |n: usize| if n == 0 { 0 } else { 55 + 40 * n as u8 };
+        let [r, g, b] = match index {
+            0..16 => self.ansi[index],
+            16..232 => {
+                let i = index - 16;
+                [step(i / 36), step(i / 6 % 6), step(i % 6)]
+            }
+            232..256 => [8 + 10 * (index - 232) as u8; 3],
+            FG | CURSOR => self.fg,
+            BG => self.bg,
+            _ => return None,
+        };
+        Some(Rgb { r, g, b })
+    }
+}
+
 struct Shared {
     term: FairMutex<Term<Events>>,
-    title: Arc<Mutex<String>>,
+    events: Events,
+    writes: SyncSender<Vec<u8>>,
+    theme: Mutex<Theme>,
+    title: Mutex<String>,
     /// Something happened since `take_changed`. The wake is not repeated until then.
     changed: AtomicBool,
     exited: AtomicBool,
@@ -92,33 +135,138 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(size: &Size, writes: SyncSender<Vec<u8>>, wake: Wake) -> Shared {
+        let events = Events::default();
+        Shared {
+            term: FairMutex::new(Term::new(config(), size, events.clone())),
+            events,
+            writes,
+            theme: Mutex::default(),
+            title: Mutex::default(),
+            changed: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            wake,
+        }
+    }
+
     fn change(&self) {
         if !self.changed.swap(true, Ordering::AcqRel) {
             (self.wake)();
         }
     }
+
+    /// Draws `bytes`, or what was held back if there are none, and answers what they ask.
+    fn apply(&self, output: &mut Output, bytes: Option<&[u8]>) {
+        let mut term = self.term.lock();
+        match bytes {
+            Some(bytes) => output.apply(&mut *term, bytes),
+            None => output.parser.stop_sync(&mut *term),
+        }
+        for event in lock(&self.events.0).drain(..) {
+            let reply = match event {
+                Event::PtyWrite(text) => text,
+                Event::ColorRequest(index, format) => {
+                    // The program's own colour, if it has set one.
+                    let own = term.colors()[index];
+                    match own.or_else(|| lock(&self.theme).color(index)) {
+                        Some(color) => format(color),
+                        None => continue,
+                    }
+                }
+                Event::Title(title) => {
+                    let shown = title.chars().filter(|c| !c.is_control()).take(200);
+                    *lock(&self.title) = shown.collect();
+                    continue;
+                }
+                Event::ResetTitle => {
+                    lock(&self.title).clear();
+                    continue;
+                }
+                _ => continue,
+            };
+            // Never blocks: this runs with the screen locked.
+            self.writes.try_send(reply.into_bytes()).ok();
+        }
+    }
 }
 
-/// What the screen model asks for. Clipboard and colour requests are not answered.
-struct Events {
-    writes: SyncSender<Vec<u8>>,
-    title: Arc<Mutex<String>>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// What the screen model asks for, in order. Clipboard requests are not answered.
+#[derive(Clone, Default)]
+// shortcut: on Windows 11 its console host answers DA1 and drops colour queries before they get here
+// (checked on build 26300), ship a newer conpty.dll if programs there must know the theme.
+struct Events(Arc<Mutex<Vec<Event>>>);
 
 impl EventListener for Events {
     fn send_event(&self, event: Event) {
-        let title = match event {
-            // Never blocks: this runs with the screen locked.
-            Event::PtyWrite(text) => return drop(self.writes.try_send(text.into_bytes())),
-            Event::Title(title) => title
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect(),
-            Event::ResetTitle => String::new(),
-            _ => return,
+        // The others are many, and would take the room of these.
+        if !matches!(
+            event,
+            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::Title(_) | Event::ResetTitle
+        ) {
+            return;
+        }
+        let mut waiting = lock(&self.0);
+        if waiting.len() < WRITES {
+            waiting.push(event);
+        }
+    }
+}
+
+/// The way of the program's output to the screen model, which itself sets no limit to some things.
+#[derive(Default)]
+struct Output {
+    filter: OscFilter,
+    parser: Processor<StdSyncHandler>,
+}
+
+impl Output {
+    fn apply<T: EventListener>(&mut self, term: &mut Term<T>, bytes: &[u8]) {
+        self.parser.advance(term, &self.filter.pass(bytes));
+        // shortcut: a row that scrolls away within the same chunk keeps its marks, look at the
+        // scrollback too if that is ever used to fill the memory.
+        for line in 0..term.screen_lines() as i32 {
+            for cell in &mut term.grid_mut()[Line(line)] {
+                if cell.zerowidth().is_some_and(|m| m.len() > MARKS) {
+                    cell.extra = None;
+                }
+            }
+        }
+    }
+}
+
+/// Cuts OSC strings at `OSC_MAX`. It follows the parser, which knows only the two-byte forms of
+/// the introducer and terminator: treating the one-character forms alike would eat plain text.
+#[derive(Default)]
+enum OscFilter {
+    #[default]
+    Text,
+    Escape,
+    Osc(usize),
+}
+
+impl OscFilter {
+    fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let keep = |&byte: &u8| {
+            let mut keep = true;
+            *self = match (&*self, byte) {
+                (_, 0x1b) => OscFilter::Escape,
+                (_, 0x18 | 0x1a) | (OscFilter::Text, _) => OscFilter::Text,
+                (OscFilter::Escape, b']') => OscFilter::Osc(0),
+                (OscFilter::Escape, b' '..=b'~') => OscFilter::Text,
+                (OscFilter::Escape, _) => OscFilter::Escape,
+                (OscFilter::Osc(_), 0x07) => OscFilter::Text,
+                (OscFilter::Osc(n), _) => {
+                    keep = *n < OSC_MAX;
+                    OscFilter::Osc(n + usize::from(keep))
+                }
+            };
+            keep
         };
-        *self.title.lock().unwrap_or_else(PoisonError::into_inner) = title;
+        bytes.iter().copied().filter(keep).collect()
     }
 }
 
@@ -174,6 +322,11 @@ impl Terminal {
         wake: Wake,
     ) -> io::Result<Terminal> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The pseudo-terminal would quietly start it elsewhere.
+        if !cwd.is_dir() {
+            let problem = format!("there is no folder {}", cwd.display());
+            return Err(io::Error::new(ErrorKind::NotADirectory, problem));
+        }
         #[cfg(windows)]
         heed_ctrl_c();
         let (cols, rows) = usable(cols, rows);
@@ -204,27 +357,18 @@ impl Terminal {
 
         let (writes, to_write) = sync_channel::<Vec<u8>>(WRITES);
         let (chunk_tx, chunks) = sync_channel::<Vec<u8>>(CHUNKS);
-        let title = Arc::default();
-        let events = Events {
-            writes: writes.clone(),
-            title: Arc::clone(&title),
-        };
         let size = Size {
             cols: cols.into(),
             rows: rows.into(),
         };
-        let shared = Arc::new(Shared {
-            term: FairMutex::new(Term::new(config(), &size, events)),
-            title,
-            changed: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-            wake,
-        });
+        let shared = Arc::new(Shared::new(&size, writes.clone(), wake));
         let terminal = Terminal {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             cwd: cwd.to_owned(),
             shared: Arc::clone(&shared),
             writes,
+            lost: (false, false),
+            asked_paste: None,
             size: (cols, rows),
             pid,
             killer,
@@ -280,9 +424,20 @@ impl Terminal {
         self.send(bytes.to_vec());
     }
 
-    fn send(&self, bytes: Vec<u8>) {
+    fn send(&mut self, bytes: Vec<u8>) {
         // Full only if the program has stopped reading long ago.
-        self.writes.try_send(bytes).ok();
+        if let Err(TrySendError::Full(_)) = self.writes.try_send(bytes) {
+            self.lost.0 = true;
+        }
+    }
+
+    /// True once, after input was dropped because the program does not read.
+    pub fn take_lost(&mut self) -> bool {
+        self.lost.0 && !std::mem::replace(&mut self.lost.1, true)
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        *lock(&self.shared.theme) = theme;
     }
 
     /// Does nothing if the size is the same.
@@ -321,8 +476,7 @@ impl Terminal {
 
     /// What the program calls itself. Without control characters, but otherwise its own words.
     pub fn title(&self) -> String {
-        let title = self.shared.title.lock();
-        title.unwrap_or_else(PoisonError::into_inner).clone()
+        lock(&self.shared.title).clone()
     }
 
     /// The process started here, while it runs.
@@ -445,19 +599,13 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 /// Applies the output until it ends. A program may ask to hold drawing back for a moment, so that
 /// no half-drawn screen shows; if it does not say when it is done, a time limit does.
 fn update_screen(chunks: &Receiver<Vec<u8>>, shared: &Shared) {
-    let mut parser = Processor::<StdSyncHandler>::new();
+    let mut output = Output::default();
     loop {
-        let next = match parser.sync_timeout().sync_timeout() {
+        let next = match output.parser.sync_timeout().sync_timeout() {
             Some(end) => chunks.recv_timeout(end.saturating_duration_since(Instant::now())),
             None => chunks.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        {
-            let mut term = shared.term.lock();
-            match &next {
-                Ok(bytes) => parser.advance(&mut *term, bytes),
-                Err(_) => parser.stop_sync(&mut *term),
-            }
-        }
+        shared.apply(&mut output, next.as_deref().ok());
         shared.change();
         if next == Err(RecvTimeoutError::Disconnected) {
             return;
@@ -592,6 +740,8 @@ pub fn encode_key(
         _ => {
             let mut chars = key.chars();
             let byte = match (key, chars.next(), chars.next()) {
+                // Shift+Enter has no code of its own. Coding agents take this for a new line.
+                ("enter", ..) if shift && !alt => return Some(b"\x1b\r".to_vec()),
                 ("enter", ..) => '\r',
                 ("tab", ..) => '\t',
                 ("escape", ..) => '\x1b',
@@ -630,18 +780,43 @@ fn control(c: char) -> Option<char> {
     })
 }
 
+/// What to do with a paste.
+#[derive(Debug, PartialEq)]
+pub enum Paste {
+    Send(Vec<u8>),
+    /// The program would take each line end as Enter: ask first, showing this text.
+    Ask(String),
+}
+
+pub fn check_paste(text: &str, bracketed: bool) -> Paste {
+    let text = pasteable(text);
+    let line = text.strip_suffix('\r').unwrap_or(&text);
+    if bracketed {
+        Paste::Send(encode_paste(&text, true))
+    } else if line.contains('\r') {
+        Paste::Ask(text.replace('\r', "\n"))
+    } else {
+        Paste::Send(line.into())
+    }
+}
+
 /// Pasted text as typed input. If the program can tell a paste from typing, nothing in the text
 /// can make the paste look finished.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
-    if !bracketed {
-        return text.into_bytes();
+    let text = pasteable(text);
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
     }
-    // What is left after the marker goes could form another, but not without its first character.
-    let text = text
-        .replace("\x1b[201~", "")
-        .replace(['\x1b', '\u{9b}'], "");
-    format!("\x1b[200~{text}\x1b[201~").into_bytes()
+}
+
+/// Without control characters, which are keys to a program. Line ends become Enter.
+fn pasteable(text: &str) -> String {
+    text.replace("\x1b[201~", "")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .replace(|c: char| c.is_control() && !matches!(c, '\t' | '\r'), "")
 }
 
 /// The wheel as the program wants it: mouse events, or arrow keys on the alternate screen. None if
@@ -791,6 +966,14 @@ mod tests {
         });
         wait_for("ping", || shows(&t, "127.0.0.1:"));
         t.write(&encode_key("c", true, false, false, false).unwrap());
+        // What is typed before the shell reads again can get lost.
+        wait_for("prompt after Ctrl+C", || {
+            let (screen, end) = (t.screen(), if cfg!(windows) { ">" } else { "$" });
+            screen.cursor.is_some_and(|(col, row)| {
+                let before = text(&screen.rows[usize::from(row)]);
+                col > 0 && before.trim_end().ends_with(end)
+            })
+        });
         t.write(if cfg!(windows) {
             b"echo back^-again\r\n"
         } else {
@@ -830,8 +1013,147 @@ mod tests {
     /// Feeds a screen without any process.
     fn feed(cols: usize, rows: usize, bytes: &[u8]) -> Term<VoidListener> {
         let mut term = Term::new(config(), &Size { cols, rows }, VoidListener);
-        Processor::<StdSyncHandler>::new().advance(&mut term, bytes);
+        Output::default().apply(&mut term, bytes);
         term
+    }
+
+    /// What a program gets back for its output, given in pieces.
+    fn replies(pieces: &[&[u8]]) -> String {
+        let (writes, sent) = sync_channel(WRITES);
+        let size = Size { cols: 80, rows: 24 };
+        let shared = Shared::new(&size, writes, Arc::new(|| ()));
+        *shared.theme.lock().unwrap() = Theme {
+            fg: [1, 2, 3],
+            bg: [0xfa, 0xfb, 0xfc],
+            ansi: [[7, 8, 9]; 16],
+        };
+        let mut output = Output::default();
+        for bytes in pieces {
+            shared.apply(&mut output, Some(bytes));
+        }
+        sent.try_iter()
+            .map(|b| String::from_utf8(b).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn queries_are_answered_in_order() {
+        assert_eq!(
+            replies(&[b"\x1b]11;?\x07"]),
+            "\x1b]11;rgb:fafa/fbfb/fcfc\x07"
+        );
+        assert_eq!(
+            replies(&[b"\x1b]10;?\x1b\\"]),
+            "\x1b]10;rgb:0101/0202/0303\x1b\\"
+        );
+        // Programs ask for DA1 last, to learn when no more answers will come.
+        assert_eq!(
+            replies(&[b"ab\x1b[6n\x1b]4;1;?\x07\x1b[c"]),
+            "\x1b[1;3R\x1b]4;1;rgb:0707/0808/0909\x07\x1b[?6c"
+        );
+        // The program's own colour, and xterm's.
+        assert_eq!(
+            replies(&[b"\x1b]11;#102030\x07\x1b]11;?\x07"]),
+            "\x1b]11;rgb:1010/2020/3030\x07"
+        );
+        assert_eq!(
+            replies(&[b"\x1b]4;110;?\x07"]),
+            "\x1b]4;110;rgb:8787/afaf/d7d7\x07"
+        );
+        // Events that need no answer do not take the place of one.
+        let busy = b"\x1b[?1000h".repeat(2 * WRITES);
+        assert_eq!(replies(&[&[&busy[..], b"\x1b[c"].concat()]), "\x1b[?6c");
+        // More than fit are dropped, not kept.
+        assert_eq!(replies(&[&b"\x1b[c".repeat(5000)]).len(), WRITES * 5);
+    }
+
+    #[test]
+    fn long_osc_strings_are_cut() {
+        let filter = |pieces: &[&[u8]]| {
+            let mut filter = OscFilter::default();
+            let out: Vec<u8> = pieces.iter().flat_map(|p| filter.pass(p)).collect();
+            out
+        };
+        let long = vec![b'x'; 100_000];
+        // Never ended, in pieces, and the introducer itself split.
+        let out = filter(&[b"a\x1b", b"]0;", &long, &long, &long]);
+        assert_eq!(out.len(), 3 + OSC_MAX);
+        // It counts from the start again after each way to end one.
+        for end in ["\x07", "\x1b\\", "\x18", "\x1a"] {
+            let out = filter(&[b"\x1b]0;", &long, end.as_bytes(), b"after\x1b]0;t\x07"]);
+            let tail = format!("{end}after\x1b]0;t\x07");
+            assert_eq!(out.len(), 2 + OSC_MAX + tail.len());
+            assert!(out.ends_with(tail.as_bytes()), "{end:?}");
+        }
+        // The parser stays in an escape over these, so the filter must too.
+        assert!(filter(&[b"\x1b\x00\xff\x1b]", &long]).len() < 2 * OSC_MAX);
+        // To the parser the one-character forms do not start or end a string.
+        let eight_bit = ["\u{9d}".as_bytes(), &long].concat();
+        assert_eq!(filter(&[&eight_bit]), eight_bit);
+        assert!(filter(&[b"\x1b]", "\u{9c}".as_bytes(), &long]).len() < 2 * OSC_MAX);
+        // Everything else passes as it is, however long.
+        let plain = [&long[..], b"\x1b[1m\x1b(B]", &long].concat();
+        assert_eq!(filter(&[&plain]), plain);
+    }
+
+    #[test]
+    fn hostile_output_stays_small() {
+        let size = Size { cols: 80, rows: 24 };
+        let events = Events::default();
+        let mut term = Term::new(config(), &size, events.clone());
+        let mut output = Output::default();
+        output.apply(&mut term, b"\x1b]0;");
+        for _ in 0..20 {
+            output.apply(&mut term, &[b't'; CHUNK]);
+        }
+        output.apply(&mut term, b"\x07");
+        output.apply(&mut term, &b"\x1b[22t".repeat(5000));
+        // The title that each push has kept.
+        output.apply(&mut term, b"\x1b[23t");
+        let titles = events.0.lock().unwrap();
+        assert_eq!(titles.len(), 2);
+        for event in titles.iter() {
+            assert!(
+                matches!(event, Event::Title(t) if t.len() <= OSC_MAX),
+                "{event:?}"
+            );
+        }
+        drop(titles);
+
+        // One cell with ever more accents, and one with a few.
+        output.apply(&mut term, "e\u{301}\u{302}\r\na".as_bytes());
+        for _ in 0..5 {
+            output.apply(&mut term, "\u{301}".repeat(10_000).as_bytes());
+        }
+        let screen = read_screen(&term);
+        assert_eq!(screen.rows[0][0].text, "e\u{301}\u{302}");
+        assert!(screen.rows[1][0].text.chars().count() <= 1 + MARKS);
+    }
+
+    #[test]
+    fn a_missing_folder_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let program = OsStr::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+        let started = Terminal::spawn_program(program, &[], &gone, 80, 24, Arc::new(|| ()));
+        let error = started.err().expect("no error");
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
+        assert!(error.to_string().contains("gone"));
+    }
+
+    #[test]
+    fn lost_input_is_reported_once() {
+        let (_dir, mut t) = cmd(&[], 80, 24);
+        assert!(!t.take_lost());
+        // Nobody takes from this one, as if the program had stopped reading.
+        let (writes, _stuck) = sync_channel(1);
+        t.writes = writes;
+        t.write(b"a");
+        assert!(!t.take_lost());
+        t.write(b"b");
+        assert!(t.take_lost());
+        t.write(b"c");
+        assert!(!t.take_lost());
     }
 
     #[test]
@@ -873,6 +1195,13 @@ mod tests {
     fn encode_key_cases() {
         let plain = |k, app| encode_key(k, false, false, false, app);
         assert_eq!(plain("enter", false).unwrap(), b"\r");
+        // A new line in the prompts of coding agents, as with Alt.
+        let shift_enter = encode_key("enter", false, false, true, false);
+        assert_eq!(shift_enter.unwrap(), b"\x1b\r");
+        assert_eq!(
+            encode_key("enter", false, true, true, false).unwrap(),
+            b"\x1b\r"
+        );
         assert_eq!(encode_key("c", true, false, false, false).unwrap(), [3]);
         assert_eq!(plain("up", false).unwrap(), b"\x1b[A");
         assert_eq!(plain("up", true).unwrap(), b"\x1bOA");
@@ -919,6 +1248,37 @@ mod tests {
             assert!(!inner.contains(&0x1b) && !inner.contains(&0x9b), "{sent:?}");
         }
         assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");
+        // Ctrl+C, Backspace, Escape and the like are keys, not text.
+        let keys = "a\x03\x08\x00\x7f\u{9b}\u{85}\x0b\x0c\tb\r\nc\u{e9}";
+        assert_eq!(encode_paste(keys, false), "a\tb\rc\u{e9}".as_bytes());
+        assert_eq!(
+            encode_paste(keys, true),
+            "\x1b[200~a\tb\rc\u{e9}\x1b[201~".as_bytes()
+        );
+        assert_eq!(encode_paste("x\x1b[31m", false), b"x[31m");
+    }
+
+    #[test]
+    fn a_paste_never_presses_enter_unasked() {
+        let send = |bytes: &[u8]| Paste::Send(bytes.to_vec());
+        assert_eq!(check_paste("dir", false), send(b"dir"));
+        for one_line in ["dir\n", "dir\r\n", "dir\r", "dir\x03\n"] {
+            assert_eq!(check_paste(one_line, false), send(b"dir"), "{one_line:?}");
+        }
+        assert_eq!(
+            check_paste("a\r\n\x1bb\n", false),
+            Paste::Ask("a\nb\n".into())
+        );
+        for several in ["a\n\n", "\ndir", "a\x00\rb"] {
+            let asked = matches!(check_paste(several, false), Paste::Ask(_));
+            assert!(asked, "{several:?}");
+        }
+        // The program sees that these lines were pasted.
+        assert_eq!(
+            check_paste("a\nb\n", true),
+            send(b"\x1b[200~a\rb\r\x1b[201~")
+        );
+        assert_eq!(check_paste("", false), send(b""));
     }
 
     #[test]

@@ -8,11 +8,14 @@ use rune::{
     TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
-use rune_kit::{AnsiColor, AnsiPalette, IconButton, IconButtonVariant, Kit};
+use rune_kit::{
+    AnsiColor, AnsiPalette, Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit,
+};
 use rune_theme_opencode::icons;
 
+use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, run_command};
-use crate::terminal::{Color, Run, Terminal, encode_key, encode_paste};
+use crate::terminal::{Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste};
 
 /// The element that has the keyboard while the user types into a terminal.
 pub const VIEW: &str = "terminal/view";
@@ -25,6 +28,8 @@ const CELL_W: f32 = FONT * 0.6;
 const CELL_H: f32 = 17.0;
 /// Rows for one notch of the mouse wheel.
 const NOTCH: f32 = 3.0;
+/// Characters of a paste that the question about it shows.
+const SHOWN: usize = 20_000;
 
 impl Ide {
     pub fn toggle_terminal(&mut self) {
@@ -110,11 +115,29 @@ impl Ide {
     /// The clipboard arrives later, so this names the terminal that was asked about.
     pub fn pasted(&mut self, id: u64, text: &str) {
         if let Some(t) = self.terminals.iter_mut().find(|t| t.id == id)
-            && !text.is_empty()
+            && t.asked_paste.is_none()
+            && !t.exited()
         {
-            let bytes = encode_paste(text, t.bracketed_paste());
+            match check_paste(text, t.bracketed_paste()) {
+                Paste::Send(bytes) => t.write(&bytes),
+                Paste::Ask(text) => {
+                    t.asked_paste = Some(text);
+                    self.effects.push(Effect::Focus("terminal/paste-cancel"));
+                }
+            }
+        }
+    }
+
+    fn answer_paste(&mut self, send: bool) {
+        if let Some(t) = self.terminal()
+            && let Some(text) = t.asked_paste.take()
+            && send
+        {
+            // Asked again: the program may be another one by now.
+            let bytes = encode_paste(&text, t.bracketed_paste());
             t.write(&bytes);
         }
+        self.effects.push(Effect::Focus(VIEW));
     }
 
     fn terminal(&mut self) -> Option<&mut Terminal> {
@@ -124,6 +147,18 @@ impl Ide {
     pub fn pump_terminals(&mut self) -> bool {
         // Not `any`: each has to be asked, or it does not wake the window again.
         let changed = self.terminals.iter().filter(|t| t.take_changed()).count();
+        if self
+            .terminals
+            .iter_mut()
+            .filter_map(|t| t.take_lost().then_some(()))
+            .count()
+            > 0
+        {
+            self.notice = Some(
+                "The program in the terminal does not read its input. Some of it was lost.".into(),
+            );
+            return true;
+        }
         changed > 0 && self.panel_open
     }
 
@@ -143,7 +178,9 @@ impl Ide {
         true
     }
 
-    fn terminal_drag(&mut self, d: &Drag) {
+    /// Selects. A click with Ctrl opens the file named there: what a program prints is not to be
+    /// opened by a click that only gives the terminal the keyboard.
+    fn terminal_drag(&mut self, d: &Drag, ctrl: bool) {
         let at = cell(d.x, d.y);
         let right = (d.x / CELL_W).fract() > 0.5;
         let Some(t) = self.terminal() else { return };
@@ -151,7 +188,7 @@ impl Ide {
             Phase::Down => t.select(at, right, d.clicks),
             Phase::Move => t.select_to(at, right),
             Phase::Up => {
-                let click = d.clicks == 1 && !d.cancelled() && t.selected().is_none();
+                let click = ctrl && d.clicks == 1 && !d.cancelled() && t.selected().is_none();
                 if click && let Some((path, line)) = t.link_at(at.0, at.1) {
                     self.open_terminal_link(&path, line);
                 }
@@ -178,7 +215,7 @@ fn cell(x: f32, y: f32) -> (u16, u16) {
 
 /// Text from an input method. Plain typing arrives as keys.
 pub fn on_ime(s: &mut Ide, ime: &Ime, tx: &mut Tx) -> bool {
-    if !tx.focus_within(VIEW) {
+    if !tx.focus_within(VIEW) || s.terminal().is_none_or(|t| t.asked_paste.is_some()) {
         return false;
     }
     if let (Ime::Commit(text), Some(t)) = (ime, s.terminal()) {
@@ -189,6 +226,9 @@ pub fn on_ime(s: &mut Ide, ime: &Ime, tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(t) = s.terminal() else { return false };
+    if t.asked_paste.is_some() {
+        return false;
+    }
     if t.exited() {
         run_command(s, KILL, tx);
         return true;
@@ -241,6 +281,11 @@ fn key_bytes(ev: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 
 /// `strip_width` is what `terminal/tabs` measured last frame.
 pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
+    let palette = AnsiPalette::from_kit(k);
+    let theme = theme(&palette);
+    for t in &s.terminals {
+        t.set_theme(theme);
+    }
     let Some(terminal) = s.terminals.get(s.active_terminal) else {
         return el();
     };
@@ -248,7 +293,6 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
         return el();
     }
     let screen = terminal.screen();
-    let palette = AnsiPalette::from_kit(k);
     let cols = screen.rows[0].iter().map(|r| r.cols).sum();
     let cursor = screen.cursor.filter(|_| !terminal.exited());
     let rows = screen.rows.iter().enumerate().map(|(i, runs)| {
@@ -268,7 +312,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
             cells = cells.ime_cursor().ime_purpose(ImePurpose::Terminal);
         }
     }
-    let body = col()
+    let mut body = col()
         .key(VIEW)
         .w_full()
         .grow(1.0)
@@ -280,7 +324,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
         .on_focus_change(|s: &mut Ide, on, _| s.terminal_focused = on)
         .on_key(on_key)
         .on_drag(|s: &mut Ide, d, tx| {
-            s.terminal_drag(d);
+            let mods = tx.mods();
+            s.terminal_drag(d, mods.ctrl || mods.cmd);
             s.run_effects(tx);
         })
         .on_wheel(|s: &mut Ide, w, _| {
@@ -294,6 +339,14 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
             }
         })
         .child(cells);
+    if let Some(text) = &terminal.asked_paste {
+        let mut layer = Vec::new();
+        ask_paste(text, k, &mut layer);
+        // Owned by the terminal, so that the app's shortcuts stay off as they are in it.
+        body = layer
+            .into_iter()
+            .fold(body, |body, el| body.portal("window", el));
+    }
     let mut panel = col()
         .key("terminal/panel")
         .w_full()
@@ -318,6 +371,75 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
         panel = panel.child(row().w_full().px(12.0).pb(6.0).child(note));
     }
     panel
+}
+
+/// Asks before a paste that a program would take as several commands.
+fn ask_paste(pasted: &str, k: &Kit, layer: &mut Vec<El>) {
+    let button = |label, variant, key: &'static str, send| {
+        Button::new(label)
+            .variant(variant)
+            .on_press(move |s: &mut Ide| s.answer_paste(send))
+            .build(k)
+            .key(key)
+    };
+    let shown = &pasted[..pasted.floor_char_boundary(SHOWN)];
+    let mut about = format!(
+        "The program in the terminal takes each line end as Enter, so {} lines would run one after the other.",
+        pasted.lines().count()
+    );
+    if shown.len() < pasted.len() {
+        about += &format!(
+            " Only the start is shown: {} more characters follow.",
+            pasted[shown.len()..].chars().count()
+        );
+    }
+    Dialog::new("terminal/paste", "Paste several lines?")
+        .description(about)
+        .fit()
+        .width(560.0)
+        .open(true)
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(
+            text(visible(shown))
+                .font(TextStyle::new(FONT, 400.0).mono().lh(CELL_H))
+                .color(k.c.text_base)
+                // Nothing may stick out of sight.
+                .wrap_anywhere()
+                .w_full()
+                .key("terminal/paste-text"),
+        )
+        .on_close(|s: &mut Ide| s.answer_paste(false))
+        .footer(
+            row()
+                .gap(8.0)
+                .child(button(
+                    "Cancel",
+                    ButtonVariant::Neutral,
+                    "terminal/paste-cancel",
+                    false,
+                ))
+                .child(button(
+                    "Paste",
+                    ButtonVariant::Contrast,
+                    "terminal/paste-send",
+                    true,
+                )),
+        )
+        .build(k, layer);
+}
+
+fn theme(palette: &AnsiPalette) -> Theme {
+    let rgb = |c: rune::Color| {
+        let hex = u32::from_str_radix(&c.hex()[1..7], 16).unwrap_or_default();
+        let [_, r, g, b] = hex.to_be_bytes();
+        [r, g, b]
+    };
+    Theme {
+        fg: rgb(palette.default_fg),
+        bg: rgb(palette.default_bg),
+        ansi: palette.colors.map(rgb),
+    }
 }
 
 fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
@@ -540,6 +662,40 @@ mod tests {
         assert!(Commands::run(&mut ide, KILL));
         assert!(ide.terminals.is_empty() && !ide.panel_open);
         assert!(Commands::run(&mut ide, KILL));
+    }
+
+    #[test]
+    fn several_lines_are_pasted_only_after_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        start(&mut ide, dir.path());
+        let id = ide.terminals[0].id;
+        let shows = |ide: &Ide, what: &str| {
+            let rows = ide.terminals[0].screen().rows;
+            let line = |r: &Vec<Run>| r.iter().map(|r| r.text.as_str()).collect::<String>();
+            rows.iter().any(|r| line(r).contains(what))
+        };
+        // The programs print the word in one piece, the typed lines do not have it so.
+        let cut = if cfg!(windows) { "^-" } else { "\\-" };
+        let lines = |word: &str| format!("echo {word}{cut}1\r\necho {word}{cut}2\r\n");
+        ide.effects.clear();
+        ide.pasted(id, &lines("no"));
+        assert!(ide.terminals[0].asked_paste.is_some());
+        assert_eq!(ide.effects, [Effect::Focus("terminal/paste-cancel")]);
+        // Neither replaces the question nor gets past it.
+        ide.pasted(id, "x");
+        ide.answer_paste(false);
+        assert!(ide.terminals[0].asked_paste.is_none());
+        assert_eq!(ide.effects.last(), Some(&Effect::Focus(VIEW)));
+
+        ide.pasted(id, &lines("yes"));
+        ide.answer_paste(true);
+        let start = std::time::Instant::now();
+        while !shows(&ide, "yes-2") {
+            assert!(start.elapsed().as_secs() < 10, "nothing was pasted");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(shows(&ide, "yes-1") && !shows(&ide, "no") && !shows(&ide, "xecho"));
     }
 
     #[test]

@@ -167,5 +167,11 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `--tree` leaves out a grid's text. Headless we set it as the label of `terminal/screen`: look for the `name` of that key under `accessibility`.
 - Script: set `COMSPEC` to `cmd.exe`, leave 1 s after opening the panel. `{"type":"clipboard","text":".."}` fills the clipboard, `{"type":"ime","commit":".."}`
   composes, `{"type":"drag","x":..,"y":..,"dx":..,"dy":..}` selects.
+- `{"hold":"ctrl+cmd"}` before a `tap` and `{"hold":""}` after make a Ctrl+click, which opens a file named in the output. `{"type":"resize","dw":300,"dh":60}` resizes.
+- Answers to a program's queries (`Terminal::set_theme` has the colours) go out in the order asked. Windows' console host answers DA1 itself and drops
+  OSC 10/11 queries, so there programs do not learn the theme.
+- A paste of several lines into a program without bracketed paste is asked about (`Terminal::asked_paste`): cmd.exe never turns it on.
+- `El::portal("window", overlay)` lifts a dialog out of a part that gets no `layer`; its owner still has `focus_within`. The target is `El::overlay_target("window")`;
+  without one Rune uses the window's root and says so on stderr. Buttons take Space, not Enter.
 - Text for an editor the app draws itself: typing comes as `Key::Text` in `on_key`, composed text only through `App::on_ime` and `.ime_cursor()`.
 - `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.
