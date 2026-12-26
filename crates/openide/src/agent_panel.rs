@@ -1,6 +1,7 @@
 //! The agent panel: the chat, what the agent does, and the questions it has to ask first.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -18,7 +19,8 @@ use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::diff::{DiffState, DiffView, FileDiff};
 use rune_kit::{
     AnsiLog, AnsiLogView, Button, ButtonVariant, Callout, Checkbox, Collapsible, ControlSize,
-    IconButton, IconButtonVariant, Kit, Markdown, MissingImage, TextArea,
+    IconButton, IconButtonVariant, Kit, Markdown, MissingImage, ScrollBar, ScrollBarStyle,
+    TextArea,
 };
 use rune_theme_opencode::icons;
 
@@ -27,6 +29,12 @@ use crate::settings;
 
 /// A click this soon after a question appeared was meant for what was there before.
 const TOO_SOON: Duration = Duration::from_millis(400);
+
+/// `DiffView` cuts a line at 4096 bytes, after making up to four bytes of one to place tabs and
+/// line breaks. So longer lines than this are split before it gets them.
+const MAX_LINE: usize = 1000;
+/// Ends a piece of a split line. `visible` spells out one that is in the text itself.
+const SPLIT: char = '\u{21b5}';
 
 pub enum Item {
     User(String),
@@ -60,7 +68,8 @@ pub struct AgentPanel {
     pub tool_ended: bool,
     /// The edit asked about, for `DiffView`.
     diff: DiffState,
-    asked_at: Option<Instant>,
+    /// When the pending question was first drawn.
+    shown_at: Cell<Option<Instant>>,
     /// The outputs shown, by item.
     open: HashMap<usize, AnsiLog>,
     root: PathBuf,
@@ -103,7 +112,7 @@ impl AgentPanel {
             include_selection: false,
             tool_ended: false,
             diff: DiffState::default(),
-            asked_at: None,
+            shown_at: Cell::new(None),
             open: HashMap::new(),
             root: PathBuf::new(),
             agent: None,
@@ -270,6 +279,15 @@ impl AgentPanel {
             }
             UiEvent::Agent(Event::Done) => {
                 self.running = false;
+                // Only a failure of the thread leaves a tool without its end.
+                for item in &mut self.items {
+                    if let Item::Tool { output, ok, .. } = item
+                        && output.is_none()
+                    {
+                        *output = Some("The tool did not finish.".to_owned());
+                        *ok = false;
+                    }
+                }
                 // `Done` is the last thing the thread does, so this does not wait.
                 if let Some(thread) = self.thread.take() {
                     self.agent = thread.join().ok().flatten();
@@ -283,7 +301,7 @@ impl AgentPanel {
                     approval,
                     answered: None,
                 });
-                self.asked_at = Some(Instant::now());
+                self.shown_at.set(None);
                 // Asked just before Stop was pressed.
                 if self.cancel.load(Ordering::Relaxed) {
                     self.answer(Decision::Deny);
@@ -316,11 +334,13 @@ impl Drop for AgentPanel {
 }
 
 /// `text` with the characters that do not show, or that change how others show, spelled out.
-/// Line ends and tabs stay.
+/// Line ends and tabs stay. Different texts stay different: what stands for something here is
+/// itself spelled out where it is in the text.
 fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         match c {
+            '<' if text[i..].starts_with("<U+") => out.push_str("<U+003C>"),
             '\n' | '\t' | ' ' => out.push(c),
             '\0'..='\x1f' => out.extend(char::from_u32(0x2400 + c as u32)),
             '\x7f' => out.push('\u{2421}'),
@@ -333,7 +353,9 @@ fn visible(text: &str) -> String {
                     | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
                     | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e0fff}') =>
+                    | '\u{e0000}'..='\u{e0fff}'
+                    // Used above, and by `visible_command` and `split_long_lines`.
+                    | '\u{2400}'..='\u{2421}' | SPLIT) =>
             {
                 out.push_str(&format!("<U+{:04X}>", c as u32));
             }
@@ -349,14 +371,69 @@ fn visible_command(command: &str) -> String {
 }
 
 /// The two texts for the diff. Carriage returns are marked, unless every line of both ends in
-/// CRLF: the diff itself shows no difference between line ends.
+/// CRLF: the diff itself shows no difference between line ends. Long lines are split.
 fn visible_texts(before: &str, after: &str) -> [String; 2] {
     let crlf = |t: &str| t.matches('\n').count() == t.matches("\r\n").count();
     let same = crlf(before) && crlf(after);
-    [before, after].map(|t| match same {
-        true => visible(&t.replace("\r\n", "\n")),
-        false => visible(t),
+    [before, after].map(|t| {
+        split_long_lines(&match same {
+            true => visible(&t.replace("\r\n", "\n")),
+            false => visible(t),
+        })
     })
+}
+
+fn split_long_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for mut line in text.split_inclusive('\n') {
+        while line.trim_end_matches('\n').len() > MAX_LINE {
+            let (piece, rest) = line.split_at(line.floor_char_boundary(MAX_LINE));
+            out.push_str(piece);
+            out.extend([SPLIT, '\n']);
+            line = rest;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// How many rows `line` takes when wrapped, or a few more.
+fn rows(line: &str, columns: usize) -> usize {
+    let width = |c: char| match c {
+        '\t' => 4,
+        _ if c.is_ascii() => 1,
+        _ => 2,
+    };
+    line.chars()
+        .map(width)
+        .sum::<usize>()
+        .div_ceil(columns)
+        .max(1)
+}
+
+/// How many characters surely fit beside `taken` points in a panel this wide. A character is
+/// about 7 points; the rest makes up for rows that end early, at a word.
+fn columns(panel: f32, taken: f32) -> usize {
+    ((panel - taken) / 10.0).max(1.0) as usize
+}
+
+/// Whether the diff may not fit in its box.
+fn diff_is_long(diff: &DiffState, panel: f32) -> bool {
+    let columns = columns(panel, 140.0);
+    let mut total = diff.row_count();
+    let hunks = diff.files().iter().flat_map(|f| &f.hunks);
+    for line in hunks.flat_map(|h| &h.lines) {
+        if total > 12 {
+            break;
+        }
+        total += rows(&line.text, columns) - 1;
+    }
+    total > 12
+}
+
+fn command_is_long(shown: &str, panel: f32) -> bool {
+    let columns = columns(panel, 64.0);
+    shown.lines().map(|l| rows(l, columns)).sum::<usize>() > 10
 }
 
 // shortcut: compares on the UI thread; do it on the agent's if large files make the window stall.
@@ -398,7 +475,7 @@ impl Ide {
     /// An answer given by a click on the question.
     pub fn answer_agent(&mut self, d: Decision) {
         let seen = |at: Instant| at.elapsed() >= TOO_SOON;
-        if d == Decision::Deny || self.agent.asked_at.is_some_and(seen) {
+        if d == Decision::Deny || self.agent.shown_at.get().is_some_and(seen) {
             self.agent.answer(d);
         }
     }
@@ -702,33 +779,55 @@ fn scroll_hint(long: bool) -> &'static str {
     }
 }
 
+fn diff_box(s: &Ide, k: &Kit) -> El {
+    let view =
+        DiffView::new(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff).key("agent/diff");
+    // More rows than this fill the box however they wrap, and only what is in view gets built.
+    if s.agent.diff.row_count() > 40 {
+        let view = view.scroll_bar(true).build(s, k);
+        return col().w_full().h(320.0).child(view);
+    }
+    // As tall as its wrapped rows, which only the layout knows.
+    let all = col()
+        .key("agent/diff-scroll")
+        .w_full()
+        .max_h(320.0)
+        .scroll(ScrollSpec::default())
+        .child(view.whole(true).build(s, k));
+    ScrollBar::scroll_bar_styled(all, ScrollBarStyle::from_kit(k))
+}
+
 /// The pending question. It shows everything that will happen if the user agrees.
 fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
+    if s.right.is_open() && s.agent.shown_at.get().is_none() {
+        s.agent.shown_at.set(Some(Instant::now()));
+    }
+    let panel = s.right.width();
     let (title, all_of, shown) = match approval {
-        Approval::Edit(edit) => (
-            format!(
-                "Change {}?{}",
-                s.agent.shown_path(edit),
-                scroll_hint(s.agent.diff.row_count() > 10)
-            ),
-            "Allow all changes for this session",
-            {
-                // One line of 20 points per row; longer ones wrap, and the rest scrolls.
-                let height = s.agent.diff.row_count() as f32 * 20.0 + 48.0;
-                col().w_full().h(height.min(320.0)).child(
-                    DiffView::new(|s: &Ide| &s.agent.diff, |s: &mut Ide| &mut s.agent.diff)
-                        .key("agent/diff")
-                        .scroll_bar(true)
-                        .build(s, k),
-                )
-            },
-        ),
+        Approval::Edit(edit) => {
+            let diff = &s.agent.diff;
+            let split = diff.files().iter().flat_map(|f| &f.hunks);
+            let split = split
+                .flat_map(|h| &h.lines)
+                .any(|l| l.text.ends_with(SPLIT));
+            let split = if split {
+                " Long lines are split at \u{21b5}, so line numbers differ from the file."
+            } else {
+                ""
+            };
+            let hint = scroll_hint(diff_is_long(diff, panel));
+            (
+                format!("Change {}?{hint}{split}", s.agent.shown_path(edit)),
+                "Allow all changes for this session",
+                diff_box(s, k),
+            )
+        }
         Approval::Command(command) => {
             let shown = visible_command(command);
             (
                 format!(
                     "Run this command?{}",
-                    scroll_hint(shown.chars().count() > 300 || shown.lines().count() > 8)
+                    scroll_hint(command_is_long(&shown, panel))
                 ),
                 "Allow all commands for this session",
                 AnsiLogView::new(&AnsiLog::parse(&shown))
@@ -782,6 +881,7 @@ mod tests {
     use openide_agent::agent::ScriptedLlm;
     use openide_agent::config::{ActiveModel, Provider};
     use openide_agent::llm::{Message, Request, ToolCall};
+    use rune_kit::diff::LineKind;
     use std::fs;
 
     type Reply = Result<Message, LlmError>;
@@ -1010,14 +1110,14 @@ mod tests {
     fn stop_ends_a_running_command() {
         let mut f = Fixture::new();
         let slow = if cfg!(windows) {
-            r#"{"command":"ping -n 60 127.0.0.1"}"#
+            r#"{"command":"echo x> started && ping -n 60 127.0.0.1"}"#
         } else {
-            r#"{"command":"sleep 60"}"#
+            r#"{"command":"echo x> started && sleep 60"}"#
         };
         f.send(vec![call("run_command", slow)], Some("go"));
         f.pump_until(AgentPanel::asking);
         f.panel.answer(Decision::Allow);
-        std::thread::sleep(Duration::from_millis(100));
+        until(|| f.ws.root().join("started").exists());
         f.panel.stop();
         f.finish(); // gives up long before the command would end
     }
@@ -1059,9 +1159,10 @@ mod tests {
         let mut f = Fixture::new();
         f.send_to(Arc::new(SlowLlm), Some("go"));
         f.pump_until(|p| p.items.len() == 2);
-        let thread = f.panel.thread.take().unwrap();
+        let (thread, cancel) = (f.panel.thread.take().unwrap(), f.panel.cancel.clone());
         f.panel.new_chat();
-        until(|| thread.is_finished());
+        assert!(cancel.load(Ordering::Relaxed));
+        thread.join().unwrap();
     }
 
     #[test]
@@ -1080,6 +1181,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_never_ended_has_failed() {
+        let mut p = panel();
+        p.apply_event(agent(Event::ToolStart {
+            name: "search".into(),
+            summary: "search x".into(),
+        }));
+        p.apply_event(agent(Event::Done));
+        assert!(matches!(
+            &p.items[..],
+            [Item::Tool {
+                output: Some(_),
+                ok: false,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
     fn hidden_characters_are_spelled_out() {
         assert_eq!(visible("a b\tc\n\u{e9}"), "a b\tc\n\u{e9}");
         assert_eq!(
@@ -1087,6 +1206,10 @@ mod tests {
             "\u{241b}[8m\u{240d}\u{2400}\u{2421}<U+202E><U+00A0><U+200B>"
         );
         assert_eq!(visible_command("a\nrm b"), "a\u{240a}\nrm b");
+        // A character and the text that stands for it must not look the same.
+        for (real, posing) in [("\0", "\u{2400}"), ("\u{202e}", "<U+202E>")] {
+            assert_ne!(visible(real), visible(posing));
+        }
     }
 
     #[test]
@@ -1103,6 +1226,53 @@ mod tests {
         assert_eq!(edit("a\r\nb\r\n", "a\r\nc\r\n"), (1, 1));
         assert_eq!(edit("a\r\nb\r\n", "a\nb\n"), (2, 2));
         assert_eq!(edit("", "a\0b"), (0, 1)); // else shown as binary, without its text
+    }
+
+    #[test]
+    fn a_change_far_into_a_long_line_is_shown() {
+        let long = |c: &str| format!("{}{c}{}\n", "(".repeat(5000), "\t\u{e9}".repeat(3000));
+        let edit = Edit {
+            path: "a".into(),
+            before: long("OLD"),
+            after: long("NEW"),
+        };
+        let d = diff(&edit, "a");
+        let hunks = &d.files()[0].hunks;
+        let lines: Vec<_> = hunks.iter().flat_map(|h| &h.lines).collect();
+        // `DiffView` makes four bytes of each of these at most, and shows 4096.
+        assert!(lines.iter().all(|l| l.text.len() * 4 <= 4096));
+        for (kind, text) in [(LineKind::Removed, "OLD"), (LineKind::Added, "NEW")] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.kind == kind && l.text.contains(text))
+            );
+        }
+        // Nothing is lost, and a real line end where one was split is a difference.
+        let [before, _] = visible_texts(&edit.before, "");
+        assert_eq!(before.replace("\u{21b5}\n", ""), edit.before);
+        let line = "a".repeat(MAX_LINE + 1);
+        let posing = format!("{}\u{21b5}\na", "a".repeat(MAX_LINE));
+        let [split, posing] = visible_texts(&line, &posing);
+        assert_ne!(split, posing);
+    }
+
+    #[test]
+    fn wrapped_lines_count_as_long() {
+        let long = |after: &str| {
+            let edit = Edit {
+                path: "a".into(),
+                before: String::new(),
+                after: after.into(),
+            };
+            diff_is_long(&diff(&edit, "a"), 320.0)
+        };
+        assert!(!long("one\ntwo\n"));
+        assert!(long(&format!("{0}\n{0}\n", "word ".repeat(60))));
+        assert!(long(&"x\n".repeat(30)));
+        assert!(command_is_long(&"word ".repeat(60), 320.0));
+        assert!(command_is_long(&"echo a\n".repeat(12), 320.0));
+        assert!(!command_is_long("cargo test", 320.0));
     }
 
     fn ide(dir: &tempfile::TempDir) -> Ide {
@@ -1166,6 +1336,100 @@ mod tests {
         assert!(ide.agent.items.is_empty() && !ide.agent.can_retry());
     }
 
+    /// Answers one request per reply, as a provider streams it.
+    fn serve(replies: Vec<String>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut got = Vec::new();
+                let mut chunk = [0; 4096];
+                // The whole request: a peer that closes with some unread resets the connection.
+                loop {
+                    let n = peer.read(&mut chunk).unwrap();
+                    assert!(n > 0);
+                    got.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&got).to_lowercase();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.split("content-length: ").nth(1).unwrap();
+                    let length: usize = length.lines().next().unwrap().trim().parse().unwrap();
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                let body = format!("data: {reply}\n\ndata: [DONE]\n\n");
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+                let length = body.len();
+                write!(
+                    peer,
+                    "{head}Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn commands_do_not_see_the_keys_of_any_provider() {
+        // Cargo sets these for tests. Two stand in for keys; the third shows that others pass.
+        let [a, b, other] = ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION"];
+        let command = if cfg!(windows) {
+            format!("echo [%{a}%][%{b}%][%{other}%]")
+        } else {
+            format!("echo [${a}][${b}][${other}]")
+        };
+        let arguments = serde_json::json!({ "command": command }).to_string();
+        let ask = serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{
+            "index": 0, "id": "c", "function": { "name": "run_command", "arguments": arguments },
+        }] } }] });
+        let end = serde_json::json!({ "choices": [{ "delta": { "content": "ok" } }] });
+        let url = serve(vec![ask.to_string(), end.to_string()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(&dir);
+        let provider = |name: &str, key_env: Option<&str>| Provider {
+            name: name.into(),
+            base_url: url.clone(),
+            key_env: key_env.map(str::to_owned),
+            models: vec!["m".into()],
+        };
+        ide.cfg.providers = vec![
+            provider("scrub test a", Some(a)),
+            provider("scrub test none", None),
+            provider("scrub test b", Some(b)),
+        ];
+        ide.cfg.active = Some(ActiveModel {
+            provider: "scrub test a".into(),
+            model: "m".into(),
+        });
+        assert!(ide.run_agent(Some("go".into())));
+        until(|| {
+            poll(&mut ide);
+            ide.agent.asking() || !ide.agent.running
+        });
+        ide.agent.answer(Decision::Allow);
+        until(|| {
+            poll(&mut ide);
+            !ide.agent.running
+        });
+        let output = ide.agent.items.iter().find_map(|item| match item {
+            Item::Tool { output, .. } => output.as_deref(),
+            _ => None,
+        });
+        let output = output.expect("no command ran");
+        let value = |name| std::env::var(name).unwrap();
+        assert!(output.contains(&value(other)), "{output}");
+        assert!(
+            !output.contains(&value(a)) && !output.contains(&value(b)),
+            "{output}"
+        );
+    }
+
     #[test]
     fn a_finished_tool_reloads_the_editor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1208,10 +1472,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ide = ide(&dir);
         let ask = || UiEvent::Ask(Approval::Command("ls".into()));
+        let long_ago = Instant::now().checked_sub(TOO_SOON);
+        ide.agent.shown_at.set(long_ago); // the question before
         ide.agent.apply_event(ask());
         assert!(Commands::run(&mut ide, "openide.agent.allow"));
+        assert!(ide.agent.asking() && ide.agent.shown_at.get().is_none());
+        view(&ide, rune_theme_opencode::kit(true));
+        let shown = ide.agent.shown_at.get();
+        assert!(shown.is_some());
+        view(&ide, rune_theme_opencode::kit(true));
+        assert_eq!(ide.agent.shown_at.get(), shown);
+        assert!(Commands::run(&mut ide, "openide.agent.allow"));
         assert!(ide.agent.asking());
-        ide.agent.asked_at = Instant::now().checked_sub(TOO_SOON);
+        ide.agent.shown_at.set(long_ago);
         assert!(Commands::run(&mut ide, "openide.agent.allow"));
         assert!(!ide.agent.asking());
         ide.agent.apply_event(ask());
