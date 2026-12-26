@@ -21,6 +21,8 @@ use crate::keys;
 
 const CUSTOM: &str = "Custom";
 
+const KEY_DROPPED: &str = "Key not saved: correct the base URL first, then paste the key again.";
+
 /// What the settings screen holds between frames. The settings themselves are in `Ide::cfg`.
 pub struct Settings {
     /// Index of the provider shown.
@@ -56,7 +58,7 @@ enum Status {
 }
 
 enum Event {
-    /// Whether the named provider has a stored key now, or why that did not work.
+    /// Whether the named provider has a stored key now, or a message on what did not work.
     Key(String, Result<bool, String>),
     /// The request to the named provider with this `cancel` flag ended.
     Answer(String, Arc<AtomicBool>, Result<Answer, String>),
@@ -111,6 +113,13 @@ impl Ide {
     pub fn close_settings(&mut self) {
         self.save_typed();
         self.overlay = Overlay::None;
+        // What is left in the fields may be a key in the wrong place.
+        let s = &mut self.settings;
+        s.adding = false;
+        s.selected = None;
+        for field in [&mut s.name, &mut s.url, &mut s.key_env, &mut s.model] {
+            field.clear();
+        }
         self.effects.push(Effect::Focus("editor/code"));
     }
 
@@ -181,7 +190,7 @@ impl Ide {
         };
         if let Err(e) = validate_provider(&self.cfg, &p, None) {
             self.settings.error = Some(e);
-            if may_hold_secret(&p.base_url) {
+            if check_url(&p.base_url).is_err() {
                 self.settings.url.replace_text("");
             }
             return;
@@ -260,19 +269,17 @@ impl Ide {
     /// field that would show it is gone.
     fn save_typed(&mut self) {
         self.save_key();
-        self.commit_fields();
-        if self.settings.adding {
+        if self.settings.adding || self.notice.as_deref() == Some(KEY_DROPPED) {
             return;
         }
-        if let Some(e) = self.take_field_error() {
+        if let Some(e) = self.field_error() {
             self.notice = Some(e);
         }
     }
 
-    fn take_field_error(&mut self) -> Option<String> {
-        let s = &mut self.settings;
-        let (url, env) = (s.error.take(), s.env_error.take());
-        url.or(env)
+    fn field_error(&self) -> Option<String> {
+        let s = &self.settings;
+        s.error.clone().or_else(|| s.env_error.clone())
     }
 
     /// Drops the request to this provider, if one is out, and what the last one said.
@@ -284,16 +291,26 @@ impl Ide {
     }
 
     /// Moves a typed key into the credential store. Nothing typed leaves the stored key alone.
+    /// While the URL is refused the key is dropped: it was meant for a server other than the saved one.
     pub fn save_key(&mut self) {
+        self.commit_fields();
         let Some(name) = self.selected().map(|p| p.name.clone()) else {
             return;
         };
         let key = self.settings.key.take_secret();
-        if !key.expose_secret(|k| k.trim().is_empty()) {
-            self.key_job(name, move |name| {
-                key.expose_secret(|k| keys::set_key(name, k)).map(|()| true)
-            });
+        if key.expose_secret(|k| k.trim().is_empty()) {
+            return;
         }
+        if self.settings.error.is_some() {
+            self.notice = Some(KEY_DROPPED.into());
+            return;
+        }
+        self.notice.take_if(|n| n == KEY_DROPPED);
+        self.key_job(name, move |name| {
+            key.expose_secret(|k| keys::set_key(name, k))
+                .map(|()| true)
+                .map_err(|e| format!("The key for {name} was not saved: {e}"))
+        });
     }
 
     pub fn forget_key(&mut self) {
@@ -303,7 +320,11 @@ impl Ide {
     }
 
     fn delete_key_of(&self, provider: String) {
-        self.key_job(provider, |name| keys::delete_key(name).map(|()| false));
+        self.key_job(provider, |name| {
+            keys::delete_key(name).map(|()| false).map_err(|e| {
+                format!("An old key is still stored for {name}, it could not be deleted: {e}")
+            })
+        });
     }
 
     /// Runs `job` for a provider on the key thread; it tells whether there is a stored key now.
@@ -357,15 +378,16 @@ impl Ide {
             return;
         }
         self.save_key();
-        self.commit_fields();
-        let refused = self.take_field_error();
         let Some(p) = self.selected().cloned() else {
             return;
         };
-        if let Some(e) = refused {
-            // The click that left the field pressed this button: the user has not seen the refusal.
+        if let Some(e) = self.field_error() {
+            // Until the field is edited or confirmed, the user may believe the refused value is used.
             self.settings.cancel.store(true, Ordering::Relaxed);
-            self.settings.status = Some((p.name, Status::Failed(format!("Nothing sent. {e}"))));
+            let why = format!(
+                "Nothing sent. {e} Edit the field, or press Enter in it to keep what it shows."
+            );
+            self.settings.status = Some((p.name, Status::Failed(why)));
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -403,9 +425,7 @@ impl Ide {
                 Event::Key(name, Ok(has)) => {
                     self.settings.has_key.insert(name, has);
                 }
-                Event::Key(name, Err(e)) => {
-                    self.notice = Some(format!("The key for {name} was not changed: {e}"));
-                }
+                Event::Key(_, Err(e)) => self.notice = Some(e),
                 Event::Answer(name, cancel, result) if !cancel.load(Ordering::Relaxed) => {
                     self.take_answer(name, result);
                 }
@@ -486,7 +506,10 @@ impl Ide {
         }
         let active = self.cfg.active.as_ref()?;
         let provider = self.cfg.provider(&active.provider)?.clone();
-        Some((Arc::new(KeyedLlm::new(provider)), active.model.clone()))
+        Some((
+            Arc::new(KeyedLlm::new(provider, self.settings.jobs.clone())),
+            active.model.clone(),
+        ))
     }
 }
 
@@ -494,23 +517,27 @@ impl Ide {
 /// that server's key during a run, and that key must not go to the server used here.
 struct KeyedLlm {
     provider: Provider,
+    jobs: Sender<keys::Job>,
     http: OnceLock<HttpLlm>,
 }
 
 impl KeyedLlm {
-    fn new(provider: Provider) -> KeyedLlm {
+    fn new(provider: Provider, jobs: Sender<keys::Job>) -> KeyedLlm {
         KeyedLlm {
             provider,
+            jobs,
             http: OnceLock::new(),
         }
     }
 
     fn http(&self) -> &HttpLlm {
         self.http.get_or_init(|| {
-            HttpLlm::new(
-                self.provider.base_url.clone(),
-                keys::get_key(&self.provider),
-            )
+            let (tx, key) = channel();
+            let provider = self.provider.clone();
+            // On the key thread, behind a key that was typed just before and is still being saved.
+            let job = Box::new(move || drop(tx.send(keys::get_key(&provider))));
+            self.jobs.send(job).ok();
+            HttpLlm::new(self.provider.base_url.clone(), key.recv().ok().flatten())
         })
     }
 }
@@ -569,15 +596,19 @@ fn validate_provider(cfg: &Config, p: &Provider, editing: Option<usize>) -> Resu
     if cfg.providers.iter().enumerate().any(taken) {
         return Err(format!("There is already a provider named {}.", p.name));
     }
-    if may_hold_secret(&p.base_url) {
+    check_url(&p.base_url)
+}
+
+fn check_url(url: &str) -> Result<(), String> {
+    if may_hold_secret(url) {
         // Without the URL: the settings file and the screen must not show a key.
         return Err(
             "The base URL cannot hold a user name, spaces, ? or #. The key has its own field."
                 .into(),
         );
     }
-    let rest = p.base_url.strip_prefix("https://");
-    match rest.or_else(|| p.base_url.strip_prefix("http://")) {
+    let rest = url.strip_prefix("https://");
+    match rest.or_else(|| url.strip_prefix("http://")) {
         None => Err("The base URL must start with http:// or https://.".into()),
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             Err("The base URL needs a server name.".into())
@@ -783,7 +814,11 @@ fn url_field(s: &Ide, k: &Kit) -> El {
         input
             .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.confirmAdd", tx))
     } else {
-        input.on_submit(|s: &mut Ide, _: &mut Tx| s.commit_fields())
+        input.on_submit(|s: &mut Ide, _: &mut Tx| {
+            // Enter on the saved URL, shown again after a refusal, accepts it.
+            s.settings.error = None;
+            s.commit_fields();
+        })
     };
     let field = Field::new()
         .label("Base URL")
@@ -928,7 +963,10 @@ fn env_field(s: &Ide, k: &Kit) -> El {
         .invalid(s.settings.env_error.is_some())
         .on_edit(|s: &mut Ide| &mut s.settings.key_env)
         .on_change(|s: &mut Ide, _: &mut Tx| s.settings.env_error = None)
-        .on_submit(|s: &mut Ide, _: &mut Tx| s.commit_fields())
+        .on_submit(|s: &mut Ide, _: &mut Tx| {
+            s.settings.env_error = None;
+            s.commit_fields();
+        })
         .on_focus_change(|s: &mut Ide, focused: bool, _: &mut Tx| {
             if !focused {
                 s.commit_fields();
@@ -1350,7 +1388,8 @@ mod tests {
             assert_eq!(rt.state.cfg.providers[0].key_env, None);
         }
         assert_eq!(rt.state.settings.key_env.text, "PATH_OPENIDE_NOT_SET");
-        // Leaving the field refuses it, and the same click does not send.
+        // Leaving the field refuses it, and neither the same click nor a second one sends.
+        click(&mut rt, "settings/test");
         click(&mut rt, "settings/test");
         assert_eq!(saved(dir.path()), two());
         assert_eq!(rt.state.settings.key_env.text, "");
@@ -1414,11 +1453,135 @@ mod tests {
         assert!(ide.notice.unwrap().contains("Not saved"));
     }
 
+    /// Everything sent to the key thread so far is done, and its events are in.
+    fn drain_keys(ide: &mut Ide) {
+        let (tx, rx) = channel();
+        let job = Box::new(move || tx.send(()).unwrap());
+        ide.settings.jobs.send(job).unwrap();
+        rx.recv().unwrap();
+        poll(ide);
+    }
+
+    #[test]
+    fn a_key_typed_after_a_refused_url_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "refused".into();
+        let p = cfg.providers[0].clone();
+        keys::set_key(&p.name, "for a").unwrap();
+        let mut rt = screen(dir.path(), &cfg);
+        for close in [false, true] {
+            click(&mut rt, "settings/url");
+            press(&mut rt, rune::Key::End);
+            for _ in p.base_url.chars() {
+                press(&mut rt, rune::Key::Backspace);
+            }
+            type_text(&mut rt, "api.b.com/v1");
+            click(&mut rt, "settings/key");
+            type_text(&mut rt, "for b");
+            if close {
+                rt.update(|s, _| run(s, "openide.settings.close"));
+            } else {
+                click(&mut rt, "settings/key-env");
+            }
+            assert!(rt.state.settings.key.is_empty());
+            assert_eq!(rt.state.notice.as_deref(), Some(KEY_DROPPED));
+            drain_keys(&mut rt.state);
+            assert_eq!(keys::get_key(&p).as_deref(), Some("for a"));
+            assert_eq!(rt.state.cfg, cfg);
+        }
+    }
+
+    #[test]
+    fn a_refused_url_blocks_requests_until_it_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        // A closed port, for the press that does send.
+        let mut cfg = two();
+        cfg.providers[0].base_url = "http://127.0.0.1:9/v1".into();
+        let mut rt = screen(dir.path(), &cfg);
+        click(&mut rt, "settings/url");
+        type_text(&mut rt, "?");
+        for id in ["settings/test", "settings/test", "settings/fetch"] {
+            click(&mut rt, id);
+            assert!(matches!(
+                &rt.state.settings.status,
+                Some((_, Status::Failed(why))) if why.starts_with("Nothing sent")
+            ));
+        }
+        // Enter accepts the saved URL, which the field shows again.
+        click(&mut rt, "settings/url");
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.settings.error.is_none());
+        rt.update(|s, _| run(s, "openide.provider.test"));
+        assert!(matches!(
+            rt.state.settings.status,
+            Some((_, Status::Working))
+        ));
+        assert_eq!(rt.state.cfg, cfg);
+    }
+
+    #[test]
+    fn a_client_waits_for_the_key_being_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "waits".into();
+        let p = cfg.providers[0].clone();
+        keys::set_key(&p.name, "old").unwrap();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        // The store is slow.
+        let slow = Box::new(|| std::thread::sleep(Duration::from_millis(100)));
+        ide.settings.jobs.send(slow).unwrap();
+        ide.settings.key.replace("new");
+        run(&mut ide, "openide.settings.close");
+        let llm = KeyedLlm::new(p, ide.settings.jobs.clone());
+        assert_eq!(llm.http().key.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn closing_forgets_what_is_left_in_the_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].key_env = Some("PATH".into());
+        let mut ide = ide(dir.path(), &cfg);
+        for adding in [false, true] {
+            run(&mut ide, "workbench.action.openSettings");
+            if adding {
+                run(&mut ide, "openide.provider.add");
+                ide.settings.url = TextEdit::new("https://h/v1?key=s3cret");
+                ide.settings.name = TextEdit::new("s3cret");
+            }
+            ide.settings.model = TextEdit::new("s3cret");
+            run(&mut ide, "openide.settings.close");
+            let s = &ide.settings;
+            for field in [&s.name, &s.url, &s.key_env, &s.model] {
+                assert_eq!(field.text, "");
+            }
+            // The empty fields are not taken for edits.
+            run(&mut ide, "workbench.action.openSettings");
+            assert_eq!((&ide.cfg, &ide.notice), (&cfg, &None));
+            assert_eq!(ide.settings.key_env.text, "PATH");
+        }
+    }
+
+    #[test]
+    fn an_old_key_that_stays_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &Config::default());
+        run(&mut ide, "workbench.action.openSettings");
+        // The credential store takes no NUL in a name.
+        ide.settings.name = TextEdit::new("a\0b");
+        ide.settings.url = TextEdit::new("https://h/v1");
+        run(&mut ide, "openide.provider.confirmAdd");
+        drain_keys(&mut ide);
+        assert!(ide.notice.unwrap().contains("old key is still stored"));
+    }
+
     #[test]
     fn a_client_keeps_the_key_it_began_with() {
         let p = provider("frozen", "https://a/v1", &[]);
         keys::set_key(&p.name, "for a").unwrap();
-        let llm = KeyedLlm::new(p.clone());
+        let llm = KeyedLlm::new(p.clone(), keys::queue());
         assert_eq!(llm.http().key.as_deref(), Some("for a"));
         // The user moves the provider to another host, with that host's key.
         keys::set_key(&p.name, "for b").unwrap();
@@ -1449,6 +1612,7 @@ mod tests {
             "https://user:s3cret@h/v1",
             "https://h/v1#s3cret",
             r"https://h\s3cret@x/v1",
+            "sk-s3cret",
         ] {
             run(&mut ide, "openide.provider.add");
             ide.settings.url = TextEdit::new(url);
