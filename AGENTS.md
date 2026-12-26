@@ -17,7 +17,7 @@ cargo build -p openide
   Each message sent starts the file again.
 - If a test run lists too few tests, another checkout built into the same `target`: touch the sources.
 - Set `OPENIDE_CONFIG_DIR` to a temp dir and open a temp folder. Look at the PNG (it is 2x), and at `warnings` in the tree.
-- Debug builds only. No window opens. Flags Rune does not know come back from `rune::extra_args()`; `rune::is_headless()` tells.
+- Debug builds only: a release build ignores these flags and opens a real window. No window opens. Flags Rune does not know come back from `rune::extra_args()`; `rune::is_headless()` tells.
 - **`WGPU_VALIDATION=0`**: debug builds turn on the D3D12 debug layer. If Windows' optional "Graphics Tools" is older than
   D3D12 itself, `--snap` fails with `no GPU: DX12 D3D12CreateDevice: The parameter is incorrect` (a window falls back to the CPU renderer).
 - **`--realtime`** for anything with a thread (agent, watcher, pty): time is otherwise virtual and results are lost. Leave

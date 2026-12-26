@@ -15,9 +15,28 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+F, F3, Shift+F3 | Find, next, previous |
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
 | Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
+| Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
+| Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
-**Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
+**Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
-**Adding a provider:** open Settings (Ctrl+,), enter the provider's address and API key, and choose a model. Keys are stored in the Windows Credential Manager, never in a file.
+**Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Keys are stored in the Windows Credential Manager, never in a file. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. If you change a provider's address to another server, the saved key is removed.
+
+**What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. The agent's file tools cannot leave the open folder. A command you allow can: it runs with your rights, like one you type yourself.
+
+**Not in this version:** language servers, extensions, autocomplete, a debugger, a git panel, search across the project, replace, split editors, untitled files and Save As. macOS and Linux are untested.
+
+**Known limits:**
+
+- Files must be UTF-8 text of at most 5 MB.
+- In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
+- Follow mode shows nothing while the editor has the keyboard or the tab in front has unsaved changes.
+- A paste of several lines into WSL always asks first.
+- With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
+- Saving writes over the file in place. If that breaks off halfway, for example in a power cut, the file can be damaged.
+- In a very narrow window the review of a Ctrl+K edit is too narrow to read.
+- The chat is not kept when OpenIDE closes.
+- If the key store cannot be read, OpenIDE acts as if there was no key.
+- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until it is corrected and OpenIDE is started again.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.
