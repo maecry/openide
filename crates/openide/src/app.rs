@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -73,6 +73,8 @@ pub struct Ide {
     pub target: Option<PathBuf>,
     /// One message above the editor: a file that cannot be edited, or an error.
     pub notice: Option<String>,
+    /// What in `keybindings.json` does not count, below the notice.
+    pub key_problems: Option<String>,
     /// The last notice about files that could not be saved, and which those are.
     not_saved: Option<(String, Vec<PathBuf>)>,
     pub overlay: Overlay,
@@ -215,6 +217,7 @@ impl Ide {
             active: None,
             target: None,
             notice: cfg_error.clone(),
+            key_problems: None,
             not_saved: None,
             cfg_error,
             overlay: Overlay::None,
@@ -265,12 +268,7 @@ impl Ide {
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
     /// The last folder gets its last tabs back.
     pub fn open_start(&mut self, arg: Option<&Path>) {
-        self.open_start_arg(arg);
-        // Last, as opening takes the notice away.
         self.load_keys();
-    }
-
-    fn open_start_arg(&mut self, arg: Option<&Path>) {
         match arg {
             Some(path) if path.is_dir() => self.open_start_folder(path.to_owned()),
             Some(path) => match canonical_file(path) {
@@ -442,53 +440,62 @@ impl Ide {
     /// Takes in the settings file, which was saved as a text. While it cannot be read, the settings
     /// stay as they are and are not written over it.
     pub fn load_cfg(&mut self) {
-        match Config::load(&self.cfg_path) {
-            Ok(cfg) => {
-                let was = self.cfg_error.take();
-                self.notice.take_if(|n| Some(&*n) == was.as_ref());
-                self.take_cfg(cfg);
-            }
+        let read = Config::load(&self.cfg_path);
+        // What else the notice says, such as which file could not be saved, stays.
+        let was = self.cfg_error.take().unwrap_or_default();
+        let said = self.notice.take().unwrap_or_default();
+        let mut said = said
+            .strip_suffix(&was)
+            .unwrap_or(&said)
+            .trim_end()
+            .to_owned();
+        match read {
+            Ok(cfg) => self.take_cfg(cfg),
             Err(e) => {
-                self.cfg_error = Some(unreadable(&self.cfg_path, &e));
-                self.notice.clone_from(&self.cfg_error);
+                let why = unreadable(&self.cfg_path, &e);
+                if !said.is_empty() {
+                    said.push('\n');
+                }
+                said += &why;
+                self.cfg_error = Some(why);
             }
         }
+        self.notice = Some(said).filter(|said| !said.is_empty());
     }
 
     pub fn keys_path(&self) -> PathBuf {
         self.cfg_path.with_file_name("keybindings.json")
     }
 
-    /// Reads the user's keys again. What does not count is said beside what the notice says already.
+    /// Reads the user's keys again.
     pub fn load_keys(&mut self) {
-        const SAID: &str = "Problems in keybindings.json: ";
-        self.notice.take_if(|n| n.starts_with(SAID));
-        let (keys, problems) = match fs::read(self.keys_path()) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(json) => {
-                    let got = keymap::read(&json, &self.commands);
-                    (got.keys, got.problems)
-                }
-                Err(_) => (Vec::new(), vec!["The file is not UTF-8 text.".to_owned()]),
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
-            Err(e) => (Vec::new(), vec![format!("The file cannot be read: {e}.")]),
+        const MAX: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        let read = fs::File::open(self.keys_path())
+            .and_then(|file| file.take(MAX + 1).read_to_end(&mut bytes));
+        let wrong = |why: String| keymap::Loaded {
+            keys: Vec::new(),
+            problems: vec![why],
         };
-        self.commands.set_user_keys(keys);
-        if problems.is_empty() {
-            return;
-        }
-        let mut said = format!("{SAID}{}", problems.len());
-        for line in problems.iter().take(3) {
+        let got = match read {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => keymap::read("[]", &self.commands),
+            Err(e) => wrong(format!("The file cannot be read: {e}.")),
+            Ok(_) if bytes.len() as u64 > MAX => wrong("The file is larger than 1 MB.".into()),
+            Ok(_) => match str::from_utf8(&bytes) {
+                Ok(json) => keymap::read(json, &self.commands),
+                Err(_) => wrong("The file is not UTF-8 text.".into()),
+            },
+        };
+        self.commands.set_user_keys(got.keys);
+        let all = got.problems;
+        let mut said = format!("Problems in keybindings.json: {}", all.len());
+        for line in all.iter().take(3) {
             said += &format!("\n{line}");
         }
-        if let more @ 1.. = problems.len().saturating_sub(3) {
+        if let more @ 1.. = all.len().saturating_sub(3) {
             said += &format!("\nAnd {more} more.");
         }
-        self.notice = Some(match self.notice.take() {
-            Some(before) => format!("{before}\n{said}"),
-            None => said,
-        });
+        self.key_problems = (!all.is_empty()).then_some(said);
     }
 
     pub fn open_settings_file(&mut self) {
@@ -2400,7 +2407,7 @@ mod tests {
         fs::write(&path, text).unwrap();
         for arg in [None, Some(f.path("a.txt"))] {
             let mut ide = start(&f, arg.as_deref());
-            let notice = ide.notice.clone().unwrap();
+            let notice = ide.key_problems.clone().unwrap();
             assert!(
                 notice.contains("4") && notice.contains("Entry 1"),
                 "{notice}"
@@ -2410,10 +2417,21 @@ mod tests {
             ide.shut_down();
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
-        save_own(&mut f, "keybindings.json", text);
-        assert!(f.ide.notice.is_some());
+        // They take the place of the ones before, and leave the notice alone.
+        for _ in 0..2 {
+            save_own(&mut f, "keybindings.json", text);
+            f.ide.notice = Some("Could not save x: no.".into());
+            f.ide.load_keys();
+            assert_eq!(f.ide.key_problems.as_ref().unwrap().lines().count(), 5);
+            assert_eq!(f.ide.notice.as_deref(), Some("Could not save x: no."));
+        }
         save_own(&mut f, "keybindings.json", "[]");
-        assert_eq!(f.ide.notice, None);
+        assert_eq!(f.ide.key_problems, None);
+        fs::write(&path, format!("[]{}", " ".repeat(1024 * 1024))).unwrap();
+        f.ide.load_keys();
+        assert!(f.ide.key_problems.as_ref().unwrap().contains("1 MB"));
+        f.run("openide.keys.dismissProblems");
+        assert_eq!(f.ide.key_problems, None);
     }
 
     #[test]
@@ -2422,7 +2440,7 @@ mod tests {
         let good = r#"[{"key": "ctrl+s", "command": "workbench.action.closeWindow"}]"#;
         save_own(&mut f, "keybindings.json", good);
         save_own(&mut f, "keybindings.json", "[\n{\"key\": ]");
-        assert!(f.ide.notice.as_ref().unwrap().contains("Line 2"));
+        assert!(f.ide.key_problems.as_ref().unwrap().contains("Line 2"));
         assert_eq!(f.ide.commands.keys_for(SAVE), Some("mod+s"));
         assert_eq!(f.ide.commands.keys_for(CLOSE_WINDOW), Some("mod+shift+w"));
         let path = f.dir.path().join("cfg/keybindings.json");
@@ -2430,13 +2448,19 @@ mod tests {
         // No text at all, and no file.
         fs::write(&path, b"\xff\xfe[]").unwrap();
         f.ide.load_keys();
-        assert!(f.ide.notice.take().unwrap().contains("keybindings.json"));
+        assert!(
+            f.ide
+                .key_problems
+                .take()
+                .unwrap()
+                .contains("keybindings.json")
+        );
         fs::remove_file(&path).unwrap();
         f.ide.load_keys();
-        assert_eq!(f.ide.notice, None);
+        assert_eq!(f.ide.key_problems, None);
         fs::create_dir(&path).unwrap();
         f.ide.load_keys();
-        assert!(f.ide.notice.is_some());
+        assert!(f.ide.key_problems.is_some());
     }
 
     #[test]
@@ -2472,26 +2496,147 @@ mod tests {
         assert!(f.ide.cfg_error.is_none() && f.ide.cfg.dark == Some(true));
     }
 
-    /// As when it is changed in Settings: neither a key nor a permission goes to another server.
+    /// What the chat would send to the active provider: the key, or why nothing goes.
+    fn sent(f: &Fixture) -> Result<Option<String>, String> {
+        let active = f.ide.cfg.active.as_ref().unwrap();
+        let p = f.ide.cfg.provider(&active.provider).unwrap();
+        match crate::keys::refusal(p) {
+            Some(why) => Err(why),
+            None => Ok(crate::keys::get_key(p)),
+        }
+    }
+
+    /// A settings file with one provider of this name and server.
+    fn one(name: &str, url: &str) -> String {
+        serde_json::json!({
+            "providers": [{"name": name, "base_url": url}],
+            "active": {"provider": name, "model": "m"},
+        })
+        .to_string()
+    }
+
     #[test]
     fn another_server_in_the_saved_settings_ends_what_was_allowed() {
         let mut f = Fixture::new(&[]);
-        let text = |url: &str| {
-            serde_json::json!({
-                "providers": [{"name": "Moved by hand", "base_url": url}],
-                "active": {"provider": "Moved by hand", "model": "m"},
-            })
-            .to_string()
-        };
-        save_own(&mut f, "config.json", &text("https://a.example/v1"));
-        crate::keys::set_key("Moved by hand", "secret").unwrap();
+        let name = "Moved by hand";
+        save_own(&mut f, "config.json", &one(name, "https://a.example/v1"));
+        crate::keys::set_key(&f.ide.cfg.providers[0], "s3cret").unwrap();
+        let secret = Ok(Some("s3cret".to_owned()));
         f.ide.agent.forget_allows = false;
-        save_own(&mut f, "config.json", &text("https://a.example/v2"));
+        save_own(&mut f, "config.json", &one(name, "https://a.example/v2"));
         assert!(!f.ide.agent.forget_allows && f.ide.notice.is_none());
-        save_own(&mut f, "config.json", &text("https://b.example/v1"));
-        assert!(f.ide.agent.forget_allows && f.ide.notice.is_some());
-        let provider = f.ide.cfg.providers[0].clone();
-        poll_until(&mut f.ide, |_| crate::keys::get_key(&provider).is_none());
+        assert_eq!(sent(&f), secret);
+        // Another server, slips and an empty one. The key stays, for its own server only.
+        for other in [
+            "https://b.example/v1",
+            "https://a.exmaple/v1",
+            "a.example",
+            "https://",
+            "",
+        ] {
+            f.ide.agent.forget_allows = false;
+            save_own(&mut f, "config.json", &one(name, other));
+            assert!(f.ide.agent.forget_allows);
+            let why = sent(&f).unwrap_err();
+            let want =
+                "This provider's server changed. Confirm it in Settings to use the saved key.";
+            assert_eq!(why, want);
+            let of = crate::keys::key_server(name);
+            assert_eq!(of.as_deref(), Some("https://a.example"), "{other}");
+            // The same after a restart.
+            f.ide = start(&f, None);
+            assert!(sent(&f).is_err());
+            save_own(&mut f, "config.json", &one(name, "https://a.example/v1"));
+            assert_eq!(sent(&f), secret);
+        }
+        assert!(
+            !fs::read_to_string(&f.ide.cfg_path)
+                .unwrap()
+                .contains("s3cret")
+        );
+        assert!(f.ide.notice.is_none());
+    }
+
+    #[test]
+    fn a_provider_removed_and_added_again_by_hand_does_not_get_the_key() {
+        let mut f = Fixture::new(&[]);
+        save_own(&mut f, "config.json", &one("again", "https://a.example"));
+        crate::keys::set_key(&f.ide.cfg.providers[0], "s3cret").unwrap();
+        for between in ["{}".to_owned(), one("renamed", "https://b.example")] {
+            save_own(&mut f, "config.json", &between);
+            save_own(&mut f, "config.json", &one("again", "https://b.example"));
+            assert!(sent(&f).is_err());
+            // A field of ours in the file changes nothing.
+            let forged = one("again", "https://b.example").replace(
+                "\"base_url\"",
+                "\"key_server\": \"https://b.example\", \"base_url\"",
+            );
+            save_own(&mut f, "config.json", &forged);
+            assert!(sent(&f).is_err());
+        }
+        save_own(&mut f, "config.json", &one("again", "https://a.example"));
+        assert_eq!(sent(&f), Ok(Some("s3cret".to_owned())));
+    }
+
+    #[test]
+    fn a_settings_file_read_again_keeps_what_the_notice_says() {
+        let mut f = Fixture::new(&[]);
+        let path = f.ide.cfg_path.clone();
+        let other = "Could not save x: no.";
+        f.ide.notice = Some(other.into());
+        for _ in 0..2 {
+            fs::write(&path, "{").unwrap();
+            f.ide.load_cfg();
+            let why = f.ide.cfg_error.clone().unwrap();
+            assert_eq!(f.ide.notice, Some(format!("{other}\n{why}")));
+        }
+        fs::write(&path, "{}").unwrap();
+        f.ide.load_cfg();
+        assert_eq!(f.ide.notice.as_deref(), Some(other));
+    }
+
+    #[test]
+    fn a_users_key_does_nothing_over_a_question_or_the_settings() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let bound = r#"[{"key": "f9", "command": "workbench.action.files.revert"}]"#;
+        fs::write(f.ide.keys_path(), bound).unwrap();
+        f.ide.load_keys();
+        let press = |f: &mut Fixture| {
+            let ev = KeyEvent {
+                key: rune::Key::Function(9),
+                mods: rune::Mods::NONE,
+            };
+            on_key(&mut f.ide, &ev, &mut Tx::default())
+        };
+        f.ide.close_tab(0);
+        assert!(f.asks() && !press(&mut f));
+        f.answer("openide.confirm.cancel");
+        f.run("workbench.action.openSettings");
+        assert!(!press(&mut f) && f.ide.docs[0].dirty());
+        f.run("openide.settings.close");
+        assert!(press(&mut f) && !f.ide.docs[0].dirty());
+    }
+
+    #[test]
+    fn leaving_a_half_typed_address_changes_nothing() {
+        let mut f = Fixture::new(&[]);
+        let text = r#"{"providers": [{"name": "half typed", "base_url": "https://a.example/v1"}], "editor": {"auto_save": "on_focus_change"}}"#;
+        save_own(&mut f, "config.json", text);
+        crate::keys::set_key(&f.ide.cfg.providers[0], "secret").unwrap();
+        let i = f.ide.active.unwrap();
+        f.ide.docs[i]
+            .text
+            .replace_text(text.replace("https://a.example/v1", ""));
+        f.ide.docs[i].edited = Some(Instant::now());
+        on_focus(&mut f.ide, false, &mut Tx::default());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let p = f.ide.cfg.providers[0].clone();
+        assert!(crate::keys::get_key(&p).is_some());
+        assert_eq!(p.base_url, "https://a.example/v1");
+        assert!(f.ide.docs[i].dirty());
+        assert_eq!(fs::read_to_string(&f.ide.cfg_path).unwrap(), text);
     }
 
     /// Through the window, with the keyboard in each of its parts.

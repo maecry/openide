@@ -63,9 +63,23 @@ pub struct Command {
 #[derive(Default)]
 pub struct Commands {
     list: Vec<Command>,
-    keys: Vec<(&'static str, &'static str)>,
+    keys: Vec<Bound>,
     /// The user's, from `keybindings.json`. They come before `keys`.
-    user: Vec<(String, &'static str)>,
+    user: Vec<Bound>,
+}
+
+struct Bound {
+    keys: String,
+    chord: Chord,
+    id: &'static str,
+}
+
+impl Bound {
+    /// `None` if Rune cannot read the keys.
+    fn new(keys: String, id: &'static str) -> Option<Bound> {
+        let chord = Chord::parse(&keys).ok()?;
+        Some(Bound { keys, chord, id })
+    }
 }
 
 impl Commands {
@@ -154,6 +168,9 @@ impl Commands {
         );
         add("notifications.clearAll", "Dismiss Notice", |s| {
             s.notice = None
+        });
+        add("openide.keys.dismissProblems", "", |s| {
+            s.key_problems = None
         });
         add("workbench.action.quickOpen", "Go to File", Ide::quick_open);
         add("workbench.action.showCommands", "Show All Commands", |s| {
@@ -254,6 +271,7 @@ impl Commands {
         add("openide.provider.cancelAdd", "", Ide::cancel_add);
         add("openide.provider.remove", "", Ide::remove_provider);
         add("openide.provider.saveKey", "", Ide::save_key);
+        add("openide.provider.confirmServer", "", Ide::confirm_server);
         add("openide.provider.deleteKey", "", Ide::forget_key);
         add("openide.provider.fetchModels", "", Ide::fetch_models);
         add("openide.provider.test", "", Ide::test_provider);
@@ -347,12 +365,11 @@ impl Commands {
     /// `keys` as `rune::Chord` reads them: "mod+shift+p", where `mod` is Ctrl, or Cmd on a Mac.
     /// Panics if they are bound already to a command that applies in one of the same places.
     pub fn bind(&mut self, keys: &'static str, id: &'static str) {
-        let taken = self
-            .keys
-            .iter()
-            .any(|&(k, other)| k == keys && clash(id, other));
+        let bound = Bound::new(keys.to_owned(), id).expect("the app's own keys can be read");
+        let same = |b: &Bound| b.chord.same_keys(&bound.chord, KeyPlatform::current());
+        let taken = self.keys.iter().any(|b| same(b) && clash(id, b.id));
         assert!(!taken, "{keys} bound twice");
-        self.keys.push((keys, id));
+        self.keys.push(bound);
     }
 
     /// Runs a command's state change. Views and key handlers call `app::run_command`, which also
@@ -373,16 +390,15 @@ impl Commands {
 
     #[cfg(test)]
     pub fn for_keys(&self, keys: &str) -> Option<&'static str> {
-        self.keys
-            .iter()
-            .find(|(k, _)| *k == keys)
-            .map(|(_, id)| *id)
+        self.keys.iter().find(|b| b.keys == keys).map(|b| b.id)
     }
 
     /// Takes the place of the user's keys before. Whatever may not have one is left out.
-    pub fn set_user_keys(&mut self, mut keys: Vec<(String, &'static str)>) {
-        keys.retain(|(_, id)| self.bindable(id).is_some());
-        self.user = keys;
+    pub fn set_user_keys(&mut self, keys: Vec<(String, &'static str)>) {
+        let may = keys
+            .into_iter()
+            .filter(|(_, id)| self.bindable(id).is_some());
+        self.user = may.filter_map(|(keys, id)| Bound::new(keys, id)).collect();
     }
 
     /// The registered id, if the user may bind a key to it: a command with a title. The others
@@ -397,27 +413,18 @@ impl Commands {
     /// A key that runs the command, the user's before the default; `chord_label` makes it readable.
     /// `None` also if the user's keys have taken the default one everywhere.
     pub fn keys_for(&self, id: &str) -> Option<&str> {
-        let users = (self.bindable(id)).and_then(|id| self.user.iter().find(|(_, x)| *x == id));
-        let mut defaults = self.keys.iter().filter(|(_, x)| *x == id);
-        (users.map(|(k, _)| k.as_str())).or_else(|| {
-            defaults
-                .find(|(k, id)| !self.hidden(k, id))
-                .map(|(k, _)| *k)
-        })
+        let bindable = self.bindable(id).is_some();
+        let mut users = self.user.iter().filter(|b| bindable && b.id == id);
+        let mut defaults = self.keys.iter().filter(|b| b.id == id);
+        (users.next().or_else(|| defaults.find(|b| !self.hidden(b)))).map(|b| b.keys.as_str())
     }
 
     /// Whether the user's keys take this default one in every place where its command applies.
-    fn hidden(&self, keys: &str, id: &str) -> bool {
-        let Ok(chord) = Chord::parse(keys) else {
-            return false;
-        };
-        let same =
-            |k: &str| Chord::parse(k).is_ok_and(|c| c.same_keys(&chord, KeyPlatform::current()));
-        let taken: Vec<_> = self.user.iter().filter(|(k, _)| same(k)).collect();
-        PLACES
-            .iter()
-            .filter(|&&p| applies(id, p))
-            .all(|&p| taken.iter().any(|(_, other)| applies(other, p)))
+    fn hidden(&self, default: &Bound) -> bool {
+        let same = |b: &&Bound| b.chord.same_keys(&default.chord, KeyPlatform::current());
+        let taken: Vec<_> = self.user.iter().filter(same).collect();
+        let mut places = PLACES.iter().filter(|&&p| applies(default.id, p));
+        places.all(|&p| taken.iter().any(|b| applies(b.id, p)))
     }
 
     /// The command that this key runs in `place`: the user's keys first, then the defaults.
@@ -426,28 +433,23 @@ impl Commands {
         if ev.mods.ctrl && ev.mods.alt && matches!(&ev.key, Key::Text(t) if t != " ") {
             return None;
         }
-        let hit = |keys: &str, id: &str| {
-            applies(id, place) && Chord::parse(keys).is_ok_and(|c| c.matches_tx(ev, tx))
-        };
+        let hit = |b: &&Bound| applies(b.id, place) && b.chord.matches_tx(ev, tx);
         // Both lists hold no approval; this is for the day when one gets in.
-        let users = self.user.iter().filter(|(k, id)| hit(k, id));
-        let mut users = users.filter_map(|(_, id)| self.bindable(id));
-        let mut defaults = self
-            .keys
-            .iter()
-            .filter(|(k, id)| !approves(id) && hit(k, id));
-        users.next().or_else(|| defaults.next().map(|(_, id)| *id))
+        let mut users = (self.user.iter().filter(hit)).filter_map(|b| self.bindable(b.id));
+        let mut defaults = self.keys.iter().filter(|b| !approves(b.id) && hit(b));
+        users.next().or_else(|| defaults.next().map(|b| b.id))
     }
 
     #[cfg(test)]
-    pub fn user_keys(&self) -> &[(String, &'static str)] {
-        &self.user
+    pub fn has_user_keys(&self) -> bool {
+        !self.user.is_empty()
     }
 
     /// Past every check, as a mistake elsewhere might.
     #[cfg(test)]
     pub fn force_user_key(&mut self, keys: &str, id: &'static str) {
-        self.user.insert(0, (keys.to_owned(), id));
+        let bound = Bound::new(keys.to_owned(), id).unwrap();
+        self.user.insert(0, bound);
     }
 
     /// The command's title, for a button's label. Empty if the id is unknown.
@@ -524,10 +526,9 @@ mod tests {
     }
 
     #[test]
-    fn default_bindings_parse_and_name_a_command() {
+    fn default_bindings_name_a_command() {
         let commands = Commands::default_set();
-        for (keys, id) in &commands.keys {
-            assert!(Chord::parse(keys).is_ok(), "{keys}");
+        for Bound { id, .. } in &commands.keys {
             assert!(commands.all().iter().any(|c| c.id == *id), "{id}");
         }
     }

@@ -17,9 +17,10 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
+use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, run_command};
 use crate::editor_page::{self, Numbers};
-use crate::keys;
+use crate::keys::{self, server};
 
 const CUSTOM: &str = "Custom";
 
@@ -55,6 +56,8 @@ pub struct Settings {
     env_error: Option<String>,
     /// By provider name. Absent until the credential store has answered.
     has_key: HashMap<String, bool>,
+    /// The server each stored key is for, "" if that is not known.
+    key_server: HashMap<String, String>,
     /// The last fetch or test, and the provider it was for.
     status: Option<(String, Status)>,
     /// Stops that request, whose answer is then dropped.
@@ -70,8 +73,9 @@ enum Status {
 }
 
 enum Event {
-    /// Whether the named provider has a stored key now, or a message on what did not work.
-    Key(String, Result<bool, String>),
+    /// Whether the named provider has a stored key now, or a message on what did not work, and the
+    /// server that its key is for.
+    Key(String, Result<bool, String>, Option<String>),
     /// The request to the named provider with this `cancel` flag ended.
     Answer(String, Arc<AtomicBool>, Result<Answer, String>),
 }
@@ -99,6 +103,7 @@ impl Settings {
             error: None,
             env_error: None,
             has_key: HashMap::new(),
+            key_server: HashMap::new(),
             status: None,
             cancel: Arc::default(),
             jobs: keys::queue(),
@@ -164,13 +169,9 @@ impl Ide {
         let Some(p) = p else { return };
         s.url = TextEdit::new(p.base_url);
         s.key_env = TextEdit::new(p.key_env.unwrap_or_default());
+        // One that could not be deleted shows too, so that it can be tried again.
         self.key_job(p.name, |name| {
-            let stored = Provider {
-                name: name.to_owned(),
-                ..Provider::default()
-            };
-            // One that could not be deleted shows too, so that it can be tried again.
-            Ok(keys::get_key(&stored).is_some() || keys::refusal(&stored).is_some())
+            Ok(keys::key_server(name).is_some() || keys::is_stuck(name))
         });
     }
 
@@ -290,7 +291,8 @@ impl Ide {
         }
         if new != old {
             self.stop_request(&old.name);
-            let moved = server(&old.base_url) != server(&new.base_url);
+            let at = server(&new.base_url);
+            let moved = server(&old.base_url) != at;
             self.cfg.providers[i] = new;
             let saved = self.save_cfg();
             if moved && !saved {
@@ -300,16 +302,43 @@ impl Ide {
                 self.settings.error.clone_from(&self.notice);
             } else if moved {
                 self.agent.forget_allows = true;
-                if self.settings.has_key.get(&old.name) == Some(&true) {
+                // The address may have been changed in the file, and this gives the key its own back.
+                let back = self.settings.key_server.get(&old.name) == Some(&at);
+                if self.settings.has_key.get(&old.name) == Some(&true) && !back {
                     self.notice = Some(format!(
                         "The saved key for {} was for the old server, so it was removed. Paste the \
                          key for the new one.",
                         old.name
                     ));
                 }
-                self.delete_key_of(old.name);
+                self.key_job(old.name, move |name| {
+                    match keys::key_server(name) == Some(at) && !keys::is_stuck(name) {
+                        true => Ok(true),
+                        false => delete_key(name),
+                    }
+                });
             }
         }
+    }
+
+    /// For the button beside the address that is shown: the stored key may go to that server.
+    pub fn confirm_server(&mut self) {
+        let shown = self.selected().cloned();
+        self.commit_fields();
+        // An address typed just now is another one than was asked about.
+        let Some(p) = self.selected().filter(|p| Some(*p) == shown.as_ref()) else {
+            return;
+        };
+        let p = p.clone();
+        if let Err(e) = check_url(&p.base_url) {
+            self.settings.error = Some(e);
+            return;
+        }
+        self.key_job(p.name.clone(), move |name| {
+            keys::confirm(&p)
+                .map(|()| keys::key_server(name).is_some())
+                .map_err(|e| format!("The server for {name} was not confirmed: {e}"))
+        });
     }
 
     /// Saves what is typed before the fields go. What is refused is said in the notice, as the
@@ -329,8 +358,9 @@ impl Ide {
         s.error.clone().or_else(|| s.env_error.clone())
     }
 
-    /// Takes settings that were edited as a text. As with the fields here, neither a key nor what
-    /// was allowed for the session goes on to another server.
+    /// Takes settings that were edited as a text. What was allowed for the session does not go on to
+    /// another server, and `keys` holds back a stored key. No key is deleted here: a slip in a text
+    /// must not cost one.
     pub fn take_cfg(&mut self, mut cfg: Config) {
         let asked = |c: &Config| {
             let active = c.active.clone()?;
@@ -338,27 +368,11 @@ impl Ide {
             Some((active, at))
         };
         self.agent.forget_allows |= asked(&self.cfg) != asked(&cfg);
-        let moved = |p: &&Provider| {
-            let new = cfg.provider(&p.name);
-            new.is_some_and(|new| server(&new.base_url) != server(&p.base_url))
-        };
-        let moved: Vec<_> = (self.cfg.providers.iter().filter(moved))
-            .map(|p| p.name.clone())
-            .collect();
         // Only a closed window has a list, which is of files that opened well.
         cfg.open_files.clear();
         cfg.active_file = None;
         self.cfg = cfg;
         self.following.set_wrap(self.cfg.editor.word_wrap);
-        if !moved.is_empty() {
-            self.notice = Some(format!(
-                "Another server for {}. A key saved for the old one was removed.",
-                moved.join(", ")
-            ));
-        }
-        for name in moved {
-            self.delete_key_of(name);
-        }
     }
 
     /// Drops the request to this provider, if one is out, and what the last one said.
@@ -373,20 +387,24 @@ impl Ide {
     /// While the URL is refused the key is dropped: it was meant for a server other than the saved one.
     pub fn save_key(&mut self) {
         self.commit_fields();
-        let Some(name) = self.selected().map(|p| p.name.clone()) else {
+        let Some(p) = self.selected().cloned() else {
             return;
         };
         let key = self.settings.key.take_secret();
         if key.expose_secret(|k| k.trim().is_empty()) {
             return;
         }
+        // One from the settings file was not checked as it was typed.
+        if let Err(e) = check_url(&p.base_url) {
+            self.settings.error = Some(e);
+        }
         if self.settings.error.is_some() {
             self.notice = Some(KEY_DROPPED.into());
             return;
         }
         self.notice.take_if(|n| n == KEY_DROPPED);
-        self.key_job(name, move |name| {
-            key.expose_secret(|k| keys::set_key(name, k))
+        self.key_job(p.name.clone(), move |name| {
+            key.expose_secret(|k| keys::set_key(&p, k))
                 .map(|()| true)
                 .map_err(|e| format!("The key for {name} was not saved: {e}"))
         });
@@ -399,14 +417,7 @@ impl Ide {
     }
 
     fn delete_key_of(&self, provider: String) {
-        self.key_job(provider, |name| {
-            keys::delete_key(name).map(|()| false).map_err(|e| {
-                format!(
-                    "An old key is still stored for {name}, it could not be deleted: {e}. Nothing is \
-                     sent with it. Save the right key, or try to delete it again."
-                )
-            })
-        });
+        self.key_job(provider, delete_key);
     }
 
     /// Runs `job` for a provider on the key thread; it tells whether there is a stored key now.
@@ -418,7 +429,8 @@ impl Ide {
         let (events, wake) = (self.settings.events.0.clone(), self.wake_handle());
         let job = Box::new(move || {
             let result = job(&provider);
-            if events.send(Event::Key(provider, result)).is_ok() {
+            let server = keys::key_server(&provider);
+            if events.send(Event::Key(provider, result, server)).is_ok() {
                 wake();
             }
         });
@@ -510,10 +522,17 @@ impl Ide {
         while let Ok(event) = self.settings.events.1.try_recv() {
             hit = true;
             match event {
-                Event::Key(name, Ok(has)) => {
-                    self.settings.has_key.insert(name, has);
+                Event::Key(name, result, server) => {
+                    let s = &mut self.settings;
+                    match server {
+                        Some(server) => s.key_server.insert(name.clone(), server),
+                        None => s.key_server.remove(&name),
+                    };
+                    match result {
+                        Ok(has) => _ = s.has_key.insert(name, has),
+                        Err(e) => self.notice = Some(e),
+                    }
                 }
-                Event::Key(_, Err(e)) => self.notice = Some(e),
                 Event::Answer(name, cancel, result) if !cancel.load(Ordering::Relaxed) => {
                     self.take_answer(name, result);
                 }
@@ -600,6 +619,16 @@ impl Ide {
             active.model.clone(),
         ))
     }
+}
+
+/// `keys::delete_key`, as a job.
+fn delete_key(name: &str) -> Result<bool, String> {
+    keys::delete_key(name).map(|()| false).map_err(|e| {
+        format!(
+            "An old key is still stored for {name}, it could not be deleted: {e}. Nothing is sent \
+             with it. Save the right key, or try to delete it again."
+        )
+    })
 }
 
 /// Reads the key at the first request and then keeps it: the provider may get another server and
@@ -712,13 +741,6 @@ fn check_url(url: &str) -> Result<(), String> {
         }
         Some(_) => Ok(()),
     }
-}
-
-/// The part of a base URL that says who gets the key: scheme, host and port.
-fn server(url: &str) -> String {
-    let host = url.find("://").map_or(0, |i| i + 3);
-    let end = url[host..].find('/').map_or(url.len(), |i| host + i);
-    url[..end].to_ascii_lowercase()
 }
 
 fn clean_base_url(url: &str) -> String {
@@ -1044,10 +1066,47 @@ fn details(s: &Ide, p: &Provider, pane: El, k: &Kit) -> El {
         ));
     pane.child(head)
         .child(url_field(s, k))
+        .children(held_back(s, p, k))
         .child(key_field(s, p, k))
         .child(env_field(s, k))
         .child(requests(s, p, k))
         .child(model_list(s, p, k))
+}
+
+/// The question whether the stored key is for the server of this provider, if that is not known.
+fn held_back(s: &Ide, p: &Provider, k: &Kit) -> Option<El> {
+    let of = s.settings.key_server.get(&p.name)?;
+    let now = server(&p.base_url);
+    if *of == now {
+        return None;
+    }
+    let of = match of.as_str() {
+        "" => "an unknown server (an earlier OpenIDE did not note it)".to_owned(),
+        of => of.to_owned(),
+    };
+    let why = format!(
+        "The saved key is for {}. This provider now has {}. That key is not sent \
+         until you confirm the server.",
+        of,
+        visible(&now)
+    );
+    let ask = Callout::warning().title(why).wrap_anywhere().build(k);
+    let button = action(
+        "Use the Saved Key for This Server",
+        "settings/confirm-server",
+        "openide.provider.confirmServer",
+        ButtonVariant::Neutral,
+        k,
+    );
+    let ask = ask.key("settings/held-back");
+    Some(
+        col()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(ask)
+            .child(button),
+    )
 }
 
 fn key_field(s: &Ide, p: &Provider, k: &Kit) -> El {
@@ -1635,7 +1694,7 @@ mod tests {
         let mut cfg = two();
         cfg.providers[0].name = "refused".into();
         let p = cfg.providers[0].clone();
-        keys::set_key(&p.name, "for a").unwrap();
+        keys::set_key(&p, "for a").unwrap();
         let mut rt = screen(dir.path(), &cfg);
         for close in [false, true] {
             click(&mut rt, "settings/url");
@@ -1693,7 +1752,7 @@ mod tests {
         let mut cfg = two();
         cfg.providers[0].name = "moves".into();
         let p = cfg.providers[0].clone();
-        keys::set_key(&p.name, "for a").unwrap();
+        keys::set_key(&p, "for a").unwrap();
         let mut ide = ide(dir.path(), &cfg);
         run(&mut ide, "workbench.action.openSettings");
         drain_keys(&mut ide);
@@ -1707,7 +1766,7 @@ mod tests {
         }
         let mut key = Some("for a");
         for other in ["https://b/v1", "http://b/v1", "http://b:81/v1"] {
-            keys::set_key(&p.name, key.unwrap()).unwrap();
+            keys::set_key(&ide.cfg.providers[0], key.unwrap()).unwrap();
             ide.settings.has_key.insert(p.name.clone(), true);
             ide.settings.url = TextEdit::new(other);
             ide.commit_fields();
@@ -1715,7 +1774,7 @@ mod tests {
             assert!(notice.contains("removed"), "{notice}");
             assert!(!notice.contains(key.unwrap()));
             drain_keys(&mut ide);
-            assert_eq!(keys::get_key(&p), None, "{other}");
+            assert_eq!(keys::key_server(&p.name), None, "{other}");
             assert!(!ide.settings.has_key[&p.name]);
             key = Some("again");
         }
@@ -1725,7 +1784,77 @@ mod tests {
         run(&mut ide, "openide.provider.saveKey");
         drain_keys(&mut ide);
         assert_eq!(ide.notice, None);
-        assert_eq!(keys::get_key(&p).as_deref(), Some("for c"));
+        let c = &ide.cfg.providers[0];
+        assert_eq!(keys::get_key(c).as_deref(), Some("for c"));
+    }
+
+    #[test]
+    fn a_key_held_back_is_released_by_the_button_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "held back".into();
+        cfg.providers[0].base_url = "https://old.example/v1".into();
+        let old = cfg.providers[0].clone();
+        keys::set_key(&old, "s3cret").unwrap();
+        // As changed in the file.
+        cfg.providers[0].base_url = "https://new.example/v1".into();
+        let new = cfg.providers[0].clone();
+        let mut rt = screen(dir.path(), &cfg);
+        rt.update(|s, _| drain_keys(s));
+        rt.frame(0.1);
+        assert!(rt.find("settings/confirm-server").is_some());
+        let page = shown(&rt);
+        assert!(page.contains("https://old.example") && page.contains("https://new.example"));
+        assert!(!page.contains("s3cret"));
+        // Looking, and Enter in the field, are no answer. Nothing is sent.
+        click(&mut rt, "settings/url");
+        press(&mut rt, rune::Key::Enter);
+        click(&mut rt, "settings/test");
+        rt.update(|s, _| run(s, "openide.provider.fetchModels"));
+        rt.update(|s, _| drain_keys(s));
+        assert!(matches!(
+            &rt.state.settings.status,
+            Some((_, Status::Failed(why))) if why.contains("server changed")
+        ));
+        let agent = KeyedLlm::new(new.clone(), rt.state.settings.jobs.clone());
+        assert!(
+            matches!(agent.http(), Err(LlmError::Other(why)) if why.contains("server changed"))
+        );
+
+        rt.frame(0.1);
+        click(&mut rt, "settings/confirm-server");
+        rt.update(|s, _| drain_keys(s));
+        rt.frame(0.1);
+        assert_eq!(keys::get_key(&new).as_deref(), Some("s3cret"));
+        assert!(rt.find("settings/confirm-server").is_none());
+        assert!(!shown(&rt).contains("s3cret") && rt.state.notice.is_none());
+        let file = fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(!file.contains("s3cret"));
+        keys::delete_key(&old.name).unwrap();
+    }
+
+    #[test]
+    fn a_held_back_key_and_an_address_that_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "typed back".into();
+        let old = cfg.providers[0].clone();
+        let confirm = "openide.provider.confirmServer";
+        for (now, typed) in [("https://slip/v1", "https://a/v1"), ("", "")] {
+            keys::set_key(&old, "for a").unwrap();
+            cfg.providers[0].base_url = now.into();
+            let mut ide = ide(dir.path(), &cfg);
+            run(&mut ide, "workbench.action.openSettings");
+            drain_keys(&mut ide);
+            // The button is about the address that was shown, and that must be one.
+            ide.settings.url = TextEdit::new(typed);
+            run(&mut ide, confirm);
+            drain_keys(&mut ide);
+            assert_eq!(keys::key_server(&old.name).as_deref(), Some("https://a"));
+            assert_eq!(ide.settings.error.is_some(), now.is_empty());
+            assert_eq!(ide.notice, None);
+        }
+        keys::delete_key(&old.name).unwrap();
     }
 
     #[test]
@@ -1734,7 +1863,7 @@ mod tests {
         let mut cfg = two();
         cfg.providers[0].name = "unsaved".into();
         let p = cfg.providers[0].clone();
-        keys::set_key(&p.name, "for a").unwrap();
+        keys::set_key(&p, "for a").unwrap();
         let mut ide = ide(dir.path(), &cfg);
         run(&mut ide, "workbench.action.openSettings");
         drain_keys(&mut ide);
@@ -1763,7 +1892,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = two();
         cfg.providers[0].name = "stays".into();
-        keys::set_key("stays", "for a").unwrap();
+        keys::set_key(&cfg.providers[0], "for a").unwrap();
         let mut ide = ide(dir.path(), &cfg);
         run(&mut ide, "workbench.action.openSettings");
         drain_keys(&mut ide);
@@ -1804,7 +1933,7 @@ mod tests {
         let mut cfg = two();
         cfg.providers[0].name = "waits".into();
         let p = cfg.providers[0].clone();
-        keys::set_key(&p.name, "old").unwrap();
+        keys::set_key(&p, "old").unwrap();
         let mut ide = ide(dir.path(), &cfg);
         run(&mut ide, "workbench.action.openSettings");
         // The store is slow.
@@ -1858,18 +1987,22 @@ mod tests {
     #[test]
     fn a_client_keeps_the_key_it_began_with() {
         let p = provider("frozen", "https://a/v1", &[]);
-        keys::set_key(&p.name, "for a").unwrap();
+        keys::set_key(&p, "for a").unwrap();
         let llm = KeyedLlm::new(p.clone(), keys::queue());
         assert_eq!(llm.http().unwrap().key.as_deref(), Some("for a"));
         // The user moves the provider to another host, with that host's key.
-        keys::set_key(&p.name, "for b").unwrap();
+        keys::set_key(&p, "for b").unwrap();
         assert_eq!(llm.http().unwrap().key.as_deref(), Some("for a"));
         assert_eq!(llm.http().unwrap().base_url, "https://a/v1");
     }
 
     #[test]
     fn a_new_provider_does_not_inherit_a_key() {
-        keys::set_key("Mistral", "left over").unwrap();
+        keys::set_key(
+            &provider("Mistral", "https://old.host/v1", &[]),
+            "left over",
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut ide = ide(dir.path(), &Config::default());
         run(&mut ide, "workbench.action.openSettings");
@@ -1883,7 +2016,7 @@ mod tests {
 
     #[test]
     fn no_provider_is_added_and_no_key_deleted_while_the_settings_are_unread() {
-        keys::set_key("unread", "stored").unwrap();
+        keys::set_key(&provider("unread", "", &[]), "stored").unwrap();
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("config.json"), "{").unwrap();
         let mut ide = Ide::new(dir.path().join("config.json"));

@@ -35,7 +35,16 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         pane = pane.child(tabs(s, strip_width, k));
     }
     if let Some(notice) = &s.notice {
-        pane = pane.child(notice_bar(notice, k));
+        pane = pane.child(notice_bar(
+            notice,
+            "editor/notice",
+            "notifications.clearAll",
+            k,
+        ));
+    }
+    if let Some(said) = &s.key_problems {
+        let id = "openide.keys.dismissProblems";
+        pane = pane.child(notice_bar(said, "editor/key-problems", id, k));
     }
     let mut marks = Vec::new();
     if let Some((bar, found)) = find::view(s, strip_width, k) {
@@ -179,9 +188,9 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .child(strip)
 }
 
-fn notice_bar(notice: &str, k: &Kit) -> El {
+fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
     row()
-        .key("editor/notice")
+        .key(key.to_owned())
         .w_full()
         .px(12.0)
         .py(6.0)
@@ -200,8 +209,8 @@ fn notice_bar(notice: &str, k: &Kit) -> El {
             IconButton::new(&icons::XMARK_SMALL)
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Dismiss")
-                .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "notifications.clearAll", tx))
+                .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, dismiss, tx))
                 .build(k)
-                .key("editor/notice-close"),
+                .key(format!("{key}-close")),
         )
 }

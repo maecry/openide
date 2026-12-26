@@ -22,7 +22,7 @@ pub fn read(json: &str, commands: &Commands) -> Loaded {
     let (mut keys, mut problems) = (Vec::new(), Vec::new());
     // Some editors on Windows put a byte order mark in front.
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
-    let entries: Vec<Value> = serde_json::from_str(json).unwrap_or_else(|e| {
+    let entries: Vec<Value> = serde_json::from_slice(&without_comments(json)).unwrap_or_else(|e| {
         problems.push(format!(
             "Line {}, column {}: this is not a list of key bindings in JSON. The default keys count.",
             e.line(),
@@ -49,6 +49,46 @@ pub fn read(json: &str, commands: &Commands) -> Loaded {
     Loaded { keys, problems }
 }
 
+/// The text with blanks for comments and for a comma after the last item, which VS Code allows in its
+/// own file. All else stays in its line and column.
+fn without_comments(json: &str) -> Vec<u8> {
+    let mut out = json.as_bytes().to_vec();
+    // The last comma, while nothing has come after it.
+    let (mut i, mut comma) = (0, None);
+    while i < out.len() {
+        let comment = match &json.as_bytes()[i..] {
+            [b'/', b'/', ..] => json[i..].find('\n').unwrap_or(json.len() - i),
+            // One without an end stays, and is an error.
+            [b'/', b'*', ..] => json[i + 2..].find("*/").map_or(0, |n| n + 4),
+            _ => 0,
+        };
+        if comment > 0 {
+            let blank = out[i..i + comment].iter_mut().filter(|b| **b != b'\n');
+            blank.for_each(|b| *b = b' ');
+            i += comment;
+            continue;
+        }
+        match out[i] {
+            b',' => comma = Some(i),
+            b if b.is_ascii_whitespace() => {}
+            b => {
+                if let (b']' | b'}', Some(at)) = (b, comma) {
+                    out[at] = b' ';
+                }
+                comma = None;
+                if b == b'"' {
+                    i += 1;
+                    while i < out.len() && out[i] != b'"' {
+                        i += if out[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn binding<'a>(
     entry: &'a Value,
     commands: &Commands,
@@ -59,8 +99,11 @@ fn binding<'a>(
         return Err("it needs a \"key\" and a \"command\", both text".into());
     };
     // VS Code's condition. Without it the key would work in more places than was asked for.
-    if entry.get("when").is_some() {
-        return Err("\"when\" is not supported".into());
+    // And `args`, without which the command would do something else.
+    for field in ["when", "args"] {
+        if entry.get(field).is_some() {
+            return Err(format!("\"{field}\" is not supported"));
+        }
     }
     let chord = Chord::parse(key)
         .map_err(|_| format!("{} is not one key with its modifiers", shown(key)))?;
@@ -161,11 +204,12 @@ mod tests {
     fn a_bad_entry_does_not_spoil_the_others() {
         let json = r#"[1, null, "f9", [], {}, {"key": 5, "command": "x"}, {"key": "f9"},
             {"key": "f8", "command": "workbench.action.files.save", "when": "never"},
+            {"key": "f8", "command": "workbench.action.files.save", "args": {}},
             {"key": "f7", "command": "workbench.action.files.save"}]"#;
         let got = load(json);
         assert_eq!(got.keys, [("f7".to_owned(), SAVE)]);
-        assert_eq!(got.problems.len(), 8);
-        assert!(got.problems[7].contains("Entry 8"), "{:?}", got.problems);
+        assert_eq!(got.problems.len(), 9);
+        assert!(got.problems[8].contains("Entry 9"), "{:?}", got.problems);
     }
 
     #[test]
@@ -187,7 +231,11 @@ mod tests {
             "",
             "{}",
             "null",
-            "[\n{\"key\": \"f9\",}]",
+            "[1,,]",
+            "[] /* x",
+            "/",
+            "[\"a",
+            r#"["\"#,
             &"[".repeat(9999),
         ] {
             let got = load(json);
@@ -195,7 +243,20 @@ mod tests {
             assert_eq!(got.problems.len(), 1);
             assert!(got.problems[0].starts_with("Line "), "{:?}", got.problems);
         }
-        assert!(load("[\n{\"key\": \"f9\",}]").problems[0].starts_with("Line 2,"));
+        assert!(load("[ // \u{e9}\n{\"key\": }]").problems[0].starts_with("Line 2,"));
+    }
+
+    #[test]
+    fn comments_and_a_last_comma_are_allowed() {
+        let json = r#"// Place your key bindings in this file, "é"
+            [ /* one, ] */ {"key": "ctrl+/", /*"*/ "command": "workbench.action.files.save", }, // [
+              {"key": "f9", "command": "a//b /* c */ \" // ,]"}
+              , /**/ ] // end"#;
+        let got = load(json);
+        assert_eq!(got.keys, [("ctrl+/".to_owned(), SAVE)]);
+        assert_eq!(got.problems.len(), 1);
+        let said = &got.problems[0];
+        assert!(said.contains(r#"a//b /* c */ " // ,]"#), "{said}");
     }
 
     #[test]
@@ -239,7 +300,7 @@ mod tests {
             assert!(load(&entry("f9", id)).keys.is_empty(), "{id}");
             let mut commands = Commands::default_set();
             commands.set_user_keys(vec![("f9".into(), id)]);
-            assert!(commands.user_keys().is_empty(), "{id}");
+            assert!(!commands.has_user_keys(), "{id}");
             commands.force_user_key("f9", id);
             for place in PLACES {
                 assert_eq!(commands.for_event(&f9, &Tx::default(), place), None, "{id}");

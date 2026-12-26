@@ -92,7 +92,7 @@ impl Ide {
             };
             if at > now {
                 next = Some(next.map_or(at, |n| n.min(at)));
-            } else if self.needs_no_question(i) && !self.is_settings_file(i) {
+            } else if self.may_save_unasked(i) {
                 due.push(i);
             }
         }
@@ -105,7 +105,7 @@ impl Ide {
     pub fn left_editor(&mut self) {
         if self.cfg.editor.auto_save == AutoSave::OnFocusChange && self.may_auto_save() {
             let all = 0..self.docs.len();
-            let due: Vec<_> = all.filter(|i| self.needs_no_question(*i)).collect();
+            let due: Vec<_> = all.filter(|i| self.may_save_unasked(*i)).collect();
             self.write_docs(&due, true, false);
         }
     }
@@ -116,10 +116,11 @@ impl Ide {
     }
 
     /// Whether document `i` is to be saved and the user's own save would have nothing to ask. Not if
-    /// the file is gone either: one that was deleted must not come back unasked.
-    fn needs_no_question(&self, i: usize) -> bool {
+    /// the file is gone either: one that was deleted must not come back unasked. Nor one of the
+    /// app's own files: half a line in one would count at once.
+    fn may_save_unasked(&self, i: usize) -> bool {
         let doc = &self.docs[i];
-        doc.edited.is_some() && doc.dirty() && doc.same_on_disk()
+        doc.edited.is_some() && doc.dirty() && doc.same_on_disk() && !self.is_settings_file(i)
     }
 
     /// Whether document `i` is one of the app's own files, which count as soon as they are saved.
@@ -490,7 +491,11 @@ mod tests {
         assert_eq!(fs::read_to_string(cfg.join("config.json")).unwrap(), "{}");
         f.ide.cfg.editor.auto_save = AutoSave::OnFocusChange;
         f.ide.left_editor();
-        assert!(!f.ide.docs.iter().any(Doc::dirty));
+        on_focus(&mut f.ide, false, &mut Tx::default());
+        assert!(f.ide.docs.iter().all(Doc::dirty));
+        for name in ["config.json", "keybindings.json"] {
+            assert_eq!(fs::read_to_string(cfg.join(name)).unwrap(), "{}");
+        }
     }
 
     #[test]
