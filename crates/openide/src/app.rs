@@ -19,6 +19,7 @@ use crate::commands::Commands;
 use crate::doc::{Doc, Opened};
 use crate::find;
 use crate::quick_open::{self, FileList, Picker};
+use crate::settings::{self, Settings};
 use crate::status::status_view;
 use crate::watch::Watch;
 use crate::{editor, explorer};
@@ -52,6 +53,7 @@ pub struct Ide {
     pub watch: Option<Watch>,
     /// Folders to read again in the explorer: ids, and "" for the root.
     pub stale_folders: HashSet<String>,
+    pub settings: Settings,
     waker: Arc<OnceLock<Waker>>,
 }
 
@@ -61,6 +63,9 @@ pub enum Overlay {
     QuickOpen(Picker),
     Palette(Picker),
     GoToLine(Picker),
+    Models(Picker),
+    /// Its state is in `Ide::settings`.
+    Settings,
 }
 
 /// A question. Each button runs a command; Escape runs `openide.confirm.cancel`.
@@ -110,6 +115,7 @@ impl Ide {
             file_list: FileList::default(),
             watch: None,
             stale_folders: HashSet::new(),
+            settings: Settings::new(),
             waker: Arc::default(),
         }
     }
@@ -457,7 +463,7 @@ pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
 /// Takes in what background threads sent. True if the state changed. Each part of the app that has
 /// a thread adds its pump here; `|`, not `||`, so that all of them run.
 pub fn poll(ide: &mut Ide) -> bool {
-    ide.pump_watch() | ide.pump_file_list()
+    ide.pump_watch() | ide.pump_file_list() | ide.pump_settings()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -519,6 +525,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         confirm(c, k, &mut layer);
     }
     quick_open::view(s, k, &mut layer);
+    settings::view(s, k, &mut layer);
     rune_kit::root(
         col()
             .w_full()
@@ -526,7 +533,11 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .fill(k.c.bg_deep)
             .child(el().key("window/top").w_full().h(0.0))
             .child(middle)
-            .child(status_view(s, Vec::new(), k)),
+            .child(status_view(
+                s,
+                vec![settings::model_picker(s, "status/model", k)],
+                k,
+            )),
         layer,
     )
 }
@@ -559,6 +570,13 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             s.right.is_open(),
             "activity/agent",
             "workbench.action.toggleAuxiliaryBar",
+        ))
+        .child(col().grow(1.0))
+        .child(button(
+            &icons::SETTINGS_GEAR,
+            matches!(s.overlay, Overlay::Settings),
+            "activity/settings",
+            "workbench.action.openSettings",
         ))
 }
 
@@ -720,6 +738,8 @@ mod tests {
         f.open("a.txt");
         f.edit();
         fs::remove_dir_all(f.dir.path().join("work")).unwrap();
+        // A file where the folder was: saving would make a missing folder again.
+        fs::write(f.dir.path().join("work"), "").unwrap();
         f.run("workbench.action.files.save");
         assert!(f.ide.docs[0].dirty());
         assert!(f.ide.notice.is_some() && !f.asks());

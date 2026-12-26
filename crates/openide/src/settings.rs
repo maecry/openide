@@ -1,0 +1,1296 @@
+//! The settings screen: LLM providers, their keys and models, and which model is active.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use openide_agent::agent::ScriptedLlm;
+use openide_agent::config::{ActiveModel, Config, PRESETS, Provider};
+use openide_agent::llm::{HttpLlm, Llm, LlmError, Message, Request};
+use rune::{El, ScrollSpec, SecretInput, TextEdit, Tx, col, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit,
+    ListRow, SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, TextInput,
+};
+use rune_theme_opencode::icons;
+
+use crate::app::{Effect, Ide, Overlay, run_command};
+use crate::keys;
+
+const CUSTOM: &str = "Custom";
+
+/// What the settings screen holds between frames. The settings themselves are in `Ide::cfg`.
+pub struct Settings {
+    /// Index of the provider shown.
+    selected: Option<usize>,
+    /// The form for a new provider is shown instead.
+    adding: bool,
+    preset: String,
+    presets: SelectState,
+    name: TextEdit,
+    url: TextEdit,
+    /// Only what is typed now: a stored key is never read back into the field.
+    key: SecretInput,
+    key_env: TextEdit,
+    model: TextEdit,
+    /// Why the name or URL is not saved.
+    error: Option<String>,
+    env_error: Option<String>,
+    /// By provider name. Absent until the credential store has answered.
+    has_key: HashMap<String, bool>,
+    /// The last fetch or test, and the provider it was for.
+    status: Option<(String, Status)>,
+    /// Stops that request, whose answer is then dropped.
+    cancel: Arc<AtomicBool>,
+    jobs: Sender<keys::Job>,
+    events: (Sender<Event>, Receiver<Event>),
+}
+
+enum Status {
+    Working,
+    Done(String),
+    Failed(String),
+}
+
+enum Event {
+    /// Whether the named provider has a stored key now, or why that did not work.
+    Key(String, Result<bool, String>),
+    /// The request with this `cancel` flag ended.
+    Answer(Arc<AtomicBool>, Result<Answer, String>),
+}
+
+enum Answer {
+    Models(Vec<String>),
+    Reply(String),
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings {
+            selected: None,
+            adding: false,
+            preset: CUSTOM.into(),
+            presets: SelectState::new(),
+            name: TextEdit::default(),
+            url: TextEdit::default(),
+            key: SecretInput::default(),
+            key_env: TextEdit::default(),
+            model: TextEdit::default(),
+            error: None,
+            env_error: None,
+            has_key: HashMap::new(),
+            status: None,
+            cancel: Arc::default(),
+            jobs: keys::queue(),
+            events: channel(),
+        }
+    }
+}
+
+impl Ide {
+    pub fn open_settings(&mut self) {
+        self.overlay = Overlay::Settings;
+        let active = self.cfg.active.as_ref().map(|a| a.provider.as_str());
+        let i = self
+            .cfg
+            .providers
+            .iter()
+            .position(|p| Some(p.name.as_str()) == active);
+        self.select_provider(i.unwrap_or(0));
+        if self.cfg.providers.is_empty() {
+            self.start_add();
+        } else {
+            self.effects.push(Effect::Focus("settings/add"));
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.save_key();
+        self.overlay = Overlay::None;
+        self.effects.push(Effect::Focus("editor/code"));
+    }
+
+    fn selected(&self) -> Option<&Provider> {
+        self.cfg.providers.get(self.settings.selected?)
+    }
+
+    /// Shows provider `i`, or none if there is no such provider.
+    fn select_provider(&mut self, i: usize) {
+        self.save_key();
+        let p = self.cfg.providers.get(i).cloned();
+        let s = &mut self.settings;
+        s.adding = false;
+        s.error = None;
+        s.env_error = None;
+        s.model = TextEdit::default();
+        s.selected = p.is_some().then_some(i);
+        let Some(p) = p else { return };
+        s.url = TextEdit::new(p.base_url);
+        s.key_env = TextEdit::new(p.key_env.unwrap_or_default());
+        self.key_job(p.name, |name| {
+            let stored = Provider {
+                name: name.to_owned(),
+                ..Provider::default()
+            };
+            Ok(keys::get_key(&stored).is_some())
+        });
+    }
+
+    pub fn start_add(&mut self) {
+        if !matches!(self.overlay, Overlay::Settings) {
+            self.open_settings();
+        }
+        self.save_key();
+        self.settings.adding = true;
+        let unused = PRESETS
+            .iter()
+            .find(|(name, _)| self.cfg.provider(name).is_none());
+        self.pick_preset(unused.map_or(CUSTOM, |p| p.0));
+        self.effects.push(Effect::Focus("settings/preset-trigger"));
+    }
+
+    fn pick_preset(&mut self, preset: &str) {
+        let (name, url) = PRESETS
+            .iter()
+            .find(|p| p.0 == preset)
+            .copied()
+            .unwrap_or_default();
+        let s = &mut self.settings;
+        s.preset = preset.to_owned();
+        s.name = TextEdit::new(name);
+        s.url = TextEdit::new(url);
+        s.error = None;
+    }
+
+    pub fn cancel_add(&mut self) {
+        self.select_provider(self.settings.selected.unwrap_or(0));
+    }
+
+    pub fn confirm_add(&mut self) {
+        if !self.settings.adding {
+            return;
+        }
+        let p = Provider {
+            name: self.settings.name.text.trim().to_owned(),
+            base_url: clean_base_url(&self.settings.url.text),
+            ..Provider::default()
+        };
+        if let Err(e) = validate_provider(&self.cfg, &p, None) {
+            self.settings.error = Some(e);
+            return;
+        }
+        self.cfg.providers.push(p);
+        self.save_cfg();
+        self.select_provider(self.cfg.providers.len() - 1);
+        self.effects.push(Effect::Focus("settings/key"));
+    }
+
+    /// Removes the provider shown, and its stored key.
+    pub fn remove_provider(&mut self) {
+        let Some(i) = self.settings.selected.filter(|_| !self.settings.adding) else {
+            return;
+        };
+        self.settings.key.clear();
+        self.forget_key();
+        let gone = self.cfg.providers.remove(i);
+        if self
+            .settings
+            .status
+            .as_ref()
+            .is_some_and(|s| s.0 == gone.name)
+        {
+            self.settings.cancel.store(true, Ordering::Relaxed);
+            self.settings.status = None;
+        }
+        self.cfg.active.take_if(|a| a.provider == gone.name);
+        self.save_cfg();
+        self.select_provider(i.min(self.cfg.providers.len().saturating_sub(1)));
+    }
+
+    /// Saves the URL and the variable name as typed, each only if it is valid.
+    fn apply_fields(&mut self) {
+        let Some(i) = self.settings.selected.filter(|_| !self.settings.adding) else {
+            return;
+        };
+        let old = &self.cfg.providers[i];
+        let mut new = Provider {
+            base_url: clean_base_url(&self.settings.url.text),
+            ..old.clone()
+        };
+        self.settings.error = validate_provider(&self.cfg, &new, Some(i)).err();
+        if self.settings.error.is_some() {
+            new.base_url.clone_from(&old.base_url);
+        }
+        let is_set = |name: &str| std::env::var_os(name).is_some();
+        match check_key_env(&self.settings.key_env.text, is_set) {
+            Ok(name) => {
+                new.key_env = name;
+                self.settings.env_error = None;
+            }
+            Err(e) => self.settings.env_error = Some(e),
+        }
+        if new != *old {
+            self.cfg.providers[i] = new;
+            self.save_cfg();
+        }
+    }
+
+    /// Moves a typed key into the credential store. Nothing typed leaves the stored key alone.
+    pub fn save_key(&mut self) {
+        let Some(name) = self.selected().map(|p| p.name.clone()) else {
+            return;
+        };
+        let key = self.settings.key.take_secret();
+        if !key.expose_secret(|k| k.trim().is_empty()) {
+            self.key_job(name, move |name| {
+                key.expose_secret(|k| keys::set_key(name, k)).map(|()| true)
+            });
+        }
+    }
+
+    pub fn forget_key(&mut self) {
+        if let Some(name) = self.selected().map(|p| p.name.clone()) {
+            self.key_job(name, |name| keys::delete_key(name).map(|()| false));
+        }
+    }
+
+    /// Runs `job` for a provider on the key thread; it tells whether there is a stored key now.
+    fn key_job(
+        &self,
+        provider: String,
+        job: impl FnOnce(&str) -> Result<bool, String> + Send + 'static,
+    ) {
+        let (events, wake) = (self.settings.events.0.clone(), self.wake_handle());
+        let job = Box::new(move || {
+            let result = job(&provider);
+            if events.send(Event::Key(provider, result)).is_ok() {
+                wake();
+            }
+        });
+        self.settings.jobs.send(job).ok();
+    }
+
+    pub fn fetch_models(&mut self) {
+        self.request(|llm, _| llm.list_models().map(Answer::Models));
+    }
+
+    /// Asks the active model if it is this provider's, else the first one.
+    pub fn test_provider(&mut self) {
+        let Some(p) = self.selected() else { return };
+        let active = self.cfg.active.as_ref().filter(|a| a.provider == p.name);
+        let Some(model) = active.map(|a| &a.model).or(p.models.first()).cloned() else {
+            let why = "Add a model or fetch the models first.".to_owned();
+            self.settings.status = Some((p.name.clone(), Status::Failed(why)));
+            return;
+        };
+        self.request(move |llm, cancel| {
+            let request = Request {
+                model: &model,
+                messages: &[Message::user("Say OK.")],
+                tools: None,
+            };
+            let reply = llm.stream(&request, &mut |_| (), cancel)?;
+            let short: String = reply.content.trim().chars().take(200).collect();
+            Ok(Answer::Reply(format!("{model} replied: {short}")))
+        });
+    }
+
+    /// Sends something to the provider shown, on a thread. Takes the place of a request still out.
+    fn request(
+        &mut self,
+        ask: impl FnOnce(&HttpLlm, &AtomicBool) -> Result<Answer, LlmError> + Send + 'static,
+    ) {
+        if self.settings.adding || self.settings.error.is_some() {
+            return;
+        }
+        self.save_key();
+        let Some(p) = self.selected().cloned() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::mem::replace(&mut self.settings.cancel, cancel.clone()).store(true, Ordering::Relaxed);
+        self.settings.status = Some((p.name.clone(), Status::Working));
+        let (events, wake) = (self.settings.events.0.clone(), self.wake_handle());
+        let job = Box::new(move || {
+            let key = keys::get_key(&p);
+            // On its own thread, so that a slow server does not hold up the next key.
+            std::thread::spawn(move || {
+                let llm = HttpLlm::new(p.base_url, key);
+                // A server could send the key back; `LlmError` is clean already.
+                let clean = |t: String| match &llm.key {
+                    Some(key) => t.replace(key, "[key]"),
+                    None => t,
+                };
+                let result = match ask(&llm, &cancel) {
+                    Ok(Answer::Models(mut ids)) => {
+                        ids.retain(|id| clean(id.clone()) == *id);
+                        Ok(Answer::Models(ids))
+                    }
+                    Ok(Answer::Reply(t)) => Ok(Answer::Reply(clean(t))),
+                    Err(e) => Err(error_text(&e)),
+                };
+                if events.send(Event::Answer(cancel, result)).is_ok() {
+                    wake();
+                }
+            });
+        });
+        self.settings.jobs.send(job).ok();
+    }
+
+    pub fn pump_settings(&mut self) -> bool {
+        let mut hit = false;
+        while let Ok(event) = self.settings.events.1.try_recv() {
+            hit = true;
+            match event {
+                Event::Key(name, Ok(has)) => {
+                    self.settings.has_key.insert(name, has);
+                }
+                Event::Key(name, Err(e)) => {
+                    self.notice = Some(format!("The key for {name} was not changed: {e}"));
+                }
+                Event::Answer(cancel, result) if !cancel.load(Ordering::Relaxed) => {
+                    self.take_answer(result);
+                }
+                Event::Answer(..) => {}
+            }
+        }
+        hit
+    }
+
+    fn take_answer(&mut self, result: Result<Answer, String>) {
+        let Some((name, status)) = &mut self.settings.status else {
+            return;
+        };
+        let fetched = matches!(result, Ok(Answer::Models(_)));
+        *status = match result {
+            Err(why) => Status::Failed(why),
+            Ok(Answer::Reply(reply)) => Status::Done(reply),
+            Ok(Answer::Models(ids)) => {
+                let Some(p) = self.cfg.providers.iter_mut().find(|p| p.name == *name) else {
+                    return;
+                };
+                let (found, before) = (ids.len(), p.models.len());
+                // Names typed by hand stay.
+                for id in ids {
+                    if !p.models.contains(&id) {
+                        p.models.push(id);
+                    }
+                }
+                let new = p.models.len() - before;
+                Status::Done(format!(
+                    "The server lists {found} models, {new} of them new."
+                ))
+            }
+        };
+        if fetched {
+            self.save_cfg();
+        }
+    }
+
+    pub fn add_model(&mut self) {
+        let Some(i) = self.settings.selected else {
+            return;
+        };
+        let model = std::mem::take(&mut self.settings.model.text);
+        self.settings.model = TextEdit::default();
+        let (model, models) = (model.trim(), &mut self.cfg.providers[i].models);
+        if !model.is_empty() && !models.iter().any(|m| m == model) {
+            models.push(model.to_owned());
+            self.save_cfg();
+        }
+        self.effects.push(Effect::Focus("settings/model-name"));
+    }
+
+    fn remove_model(&mut self, model: &str) {
+        if let Some(i) = self.settings.selected {
+            let p = &mut self.cfg.providers[i];
+            p.models.retain(|m| m != model);
+            self.cfg
+                .active
+                .take_if(|a| a.provider == p.name && a.model == model);
+            self.save_cfg();
+        }
+    }
+
+    pub fn use_model(&mut self, provider: &str, model: &str) {
+        self.cfg.active = Some(ActiveModel {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        });
+        self.save_cfg();
+    }
+
+    /// The active provider's client and the model's name, or `None` if no model is chosen. Cheap:
+    /// the key is read from the credential store when a request starts, on the caller's thread,
+    /// so call `stream` off the UI thread.
+    #[allow(dead_code)] // shortcut: for the agent panel, remove when that calls it
+    pub fn active_llm(&self) -> Option<(Arc<dyn Llm>, String)> {
+        if cfg!(debug_assertions)
+            && let Some(llm) = fake_llm(std::env::var("OPENIDE_FAKE_LLM").ok())
+        {
+            return Some((llm, "fake".into()));
+        }
+        let active = self.cfg.active.as_ref()?;
+        let provider = self.cfg.provider(&active.provider)?.clone();
+        Some((Arc::new(KeyedLlm(provider)), active.model.clone()))
+    }
+}
+
+/// Looks the key up for each request, so that it is not kept in memory in between.
+struct KeyedLlm(Provider);
+
+impl Llm for KeyedLlm {
+    fn stream(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+        cancel: &AtomicBool,
+    ) -> Result<Message, LlmError> {
+        HttpLlm::new(self.0.base_url.clone(), keys::get_key(&self.0)).stream(req, on_text, cancel)
+    }
+}
+
+/// Replies from the file named by `OPENIDE_FAKE_LLM`, from its start on each call.
+fn fake_llm(file: Option<String>) -> Option<Arc<dyn Llm>> {
+    let file = file.filter(|f| !f.is_empty())?;
+    let llm = ScriptedLlm::from_json_file(Path::new(&file)).unwrap_or_else(|e| {
+        ScriptedLlm::new(vec![Err(LlmError::Other(format!("OPENIDE_FAKE_LLM: {e}")))])
+    });
+    Some(Arc::new(llm))
+}
+
+/// What went wrong, with the provider's own message.
+pub fn error_text(e: &LlmError) -> String {
+    match e {
+        LlmError::Auth(m) => format!("The provider refused the key: {m}"),
+        LlmError::Unreachable(m) => format!("Could not reach the server: {m}"),
+        LlmError::RateLimit(m) => format!("Too many requests: {m}"),
+        LlmError::NoTools(m) => format!("This model cannot use tools: {m}"),
+        LlmError::Stream(m) => format!("The reply broke off: {m}"),
+        LlmError::Cancelled => "Stopped".to_owned(),
+        LlmError::Other(m) => m.clone(),
+    }
+}
+
+fn validate_provider(cfg: &Config, p: &Provider, editing: Option<usize>) -> Result<(), String> {
+    if p.name.trim().is_empty() {
+        return Err("Give the provider a name.".into());
+    }
+    // Windows files keys under the name without regard to case.
+    let taken = |(i, other): (usize, &Provider)| {
+        Some(i) != editing && other.name.to_lowercase() == p.name.to_lowercase()
+    };
+    if cfg.providers.iter().enumerate().any(taken) {
+        return Err(format!("There is already a provider named {}.", p.name));
+    }
+    let rest = p.base_url.strip_prefix("https://");
+    match rest.or_else(|| p.base_url.strip_prefix("http://")) {
+        None => Err("The base URL must start with http:// or https://.".into()),
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            Err("The base URL needs a server name.".into())
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn clean_base_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_owned()
+}
+
+/// Whether a key sent to `url` could be read on the way.
+fn is_cleartext_remote(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    !matches!(host, "localhost" | "127.0.0.1")
+}
+
+/// The variable name to save. One that is not set is refused: it could not work, and it may be the
+/// key itself, pasted into the wrong field, which must not get into the settings file.
+fn check_key_env(typed: &str, is_set: impl Fn(&str) -> bool) -> Result<Option<String>, String> {
+    match typed.trim() {
+        "" => Ok(None),
+        name if is_set(name) => Ok(Some(name.to_owned())),
+        _ => Err("Not saved: no environment variable with this name is set.".into()),
+    }
+}
+
+/// Every provider's models, in the order of `picker_entries`.
+pub fn models(cfg: &Config) -> impl Iterator<Item = (&Provider, &String)> {
+    cfg.providers
+        .iter()
+        .flat_map(|p| p.models.iter().map(move |m| (p, m)))
+}
+
+pub fn picker_entries(cfg: &Config) -> Vec<String> {
+    models(cfg)
+        .map(|(p, m)| format!("{} / {m}", p.name))
+        .collect()
+}
+
+/// A button that shows the active model and opens the picker.
+pub fn model_picker(s: &Ide, key: &str, k: &Kit) -> El {
+    let id = "openide.model.pick";
+    let label = match &s.cfg.active {
+        Some(a) => format!("{} / {}", a.provider, a.model),
+        None => s.commands.title(id).to_owned(),
+    };
+    Button::new(label)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+        .build(k)
+        .key(key)
+}
+
+fn action(label: &str, key: &str, id: &'static str, variant: ButtonVariant, k: &Kit) -> El {
+    Button::new(label)
+        .variant(variant)
+        .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+        .build(k)
+        .key(key)
+}
+
+fn muted(t: &'static str, k: &Kit) -> El {
+    text(t).font(k.ty.ui).color(k.c.text_muted).wrap().w_full()
+}
+
+pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
+    if !matches!(s.overlay, Overlay::Settings) {
+        return;
+    }
+    let mut right = col()
+        .key("settings/details")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .gap(16.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if let Some(notice) = &s.notice {
+        right = right.child(
+            Callout::danger()
+                .title(notice.clone())
+                .on_close_tx(|s: &mut Ide, tx: &mut Tx| {
+                    run_command(s, "notifications.clearAll", tx)
+                })
+                .build(k)
+                .key("settings/notice"),
+        );
+    }
+    // Keyed by what it is about, so that one form's fields are not taken for another's.
+    let form = |key: String| col().key(key).w_full().gap(16.0);
+    right = right.child(if s.settings.adding {
+        add_form(s, form("settings/new".into()), k, layer)
+    } else if let Some(p) = s.selected() {
+        details(s, p, form(format!("settings/details/{}", p.name)), k)
+    } else {
+        muted("Add a provider to connect a model.", k)
+    });
+    let body = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(24.0)
+        .child(sidebar(s, k))
+        .child(right);
+    Dialog::new("settings/dialog", "Settings")
+        .width(780.0)
+        .height(600.0)
+        .body_padded(true)
+        .body_scrollable(false)
+        .open(true)
+        .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.settings.close", tx))
+        .child(body)
+        .build(k, layer);
+}
+
+fn sidebar(s: &Ide, k: &Kit) -> El {
+    let shown = s.settings.selected.filter(|_| !s.settings.adding);
+    let rows = s.cfg.providers.iter().enumerate().map(|(i, p)| {
+        ListRow::new(&p.name)
+            .key(format!("settings/provider/{}", p.name))
+            .control_size(ControlSize::Small)
+            .selected(shown == Some(i))
+            .on_press(move |s: &mut Ide| s.select_provider(i))
+            .build(k)
+    });
+    let themes = [None, Some(false), Some(true)];
+    let theme = SegmentedControl::new(
+        &["Auto", "Light", "Dark"],
+        themes.iter().position(|t| *t == s.cfg.dark),
+    )
+    .label("Theme")
+    .on_pick(move |s: &mut Ide, i, _| {
+        s.cfg.dark = themes[i];
+        s.save_cfg();
+    })
+    .width(Some(200.0))
+    .key("settings/theme")
+    .build(k);
+    col()
+        .w(200.0)
+        .h_full()
+        .gap(8.0)
+        .child(
+            col()
+                .key("settings/providers")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(2.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(rows),
+        )
+        .child(action(
+            "Add Provider",
+            "settings/add",
+            "openide.provider.add",
+            ButtonVariant::Neutral,
+            k,
+        ))
+        .child(theme)
+}
+
+fn url_field(s: &Ide, k: &Kit) -> El {
+    let url = &s.settings.url;
+    let input = TextInput::new(url)
+        .label("Base URL")
+        .placeholder("https://api.example.com/v1")
+        .width(None)
+        .invalid(s.settings.error.is_some())
+        .on_edit(|s: &mut Ide| &mut s.settings.url)
+        .on_change(|s: &mut Ide, _: &mut Tx| {
+            if s.settings.adding {
+                s.settings.error = None;
+            } else {
+                s.apply_fields();
+            }
+        });
+    let input = if s.settings.adding {
+        input
+            .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.confirmAdd", tx))
+    } else {
+        input
+    };
+    let field = Field::new()
+        .label("Base URL")
+        .control(input.build(k).key("settings/url"))
+        .error_opt(s.settings.error.as_deref())
+        .build(k);
+    let mut out = col().w_full().gap(8.0).child(field);
+    if is_cleartext_remote(&url.text) {
+        out = out.child(
+            Callout::warning()
+                .title("This address is not encrypted. Your API key can be read on the way.")
+                .build(k)
+                .key("settings/cleartext"),
+        );
+    }
+    out
+}
+
+fn add_form(s: &Ide, form: El, k: &Kit, layer: &mut Vec<El>) -> El {
+    let names = PRESETS.iter().map(|p| p.0).chain([CUSTOM]);
+    let preset = Select::options("settings/preset", names.map(|n| SelectOption::new(n, n)))
+        .label("Provider")
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .current(Some(&s.settings.preset))
+        .open_state(&s.settings.presets, |s: &mut Ide| &mut s.settings.presets)
+        .on_choose(|s: &mut Ide, id: &str, _: &mut Tx| s.pick_preset(id))
+        .build(k, layer);
+    let name = TextInput::new(&s.settings.name)
+        .label("Name")
+        .placeholder("My provider")
+        .width(None)
+        .on_edit(|s: &mut Ide| &mut s.settings.name)
+        .on_change(|s: &mut Ide, _: &mut Tx| s.settings.error = None)
+        .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.confirmAdd", tx))
+        .build(k)
+        .key("settings/name");
+    form.child(Field::new().label("Provider").control(preset).build(k))
+        .child(
+            Field::new()
+                .label("Name")
+                .control(name)
+                .suffix("Cannot be changed later: the key is stored under it.")
+                .build(k),
+        )
+        .child(url_field(s, k))
+        .child(
+            row()
+                .gap(8.0)
+                .child(action(
+                    "Add",
+                    "settings/add-confirm",
+                    "openide.provider.confirmAdd",
+                    ButtonVariant::Contrast,
+                    k,
+                ))
+                .child(action(
+                    "Cancel",
+                    "settings/add-cancel",
+                    "openide.provider.cancelAdd",
+                    ButtonVariant::Neutral,
+                    k,
+                )),
+        )
+}
+
+fn details(s: &Ide, p: &Provider, pane: El, k: &Kit) -> El {
+    let head = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(p.name.clone())
+                .key("settings/provider-name")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(action(
+            "Remove Provider and Key",
+            "settings/remove",
+            "openide.provider.remove",
+            ButtonVariant::Ghost,
+            k,
+        ));
+    pane.child(head)
+        .child(url_field(s, k))
+        .child(key_field(s, p, k))
+        .child(env_field(s, k))
+        .child(requests(s, p, k))
+        .child(model_list(s, p, k))
+}
+
+fn key_field(s: &Ide, p: &Provider, k: &Kit) -> El {
+    let saved = s.settings.has_key.get(&p.name) == Some(&true);
+    let input = TextInput::new(s.settings.key.as_secure_edit())
+        .secure()
+        .label("API key")
+        .placeholder(if saved { "Saved" } else { "Paste the key" })
+        .width(None)
+        .on_edit(|s: &mut Ide| s.settings.key.as_secure_edit_mut())
+        .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.saveKey", tx))
+        .on_focus_change(|s: &mut Ide, focused: bool, tx: &mut Tx| {
+            if !focused {
+                run_command(s, "openide.provider.saveKey", tx);
+            }
+        })
+        .build(k)
+        .key("settings/key");
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(col().grow(1.0).min_w(0.0).child(input));
+    if saved {
+        line = line.child(action(
+            "Delete Key",
+            "settings/key-delete",
+            "openide.provider.deleteKey",
+            ButtonVariant::Neutral,
+            k,
+        ));
+    }
+    Field::new()
+        .label("API key (local servers need none)")
+        .control(line)
+        .suffix(if saved {
+            "A key is saved in the system's credential store. Type a new one to replace it."
+        } else {
+            "Goes to the system's credential store, never into a file."
+        })
+        .build(k)
+}
+
+fn env_field(s: &Ide, k: &Kit) -> El {
+    let input = TextInput::new(&s.settings.key_env)
+        .label("Environment variable")
+        .placeholder("OPENAI_API_KEY")
+        .width(None)
+        .invalid(s.settings.env_error.is_some())
+        .on_edit(|s: &mut Ide| &mut s.settings.key_env)
+        .on_change(|s: &mut Ide, _: &mut Tx| s.apply_fields())
+        .build(k)
+        .key("settings/key-env");
+    Field::new()
+        .label("Environment variable (optional)")
+        .control(input)
+        .suffix("The name of a variable that holds the key. It is used before a saved key.")
+        .error_opt(s.settings.env_error.as_deref())
+        .build(k)
+}
+
+fn requests(s: &Ide, p: &Provider, k: &Kit) -> El {
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(action(
+            "Fetch Models",
+            "settings/fetch",
+            "openide.provider.fetchModels",
+            ButtonVariant::Neutral,
+            k,
+        ))
+        .child(action(
+            "Test",
+            "settings/test",
+            "openide.provider.test",
+            ButtonVariant::Neutral,
+            k,
+        ));
+    if let Some((_, status)) = s.settings.status.as_ref().filter(|x| x.0 == p.name) {
+        let (said, color) = match status {
+            Status::Working => ("Working", k.c.text_muted),
+            Status::Done(t) => (t.as_str(), k.c.text_base),
+            Status::Failed(t) => (t.as_str(), k.c.danger.fg),
+        };
+        line = line.child(
+            text(said.to_owned())
+                .key("settings/status")
+                .role("status")
+                .font(k.ty.ui)
+                .color(color)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    }
+    line
+}
+
+fn model_list(s: &Ide, p: &Provider, k: &Kit) -> El {
+    let active = |m: &str| {
+        s.cfg
+            .active
+            .as_ref()
+            .is_some_and(|a| a.provider == p.name && a.model == m)
+    };
+    let rows = p.models.iter().map(|m| {
+        let (provider, model, gone) = (p.name.clone(), m.clone(), m.clone());
+        let remove = IconButton::new(&icons::XMARK_SMALL)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(format!("Remove {m}"))
+            .on_press(move |s: &mut Ide| s.remove_model(&gone))
+            .build(k)
+            .key(format!("settings/model-remove/{m}"));
+        let row = ListRow::new(m)
+            .key(format!("settings/model/{m}"))
+            .control_size(ControlSize::Small)
+            .selected(active(m))
+            .on_press(move |s: &mut Ide| s.use_model(&provider, &model))
+            .trailing(remove);
+        if active(m) {
+            row.trailing_accessory(text("Active").font(k.ty.small).color(k.c.text_muted))
+                .build(k)
+        } else {
+            row.build(k)
+        }
+    });
+    let input = TextInput::new(&s.settings.model)
+        .label("Model name")
+        .placeholder("Add a model by name")
+        .width(None)
+        .on_edit(|s: &mut Ide| &mut s.settings.model)
+        .on_submit(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.addModel", tx))
+        .build(k)
+        .key("settings/model-name");
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(text("Models").font(k.ty.small_medium).color(k.c.text_base))
+        .child(muted("Click a model to make it the active one.", k))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(col().grow(1.0).min_w(0.0).child(input))
+                .child(action(
+                    "Add Model",
+                    "settings/model-add",
+                    "openide.provider.addModel",
+                    ButtonVariant::Neutral,
+                    k,
+                )),
+        )
+        .child(col().w_full().gap(2.0).children(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::poll;
+    use crate::commands::Commands;
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn provider(name: &str, base_url: &str, models: &[&str]) -> Provider {
+        Provider {
+            name: name.into(),
+            base_url: base_url.into(),
+            key_env: None,
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    fn two() -> Config {
+        Config {
+            providers: vec![
+                provider("A", "https://a/v1", &["m1", "m2"]),
+                provider("B", "https://b/v1", &["m3"]),
+            ],
+            ..Config::default()
+        }
+    }
+
+    fn ide(dir: &Path, cfg: &Config) -> Ide {
+        let path = dir.join("config.json");
+        cfg.save(&path).unwrap();
+        Ide::new(path)
+    }
+
+    fn saved(dir: &Path) -> Config {
+        Config::load(&dir.join("config.json"))
+    }
+
+    fn run(ide: &mut Ide, id: &str) {
+        assert!(Commands::run(ide, id), "{id}");
+    }
+
+    fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
+        let start = Instant::now();
+        while !done(ide) {
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing arrived");
+            poll(ide);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn providers_are_validated() {
+        let cfg = two();
+        let check =
+            |name, url, editing| validate_provider(&cfg, &provider(name, url, &[]), editing);
+        assert!(check("C", "https://c/v1", None).is_ok());
+        assert!(check("C", "http://localhost:1/v1", None).is_ok());
+        assert!(check(" ", "https://c/v1", None).is_err());
+        assert!(check("A", "https://c/v1", None).is_err());
+        // Windows files keys under names without regard to case.
+        assert!(check("a", "https://c/v1", None).is_err());
+        assert!(check("A", "https://c/v1", Some(0)).is_ok());
+        assert!(check("A", "https://c/v1", Some(1)).is_err());
+        for bad in ["ftp://x", "", "c.com/v1", "https://", "http:///v1"] {
+            assert!(check("C", bad, None).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn base_url_loses_its_slash() {
+        assert_eq!(clean_base_url("https://a/v1/"), "https://a/v1");
+        assert_eq!(clean_base_url(" https://a/v1 "), "https://a/v1");
+    }
+
+    #[test]
+    fn only_unencrypted_remote_hosts_are_cleartext() {
+        for url in [
+            "http://a.com/v1",
+            "HTTP://a.com",
+            "http://192.168.0.2:11434/v1",
+            "http://localhost.a.com/v1",
+            "http://localhost@a.com/v1",
+            "http://localhost:x@a.com/v1",
+        ] {
+            assert!(is_cleartext_remote(url), "{url}");
+        }
+        for url in [
+            "https://a.com/v1",
+            "http://localhost:11434/v1",
+            "http://LOCALHOST",
+            "http://127.0.0.1:1234/v1",
+            "",
+        ] {
+            assert!(!is_cleartext_remote(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_no_variable_name() {
+        let set = |name: &str| name == "OPENAI_API_KEY";
+        assert_eq!(check_key_env("  ", set), Ok(None));
+        assert_eq!(
+            check_key_env(" OPENAI_API_KEY ", set),
+            Ok(Some("OPENAI_API_KEY".into()))
+        );
+        // Someone pastes the key here: it must not reach config.json, nor the message.
+        let error = check_key_env("gsk_secret", set).unwrap_err();
+        assert!(!error.contains("gsk_secret"));
+    }
+
+    #[test]
+    fn picker_lists_every_model() {
+        assert_eq!(picker_entries(&two()), ["A / m1", "A / m2", "B / m3"]);
+    }
+
+    #[test]
+    fn picking_a_model_saves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        assert!(ide.active_llm().is_none());
+        run(&mut ide, "openide.model.pick");
+        let Overlay::Models(p) = &mut ide.overlay else {
+            panic!("no picker")
+        };
+        p.input = TextEdit::new("m3");
+        ide.fill_picker();
+        let Overlay::Models(p) = &ide.overlay else {
+            panic!("no picker")
+        };
+        let id = p.rows[0].id.clone();
+        crate::quick_open::choose(&mut ide, &id);
+        assert!(matches!(ide.overlay, Overlay::None));
+        let active = saved(dir.path()).active.unwrap();
+        assert_eq!(
+            (active.provider.as_str(), active.model.as_str()),
+            ("B", "m3")
+        );
+        assert_eq!(ide.active_llm().unwrap().1, "m3");
+    }
+
+    #[test]
+    fn picker_leads_to_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &Config::default());
+        run(&mut ide, "openide.model.pick");
+        let Overlay::Models(p) = &ide.overlay else {
+            panic!("no picker")
+        };
+        let id = p.rows[0].id.clone();
+        crate::quick_open::choose(&mut ide, &id);
+        assert!(matches!(ide.overlay, Overlay::Settings));
+    }
+
+    #[test]
+    fn active_llm_needs_a_known_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        ide.cfg.active = Some(ActiveModel {
+            provider: "gone".into(),
+            model: "m".into(),
+        });
+        assert!(ide.active_llm().is_none());
+    }
+
+    #[test]
+    fn fake_llm_replays_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("replies.json");
+        let replies = [Message::assistant("scripted")];
+        fs::write(&file, serde_json::to_vec(&replies).unwrap()).unwrap();
+        let ask = |path: &Path| {
+            let llm = fake_llm(Some(path.to_str().unwrap().into())).unwrap();
+            let request = Request {
+                model: "fake",
+                messages: &[],
+                tools: None,
+            };
+            llm.stream(&request, &mut |_| (), &AtomicBool::new(false))
+        };
+        assert_eq!(ask(&file).unwrap().content, "scripted");
+        // Never the real provider when the file cannot be read.
+        assert!(ask(&dir.path().join("missing")).is_err());
+        assert!(fake_llm(None).is_none() && fake_llm(Some(String::new())).is_none());
+    }
+
+    #[test]
+    fn adding_a_preset_saves_the_provider_and_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &Config::default());
+        run(&mut ide, "workbench.action.openSettings");
+        ide.pick_preset("Groq");
+        run(&mut ide, "openide.provider.confirmAdd");
+        assert_eq!(
+            ide.cfg.providers[0].base_url,
+            "https://api.groq.com/openai/v1"
+        );
+        ide.settings.key.replace("sk-secret");
+        run(&mut ide, "openide.provider.saveKey");
+        assert!(ide.settings.key.is_empty());
+        poll_until(&mut ide, |s| s.settings.has_key.get("Groq") == Some(&true));
+        assert_eq!(keys::get_key(&ide.cfg.providers[0]).unwrap(), "sk-secret");
+        assert_eq!(saved(dir.path()), ide.cfg);
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains("sk-secret"));
+        }
+
+        // The same preset again is a duplicate.
+        run(&mut ide, "openide.provider.add");
+        ide.pick_preset("Groq");
+        run(&mut ide, "openide.provider.confirmAdd");
+        assert!(ide.settings.error.is_some() && ide.cfg.providers.len() == 1);
+        run(&mut ide, "openide.provider.cancelAdd");
+
+        ide.use_model("Groq", "m");
+        run(&mut ide, "openide.provider.remove");
+        assert_eq!(saved(dir.path()).providers, []);
+        assert_eq!(saved(dir.path()).active, None);
+        poll_until(&mut ide, |s| s.settings.has_key.get("Groq") == Some(&false));
+        assert_eq!(keys::get_key(&provider("Groq", "", &[])), None);
+    }
+
+    #[test]
+    fn a_typed_key_is_saved_before_moving_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "move A".into();
+        cfg.providers[1].name = "move B".into();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        ide.settings.key.replace("for A");
+        ide.select_provider(1);
+        ide.settings.key.replace("for B");
+        run(&mut ide, "openide.settings.close");
+        poll_until(&mut ide, |s| {
+            s.settings.has_key.values().filter(|has| **has).count() == 2
+        });
+        assert_eq!(keys::get_key(&cfg.providers[0]).unwrap(), "for A");
+        assert_eq!(keys::get_key(&cfg.providers[1]).unwrap(), "for B");
+        // An untouched field does not delete what is stored.
+        run(&mut ide, "workbench.action.openSettings");
+        run(&mut ide, "openide.provider.saveKey");
+        assert_eq!(keys::get_key(&cfg.providers[0]).unwrap(), "for A");
+    }
+
+    #[test]
+    fn only_valid_urls_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        run(&mut ide, "workbench.action.openSettings");
+        ide.settings.url = TextEdit::new("ftp://x");
+        ide.apply_fields();
+        assert!(ide.settings.error.is_some());
+        assert_eq!(saved(dir.path()), two());
+        ide.settings.url = TextEdit::new("https://new/v1/");
+        ide.apply_fields();
+        assert!(ide.settings.error.is_none());
+        assert_eq!(saved(dir.path()).providers[0].base_url, "https://new/v1");
+    }
+
+    #[test]
+    fn models_are_added_once_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        run(&mut ide, "workbench.action.openSettings");
+        for typed in [" new ", "new", " "] {
+            ide.settings.model = TextEdit::new(typed);
+            run(&mut ide, "openide.provider.addModel");
+        }
+        assert_eq!(saved(dir.path()).providers[0].models, ["m1", "m2", "new"]);
+        ide.use_model("A", "m1");
+        ide.remove_model("m1");
+        assert_eq!(saved(dir.path()).providers[0].models, ["m2", "new"]);
+        assert_eq!(saved(dir.path()).active, None);
+    }
+
+    /// Answers one request with `body` and hands back what was asked.
+    fn serve(body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = peer.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&chunk[..n]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            peer.write_all(head.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn fetch_uses_the_key_just_typed_and_keeps_it_out_of_the_models() {
+        let (url, asked) =
+            serve(r#"{"data":[{"id":"m1"},{"id":"m9"},{"id":"sk-fetch"},{"id":"m9"}]}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            providers: vec![provider("fetch", &url, &["m1"])],
+            ..Config::default()
+        };
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        ide.settings.key.replace("sk-fetch");
+        run(&mut ide, "openide.provider.fetchModels");
+        assert!(matches!(ide.settings.status, Some((_, Status::Working))));
+        poll_until(&mut ide, |s| {
+            !matches!(s.settings.status, Some((_, Status::Working)))
+        });
+        assert!(asked.join().unwrap().contains("Bearer sk-fetch"));
+        assert_eq!(saved(dir.path()).providers[0].models, ["m1", "m9"]);
+    }
+
+    #[test]
+    fn a_failed_test_says_why_and_a_late_one_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        // Bound and dropped: nothing listens there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let cfg = Config {
+            providers: vec![
+                provider("closed", &url, &["m"]),
+                provider("none", &url, &[]),
+            ],
+            ..Config::default()
+        };
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        run(&mut ide, "openide.provider.test");
+        poll_until(&mut ide, |s| {
+            matches!(&s.settings.status, Some((_, Status::Failed(_))))
+        });
+        let Some((_, Status::Failed(why))) = &ide.settings.status else {
+            unreachable!()
+        };
+        assert!(why.contains("reach"), "{why}");
+
+        // Without a model there is nothing to ask.
+        ide.select_provider(1);
+        run(&mut ide, "openide.provider.test");
+        assert!(matches!(&ide.settings.status, Some((_, Status::Failed(_)))));
+
+        ide.select_provider(0);
+        run(&mut ide, "openide.provider.test");
+        run(&mut ide, "openide.provider.remove");
+        std::thread::sleep(Duration::from_millis(100));
+        poll(&mut ide);
+        assert!(ide.settings.status.is_none());
+    }
+}

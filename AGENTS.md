@@ -28,7 +28,7 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
  {"t":1.4,"type":"drag","key":"t-a.rs","to":"t-c.rs","dur":0.4}, {"t":2.0,"type":"secondary-click","key":"a.txt"},
  {"t":2.2,"type":"click","key":"t-b.rs","button":"middle"}, {"t":2.4,"close_request":true}]
 ```
-`"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first. `file-dialog` answers a dialog that is
+`"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first; it types about 30 characters a second, and a step before it is done sends the rest elsewhere. `file-dialog` answers a dialog that is
 already open (`file-dialog-cancel`: not verified). `"wait_s":2` on a keyed step waits for the element (not verified).
 In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
 Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
@@ -123,13 +123,19 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 ```
 - Field with a list under it: `PopupList::new(key, anchor).header(input).items(..).active(Some(i)).on_choose(..).build(k, &mut layer)` leaves the
   keys to the field: `rune_kit::list_nav::NavPolicy::search_list(false).decode(ev, 10)` in the input's `on_key_preview` (`quick_open.rs`).
+- A `Dialog`'s body has no padding: `.body_padded(true)`. A `Select` in it is built into the same `layer`, before the dialog; its trigger is keyed
+  `<key>-trigger`, its rows `<key>-option-<id>` (`Select::options` with `SelectOption::new(id, label)`).
+- Give a form that replaces another its own `.key(..)`, or Rune takes the fields of one for those of the other ("unkeyed sibling shift").
+- Secrets: `SecretInput` in state (no `Clone`, wiped on drop, `take_secret()` moves it out), drawn with
+  `TextInput::new(s.key.as_secure_edit()).secure().on_edit(|s| s.key.as_secure_edit_mut())`. Bullets on screen, no text in the dump.
 - Use `Dialog` for every question. `rune::MessageDialog` **cannot be answered from a script**: headless it returns `Unsupported` at once.
 
 ## System services
 - Folder dialog (feature `native-file-dialog`, no `rfd`): `tx.open_folder(FileDialogOptions::new(), |s: &mut Ide, got, tx| if let Ok(Some(dir)) = got { .. })`.
 - Keys: `let c = rune::credentials::Credentials::system();` `c.write_account("openide", id, bytes)?`, `c.read_account("openide", id)?` gives
   `Option<Credential>` (`.secret(): &[u8]`), `c.delete_account("openide", id)?` gives `bool`. **These block: call them off the UI thread.**
-  Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process. A 3000-byte secret fails (`Invalid`).
+  Do not mix with `read`/`write`/`delete`. Headless uses an empty in-memory store that ends with the process; **`cargo test` does not**, so `keys.rs` has its own under `cfg(test)`. A 3000-byte secret fails (`Invalid`).
+- **In OpenIDE** use `keys.rs`, and `Ide::active_llm()` for the chosen model: it is cheap, its `stream` reads the key, so call that on a thread.
 - Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`; use native separators. Checked in a real window. Headless **and
   under `--window-script`** nothing is deleted and the callback never runs.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.

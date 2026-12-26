@@ -1,4 +1,4 @@
-//! The box at the top of the window: go to a file, run a command, go to a line.
+//! The box at the top of the window: go to a file, run a command, go to a line, pick a model.
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -12,9 +12,12 @@ use rune_kit::{Kit, PopupItem, PopupList, TextInput, file_icon};
 use crate::app::{Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
+use crate::settings;
 
 /// More rows than anyone scrolls through; typing narrows them.
 const MAX_ROWS: usize = 200;
+
+const OPEN_SETTINGS: &str = "workbench.action.openSettings";
 
 /// The files of the open folder, listed on another thread.
 #[derive(Default)]
@@ -78,7 +81,7 @@ pub struct Picker {
 }
 
 pub struct Row {
-    /// What `choose` gets: a path, a command id, or a place in the file.
+    /// What `choose` gets: a path, a command id, a place in the file, or a model's index.
     pub id: String,
     pub label: String,
     pub detail: String,
@@ -156,7 +159,27 @@ impl Ide {
                 })
                 .into_iter()
                 .collect(),
-            Overlay::None | Overlay::Confirm(_) => return,
+            Overlay::Models(p) => {
+                let entries = settings::picker_entries(&self.cfg);
+                let mut rows: Vec<_> = fuzzy_rank(&p.input.text, &entries)
+                    .into_iter()
+                    .take(MAX_ROWS)
+                    .map(|i| Row {
+                        id: i.to_string(),
+                        label: entries[i].clone(),
+                        detail: String::new(),
+                        keys: None,
+                    })
+                    .collect();
+                rows.push(Row {
+                    id: OPEN_SETTINGS.to_owned(),
+                    label: "Manage providers".to_owned(),
+                    detail: String::new(),
+                    keys: self.commands.keys_for(OPEN_SETTINGS),
+                });
+                rows
+            }
+            _ => return,
         };
         if let Some(p) = self.picker_mut() {
             p.rows = rows;
@@ -166,8 +189,11 @@ impl Ide {
 
     fn picker_mut(&mut self) -> Option<&mut Picker> {
         match &mut self.overlay {
-            Overlay::QuickOpen(p) | Overlay::Palette(p) | Overlay::GoToLine(p) => Some(p),
-            Overlay::None | Overlay::Confirm(_) => None,
+            Overlay::QuickOpen(p)
+            | Overlay::Palette(p)
+            | Overlay::GoToLine(p)
+            | Overlay::Models(p) => Some(p),
+            _ => None,
         }
     }
 
@@ -222,6 +248,17 @@ pub fn choose(s: &mut Ide, id: &str) {
             }
             s.effects.push(Effect::Focus("editor/code"));
         }
+        Overlay::Models(_) => {
+            s.effects.push(Effect::Focus("editor/code"));
+            if id == OPEN_SETTINGS {
+                Commands::run(s, id);
+            } else if let Ok(i) = id.parse() {
+                let picked = settings::models(&s.cfg).nth(i);
+                if let Some((p, m)) = picked.map(|(p, m)| (p.name.clone(), m.clone())) {
+                    s.use_model(&p, &m);
+                }
+            }
+        }
         other => s.overlay = other,
     }
 }
@@ -260,7 +297,8 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
         Overlay::QuickOpen(p) => (p, "Go to file", "No matching files"),
         Overlay::Palette(p) => (p, "Run a command", "No matching commands"),
         Overlay::GoToLine(p) => (p, "Go to line", "Type a line number, or line:column"),
-        Overlay::None | Overlay::Confirm(_) => return,
+        Overlay::Models(p) => (p, "Select a model", "No models"),
+        _ => return,
     };
     let files = matches!(s.overlay, Overlay::QuickOpen(_));
     let input = TextInput::new(&p.input)

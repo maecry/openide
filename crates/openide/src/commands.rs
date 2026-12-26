@@ -80,6 +80,24 @@ impl Commands {
                 s.effects.push(Effect::Trash(path));
             }
         });
+        add(
+            "workbench.action.openSettings",
+            "Open Settings",
+            Ide::open_settings,
+        );
+        add("openide.settings.close", "", Ide::close_settings);
+        add("openide.model.pick", "Select Model", |s| {
+            s.show_picker(Overlay::Models)
+        });
+        add("openide.provider.add", "Add Model Provider", Ide::start_add);
+        add("openide.provider.confirmAdd", "", Ide::confirm_add);
+        add("openide.provider.cancelAdd", "", Ide::cancel_add);
+        add("openide.provider.remove", "", Ide::remove_provider);
+        add("openide.provider.saveKey", "", Ide::save_key);
+        add("openide.provider.deleteKey", "", Ide::forget_key);
+        add("openide.provider.fetchModels", "", Ide::fetch_models);
+        add("openide.provider.test", "", Ide::test_provider);
+        add("openide.provider.addModel", "", Ide::add_model);
         add("openide.confirm.cancel", "", |s| {
             s.overlay = Overlay::None;
             s.target = None;
@@ -102,6 +120,7 @@ impl Commands {
         c.bind("mod+shift+p", "workbench.action.showCommands");
         c.bind("mod+g", "workbench.action.gotoLine");
         c.bind("mod+f", "actions.find");
+        c.bind("mod+,", "workbench.action.openSettings");
         c.bind("f3", "editor.action.nextMatchFindAction");
         c.bind("shift+f3", "editor.action.previousMatchFindAction");
         c

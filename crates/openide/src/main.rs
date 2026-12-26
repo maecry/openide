@@ -6,7 +6,9 @@ mod doc;
 mod editor;
 mod explorer;
 mod find;
+mod keys;
 mod quick_open;
+mod settings;
 mod status;
 mod watch;
 
