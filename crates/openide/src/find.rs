@@ -24,6 +24,9 @@ pub const QUERY: &str = "find/query";
 /// How many matches are drawn on each side of the current one.
 const DRAWN: usize = 1000;
 
+/// How many matches are kept to count and to step through. Replacing looks for all of them itself.
+const MAX_KEPT: usize = 100_000;
+
 /// With less width than this the count and the buttons go below the fields: a field without room
 /// for text cannot have the keyboard. Enough for a count of two long numbers beside the field.
 const NARROW: f32 = 440.0;
@@ -49,8 +52,14 @@ pub struct Find {
     cache: RefCell<Option<Cache>>,
 }
 
-/// The matches in a text, as offsets and by line.
-type Places = Rc<[(Range<usize>, Hit)]>;
+/// The first `MAX_KEPT` matches in a text, as offsets and by line.
+struct Kept {
+    list: Vec<(Range<usize>, Hit)>,
+    /// The text has more.
+    more: bool,
+}
+
+type Places = Rc<Kept>;
 
 struct Cache {
     query: Query,
@@ -82,7 +91,11 @@ impl Find {
         {
             return Ok((matcher, places.clone()));
         }
-        let places: Places = matcher.places(text).into();
+        let mut all = matcher.places(text);
+        let list = all.by_ref().take(MAX_KEPT).collect();
+        let more = all.next().is_some();
+        drop(all);
+        let places = Rc::new(Kept { list, more });
         cache.found = Some((text.to_owned(), places.clone()));
         Ok((matcher, places))
     }
@@ -121,7 +134,7 @@ impl Ide {
     #[cfg(test)]
     pub fn find_matches(&self) -> Vec<Range<usize>> {
         let places = self.find_places().map(|(_, places)| places);
-        let places = places.iter().flat_map(|p| p.iter());
+        let places = places.iter().flat_map(|p| p.list.iter());
         places.map(|(at, _)| at.clone()).collect()
     }
 
@@ -163,7 +176,7 @@ impl Ide {
             return;
         };
         let edit = &mut self.docs[i].text;
-        if let Some((to, _)) = pick(selection(edit), &places) {
+        if let Some((to, _)) = pick(selection(edit), &places.list) {
             edit.set_selection(to.start, to.end);
             self.effects.push(Effect::ShowMatch);
         }
@@ -184,7 +197,7 @@ impl Ide {
     }
 
     fn replace_matches(&mut self, wanted: impl Fn(&Range<usize>) -> bool) {
-        let (Some((matcher, places)), Some(i)) = (self.find_places(), self.active) else {
+        let (Some((matcher, _)), Some(i)) = (self.find_places(), self.active) else {
             return;
         };
         let Some(with) = self.find.as_ref().and_then(|f| f.replace.as_ref()) else {
@@ -195,8 +208,8 @@ impl Ide {
         let end = selection(&doc.text).end;
         let mut before = 0;
         let mut changes = Vec::new();
-        for (range, hit) in places.iter() {
-            if wanted(range) {
+        for (range, hit) in matcher.places(text) {
+            if wanted(&range) {
                 before += usize::from(range.end <= end);
                 let at = |col| Spot {
                     line: hit.line,
@@ -243,7 +256,8 @@ fn selection(edit: &TextEdit) -> Range<usize> {
 pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlight>)> {
     let (find, doc) = (s.find.as_ref()?, s.active_doc()?);
     let places = s.find_places().map(|(_, places)| places);
-    let matches = places.as_deref().unwrap_or_default();
+    let more = places.as_ref().is_some_and(|p| p.more);
+    let matches = places.as_ref().map_or(&[][..], |p| &p.list);
     let at = selection(&doc.text);
     let current = matches.iter().position(|(m, _)| *m == at);
     // shortcut: only the matches around the current one are drawn; a text with more shows the
@@ -265,7 +279,7 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
     let narrow = width.is_some_and(|w| w < NARROW);
     let options = option_toggles(&find.options, OPTIONS, k);
     let (options, below) = if narrow {
-        let status = (!find.query.text.is_empty()).then(|| status(current, matches.len(), k));
+        let status = (!find.query.text.is_empty()).then(|| status(current, matches.len(), more, k));
         let below = row().px(8.0).py(4.0).gap(4.0).center_y().flex_wrap();
         (None, Some(below.children(options).children(status)))
     } else {
@@ -274,6 +288,8 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
     let mut bar = FindBar::new(&find.query);
     if narrow {
         bar = bar.show_search_icon(false).status_text("");
+    } else if more {
+        bar = bar.status_text(count_label(current, matches.len(), more));
     }
     let bar = bar
         .appearance(FindBarAppearance::Inline)
@@ -321,16 +337,22 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
     Some((all.on_key(close_on_escape), marks))
 }
 
+fn count_label(current: Option<usize>, total: usize, more: bool) -> String {
+    let at = current.map_or(0, |i| i + 1);
+    let label = rune::labels::label(match total {
+        0 => Label::NoMatches,
+        _ => Label::MatchCount(at, total),
+    });
+    if more { label + "+" } else { label }
+}
+
 /// The count, as `FindBar` shows it.
-fn status(current: Option<usize>, total: usize, k: &Kit) -> El {
-    let (label, color) = match total {
-        0 => (Label::NoMatches, k.c.danger.fg),
-        _ => {
-            let at = current.map_or(0, |i| i + 1);
-            (Label::MatchCount(at, total), k.c.text_muted)
-        }
+fn status(current: Option<usize>, total: usize, more: bool, k: &Kit) -> El {
+    let label = count_label(current, total, more);
+    let color = match total {
+        0 => k.c.danger.fg,
+        _ => k.c.text_muted,
     };
-    let label = rune::labels::label(label);
     row()
         .key("find/status")
         .role("status")
@@ -475,6 +497,27 @@ mod tests {
         std::fs::write(f.path("a.txt"), "xx ab").unwrap();
         f.open("a.txt");
         assert_eq!(f.ide.find_matches().first(), Some(&(3..5)));
+    }
+
+    #[test]
+    fn only_so_many_matches_are_kept_but_all_are_replaced() {
+        let n = MAX_KEPT + 50;
+        let mut f = fixture(&"a\n".repeat(n), "a", "b");
+        assert_eq!(f.ide.find_matches().len(), MAX_KEPT);
+        let more = f.ide.find_places().unwrap().1.more;
+        assert_eq!(count_label(Some(0), MAX_KEPT, more), "1 of 100000+");
+        // One that is not kept can be replaced too.
+        f.ide.docs[0].text.set_selection(2 * n - 2, 2 * n - 1);
+        f.run(ONE);
+        assert!(text(&f).ends_with("a\nb\n"));
+        f.run(ALL);
+        assert_eq!(text(&f), "b\n".repeat(n));
+        undo(&mut f);
+        undo(&mut f);
+        assert_eq!(text(&f), "a\n".repeat(n));
+        // As many as are kept are counted in full.
+        let f = fixture(&"a\n".repeat(MAX_KEPT), "a", "b");
+        assert!(!f.ide.find_places().unwrap().1.more);
     }
 
     #[test]

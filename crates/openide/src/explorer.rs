@@ -521,12 +521,6 @@ impl Ide {
     pub fn trashed(&mut self, path: &PathBuf) {
         self.follow.own(path);
         self.follow.forget(path);
-        // The next tab does not take the keyboard if the one in front goes. If it stays, the user may
-        // be typing in it.
-        let front = self.active_doc();
-        if front.is_some_and(|d| d.path.starts_with(path) && !d.dirty()) {
-            self.unfocus_docs();
-        }
         for i in (0..self.docs.len()).rev() {
             if self.docs[i].path.starts_with(path) && !self.docs[i].dirty() {
                 self.remove_tab(i);

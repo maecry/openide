@@ -82,7 +82,7 @@ impl Commands {
             if let Some(i) = s.take_target_or_active() {
                 s.close_tab(i);
                 if matches!(s.overlay, Overlay::None) {
-                    s.effects.push(Effect::Focus("editor/code"));
+                    s.effects.push(Effect::LeaveTab);
                 }
             }
         });

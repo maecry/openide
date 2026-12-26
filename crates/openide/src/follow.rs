@@ -986,7 +986,8 @@ impl Ide {
         if off {
             self.follow.queue.clear();
         }
-        if off || paused {
+        // Not for the tree: a diff that opened the first tab would go as it comes up.
+        if off || in_editor || unsaved {
             hit |= self.following.stage.take().is_some();
         }
         let shown = self.active_doc().map(|d| d.path.clone());
@@ -2394,6 +2395,25 @@ mod tests {
         rt.update(|_, tx| tx.focus("agent/input", false));
         run(&mut rt, &|s| s.following.covers(&c), long);
         assert_eq!(name(&rt.state.active_doc().unwrap().path), "c.txt");
+    }
+
+    #[test]
+    fn a_diff_stays_though_it_opened_the_first_tab_beside_the_file_tree() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.ide.following.in_tree = true;
+        f.write("a.txt", "one\n2\n");
+        f.until(false, showing("a.txt"));
+        f.sync(false);
+        assert!(showing("a.txt")(&f.ide));
+        // The next one waits: there is a tab now, and the user is in the tree.
+        f.write("b.txt", "one\n2\n");
+        f.sync(false);
+        assert!(showing("a.txt")(&f.ide));
+        assert_eq!(f.tabs(), ["a.txt"]);
+        // Another file in front ends it.
+        f.ide.open_file(&f.root.join("b.txt"));
+        f.ide.follow_step(Instant::now(), false);
+        assert!(f.ide.following.stage.is_none());
     }
 
     #[test]

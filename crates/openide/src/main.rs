@@ -52,6 +52,8 @@ fn main() {
             s.run_effects(tx);
             hit
         }),
+        // With both side panels this leaves the editor 176 points: a find field still has room.
+        min_size: Some((800.0, 480.0)),
         ..AppSpec::new("OpenIDE", (1200.0, 760.0), init, app::view)
     })
     .on_key_capture(app::on_key)

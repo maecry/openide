@@ -109,15 +109,14 @@ impl Matcher {
     }
 
     /// The hits, each with where it is in `text`.
-    pub fn places(&self, text: &str) -> Vec<(Range<usize>, Hit)> {
+    pub fn places<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, Hit)> + 'a {
         let hits = self.scan(text);
         hits.map(|(at, _, h)| (at + h.start..at + h.end, h))
-            .collect()
     }
 
     #[cfg(test)]
     fn ranges(&self, text: &str) -> Vec<Range<usize>> {
-        self.places(text).into_iter().map(|(at, _)| at).collect()
+        self.places(text).map(|(at, _)| at).collect()
     }
 
     /// What goes in place of `hit`, or `None` if `line` no longer has that match. `line` is the

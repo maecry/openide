@@ -152,6 +152,9 @@ pub enum Effect {
     Blur,
     /// Give the keyboard to the editor if it is in the side bar, which closes.
     LeaveSide,
+    /// A tab closed: give the keyboard to the editor, unless the file tree has it. There the next
+    /// Delete is for a file, not for text.
+    LeaveTab,
     /// Scroll the explorer to the row with this id.
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
@@ -649,7 +652,12 @@ impl Ide {
         }
     }
 
+    /// Closes tab `i` without a question. The keyboard does not go to the next tab by itself.
     pub fn remove_tab(&mut self, i: usize) {
+        // One that is not in front may go while the user types in the one that is.
+        if self.active == Some(i) {
+            self.unfocus_docs();
+        }
         self.docs.remove(i);
         self.active = match self.active {
             Some(a) if a > i => Some(a - 1),
@@ -806,22 +814,26 @@ impl Ide {
                     self.shut_down();
                     tx.close_window()
                 }
+                // Rune leaves the keyboard where it was if this field has no room, and what is typed
+                // for it must not get into the file. So the file loses the keyboard first. In one
+                // frame with the focus the blur would be lost.
+                Effect::Focus(find::QUERY) if !tx.focus_within(find::QUERY) => {
+                    tx.blur();
+                    tx.after_presented(|_: &mut Ide, _, tx| tx.focus(find::QUERY, false));
+                }
                 Effect::Focus(key) => {
                     tx.focus(self.editor_key(key), false);
-                    if key == find::QUERY {
-                        // Rune leaves the keyboard where it was if the field has no room, and what
-                        // is typed for it must not get into the file. Known only after the frame.
-                        tx.after_presented(|_: &mut Ide, _, tx| {
-                            if !tx.focus_within(find::QUERY) {
-                                tx.blur();
-                            }
-                        });
-                    }
                 }
                 Effect::Blur => tx.blur(),
                 Effect::LeaveSide => {
                     if tx.focus_within("side/explorer") || tx.focus_within("side/Search") {
                         self.focus_editor();
+                        self.run_effects(tx);
+                    }
+                }
+                Effect::LeaveTab => {
+                    if !tx.focus_within("explorer/tree") {
+                        self.effects.push(Effect::Focus("editor/code"));
                         self.run_effects(tx);
                     }
                 }
@@ -1649,6 +1661,34 @@ mod tests {
         f.answer("openide.close.discard");
         assert_eq!((f.names().len(), f.ide.active), (0, None));
         assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), "text\n");
+    }
+
+    #[test]
+    fn closing_a_tab_from_the_file_tree_leaves_the_keyboard_there() {
+        use crate::testing::{click, place, window};
+        const CLOSE: &str = "workbench.action.closeActiveEditor";
+        for left_focused in [false, true] {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            f.open("a.txt");
+            f.open("b.txt");
+            let mut rt = window(f.ide);
+            click(&mut rt, "b.txt");
+            assert_eq!(place(&mut rt), Place::Explorer);
+            // As if the caret had been in it when another file came to the front.
+            rt.state.docs[0].text.focused = left_focused;
+            rt.update(|s, tx| run_command(s, CLOSE, tx));
+            assert_eq!(front(&rt.state).as_deref(), Some("a.txt"));
+            assert_eq!(place(&mut rt), Place::Explorer, "{left_focused}");
+        }
+        // From the editor it goes on to the next one.
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.ide.open_for_user(&f.path("b.txt"));
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        assert_eq!(place(&mut rt), Place::Editor);
+        rt.update(|s, tx| run_command(s, CLOSE, tx));
+        assert_eq!(place(&mut rt), Place::Editor);
     }
 
     #[test]

@@ -76,6 +76,7 @@ App::new(AppSpec {
 - A document whose path changes gets another editor element, so the keyboard is lost to the next one: push `Effect::Focus("editor/code")` (`Ide::save_as`).
 - Nothing tells state that the system theme changed; read `cx.system_dark()` in the view.
 - Handlers take `|s: &mut Ide|` or `|s: &mut Ide, tx: &mut Tx|`; state changes there re-run `view`.
+- `AppSpec::min_size` is the smallest window (`None`: 420 x 400). Ours leaves the find field room; headless `--size` ignores it.
 - Children do not shrink by default. A growing scroll area needs `.grow(1.0).min_h(0.0)`.
 
 ## Keys and commands
@@ -94,7 +95,11 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
 - When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.
 - `tx.focus` on an element without room (or not shown) does nothing: the keyboard stays where it was, so typing can go into the file. To notice, look at
-  `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost.
+  `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost:
+  blur first and focus in `after_presented`, as `Effect::Focus(find::QUERY)` does.
+- An editor mounts with the keyboard if its `TextEdit::focused` is still set. `Ide::remove_tab` clears it; what closes a tab pushes `Effect::LeaveTab`,
+  which leaves a keyboard in the file tree there. A press on what has no focus of its own takes the keyboard from a field, unless an element around
+  it has `.preserve_focus_on_press(true)`.
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
 
 ## Components (`.build(k)` returns an `El`; `.key(..)` as noted)

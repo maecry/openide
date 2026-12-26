@@ -15,6 +15,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         .w_full()
         .h_full()
         .min_w(0.0)
+        // The find bar needs more room than a narrow window has for it.
+        .clip_x()
         .fill(k.c.bg_base);
     if !s.docs.is_empty() {
         pane = pane.child(tabs(s, strip_width, k));
@@ -139,7 +141,9 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             run_command(s, "workbench.action.closeActiveEditor", tx);
         })
         .on_reorder(|s: &mut Ide, r: TabReorder, _| s.move_tab(r.from, r.to))
-        .build(k);
+        .build(k)
+        // Closing a tab with its button leaves the keyboard in the file tree.
+        .preserve_focus_on_press(true);
     row()
         .w_full()
         .h(40.0)
