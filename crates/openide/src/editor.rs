@@ -1,6 +1,6 @@
 //! The centre of the window: tabs, the notice bar, and the editor of the active document.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, Kit, file_icon};
 use rune_theme_opencode::icons;
@@ -69,7 +69,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                 .color(k.c.text_faint),
         ),
     };
-    pane.child(
+    // What the inline edit hangs from.
+    pane.child(el().key("editor/top").w_full().h(0.0)).child(
         col()
             .key("editor/body")
             .w_full()

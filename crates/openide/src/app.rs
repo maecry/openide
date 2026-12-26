@@ -11,6 +11,7 @@ use rune::{
     CloseResponse, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx, Waker, col, el,
     row,
 };
+use rune_kit::diff::DiffState;
 use rune_kit::shell::{PaneState, SplitView, TabDragState};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
@@ -19,6 +20,7 @@ use crate::agent_panel::{self, AgentPanel};
 use crate::commands::Commands;
 use crate::doc::{Doc, Opened};
 use crate::find;
+use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
@@ -56,6 +58,8 @@ pub struct Ide {
     pub stale_folders: HashSet<String>,
     pub settings: Settings,
     pub agent: AgentPanel,
+    /// The rewrite under review, for `DiffView`, which needs it to be always there.
+    pub inline_diff: DiffState,
     waker: Arc<OnceLock<Waker>>,
 }
 
@@ -68,6 +72,7 @@ pub enum Overlay {
     Models(Picker),
     /// Its state is in `Ide::settings`.
     Settings,
+    InlineEdit(InlineEdit),
 }
 
 /// A question. Each button runs a command; Escape runs `openide.confirm.cancel`.
@@ -122,6 +127,7 @@ impl Ide {
             watch: None,
             stale_folders: HashSet::new(),
             settings: Settings::new(),
+            inline_diff: DiffState::default(),
             waker,
         }
     }
@@ -478,7 +484,11 @@ pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
 /// Takes in what background threads sent. True if the state changed. Each part of the app that has
 /// a thread adds its pump here; `|`, not `||`, so that all of them run.
 pub fn poll(ide: &mut Ide) -> bool {
-    ide.pump_watch() | ide.pump_file_list() | ide.pump_settings() | ide.pump_agent()
+    ide.pump_watch()
+        | ide.pump_file_list()
+        | ide.pump_settings()
+        | ide.pump_agent()
+        | ide.pump_inline_edit()
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -546,6 +556,8 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     }
     quick_open::view(s, k, &mut layer);
     settings::view(s, k, &mut layer);
+    let width = cx.layout_size("editor/top").map(|z| z[0]);
+    inline_edit::view(s, width, k, &mut layer);
     rune_kit::root(
         col()
             .w_full()

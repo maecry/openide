@@ -108,6 +108,15 @@ impl Commands {
             s.answer_agent(Decision::AllowSession)
         });
         add("openide.agent.deny", "", |s| s.answer_agent(Decision::Deny));
+        add(
+            "openide.inlineEdit.start",
+            "Edit Selection",
+            Ide::start_inline_edit,
+        );
+        add("openide.inlineEdit.submit", "", Ide::submit_inline_edit);
+        add("openide.inlineEdit.accept", "", Ide::accept_inline_edit);
+        // Also closes the prompt and cancels the request: whatever Escape means at that point.
+        add("openide.inlineEdit.reject", "", Ide::close_inline_edit);
         add("openide.provider.add", "Add Model Provider", Ide::start_add);
         add("openide.provider.confirmAdd", "", Ide::confirm_add);
         add("openide.provider.cancelAdd", "", Ide::cancel_add);
@@ -139,6 +148,7 @@ impl Commands {
         c.bind("mod+shift+p", "workbench.action.showCommands");
         c.bind("mod+g", "workbench.action.gotoLine");
         c.bind("mod+f", "actions.find");
+        c.bind("mod+k", "openide.inlineEdit.start");
         c.bind("mod+,", "workbench.action.openSettings");
         c.bind("f3", "editor.action.nextMatchFindAction");
         c.bind("shift+f3", "editor.action.previousMatchFindAction");

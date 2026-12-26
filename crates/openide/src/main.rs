@@ -7,6 +7,7 @@ mod doc;
 mod editor;
 mod explorer;
 mod find;
+mod inline_edit;
 mod keys;
 mod quick_open;
 mod settings;

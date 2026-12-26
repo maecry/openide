@@ -2,10 +2,20 @@
 
 OpenIDE is a native code editor written in Rust: a VS Code style layout, the opencode look, and a coding agent that works with the model provider you choose. The interface is built on [Rune](https://github.com/anomalyco/rune), so there is no browser engine inside.
 
-**Status: pre-alpha.** Today it opens one window with a file tree and an editor. Windows comes first; other systems are untested.
+**Status: pre-alpha.** Windows comes first; other systems are untested.
+
+**What works today:** a file tree, tabs, an editor with find, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, and editing the selection with an instruction (Ctrl+K).
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+K | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
+| Ctrl+P, Ctrl+Shift+P, Ctrl+G | Go to file, show all commands, go to line |
+| Ctrl+F, F3, Shift+F3 | Find, next, previous |
+| Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
+| Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
 
 **Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
-**Adding a provider:** not available yet. The plan is a settings screen where you enter a provider's address and API key; keys will be stored in the Windows Credential Manager, never in a file.
+**Adding a provider:** open Settings (Ctrl+,), enter the provider's address and API key, and choose a model. Keys are stored in the Windows Credential Manager, never in a file.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.

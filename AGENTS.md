@@ -112,6 +112,7 @@ CodeEditor::new(&s.code).key("editor/code").label("Editor").language("rust").scr
 DiffView::new(|s: &Ide| &s.diff, |s: &mut Ide| &mut s.diff).build(s, k)      // set_mode(DiffMode::Split) for two columns: compiled only
 // `DiffView` never shows a difference in \r or a file with a NUL (`agent_panel::visible_texts` spells them out). Long lines hide to the right unless
 // `state.set_wrap(true)`. Scroll bars are hidden while idle: say so if something important may be cut.
+// It also cuts every line at 4096 bytes, even when wrapping, and one byte can become four (`agent_panel::split_long_lines`).
 Markdown::new(text).key("agent/message-0").build(k)     // loads no images; links do nothing without .on_link
 TextArea::new(&s.input).width(None).auto_grow(2, 8).on_edit(..).on_submit(|s: &mut Ide, tx| ..)   // Enter submits, Shift+Enter is a new line
 Collapsible::new("title", open).key("agent/tool-0").on_toggle(|s: &mut Ide| ..).child(body).build(k)  // the header's key becomes "agent/tool-0-trigger"
@@ -134,6 +135,9 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   keys to the field: `rune_kit::list_nav::NavPolicy::search_list(false).decode(ev, 10)` in the input's `on_key_preview` (`quick_open.rs`).
 - A `Dialog`'s body has no padding: `.body_padded(true)`. A `Select` in it is built into the same `layer`, before the dialog; its trigger is keyed
   `<key>-trigger`, its rows `<key>-option-<id>` (`Select::options` with `SelectOption::new(id, label)`).
+- Box at an element: `Popover::new(key).anchor_key("editor/top").width(w).open(true).close_on_escape(true).on_close_tx(..).child(..).build_overlay(k, &mut layer)`
+  (`inline_edit.rs`). Its scrim blocks the rest of the window; a press on it closes, like Escape. It shrinks to a narrow `.boundary(key)`.
+- Enter does **not** press a focused button, only Space does. Add `.press_on_return()` to the built button. A held Enter then presses nothing.
 - Give a form that replaces another its own `.key(..)`, or Rune takes the fields of one for those of the other ("unkeyed sibling shift").
 - Secrets: `SecretInput` in state (no `Clone`, wiped on drop, `take_secret()` moves it out), drawn with
   `TextInput::new(s.key.as_secure_edit()).secure().on_edit(|s| s.key.as_secure_edit_mut())`. Bullets on screen, no text in the dump.
