@@ -114,11 +114,31 @@ impl Ide {
 
     /// The clipboard arrives later, so this names the terminal that was asked about.
     pub fn pasted(&mut self, id: u64, text: &str) {
+        if let Some(t) = self.terminals.iter().find(|t| t.id == id) {
+            let bracketed = t.bracketed_paste();
+            // Looking for one takes a moment.
+            let has_child = bracketed && t.has_child();
+            self.send_or_ask(id, check_paste(text, bracketed, has_child));
+        }
+    }
+
+    /// Text from an input method is typed, so no program is told that it was pasted.
+    fn composed(&mut self, text: &str) {
+        let Some(t) = self.terminal() else { return };
+        let id = t.id;
+        let typed = match text {
+            "\n" | "\r" | "\r\n" => Paste::Send(b"\r".to_vec()),
+            _ => check_paste(text, false, false),
+        };
+        self.send_or_ask(id, typed);
+    }
+
+    fn send_or_ask(&mut self, id: u64, paste: Paste) {
         if let Some(t) = self.terminals.iter_mut().find(|t| t.id == id)
             && t.asked_paste.is_none()
             && !t.exited()
         {
-            match check_paste(text, t.bracketed_paste()) {
+            match paste {
                 Paste::Send(bytes) => t.write(&bytes),
                 Paste::Ask(text) => {
                     t.asked_paste = Some(text);
@@ -134,7 +154,7 @@ impl Ide {
             && send
         {
             // Asked again: the program may be another one by now.
-            let bytes = encode_paste(&text, t.bracketed_paste());
+            let bytes = encode_paste(&text, t.bracketed_paste() && t.has_child());
             t.write(&bytes);
         }
         self.effects.push(Effect::Focus(VIEW));
@@ -218,8 +238,8 @@ pub fn on_ime(s: &mut Ide, ime: &Ime, tx: &mut Tx) -> bool {
     if !tx.focus_within(VIEW) || s.terminal().is_none_or(|t| t.asked_paste.is_some()) {
         return false;
     }
-    if let (Ime::Commit(text), Some(t)) = (ime, s.terminal()) {
-        t.write(text.as_bytes());
+    if let Ime::Commit(text) = ime {
+        s.composed(text);
     }
     matches!(ime, Ime::Commit(_) | Ime::Preedit(..))
 }
@@ -373,6 +393,18 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
     panel
 }
 
+fn what_runs(pasted: &str) -> String {
+    let lines = match pasted.matches('\n').count() {
+        1 => "1 line".to_owned(),
+        n => format!("{n} lines"),
+    };
+    if pasted.ends_with('\n') {
+        format!("{lines} would run.")
+    } else {
+        format!("{lines} would run, and the last one would wait for Enter.")
+    }
+}
+
 /// Asks before a paste that a program would take as several commands.
 fn ask_paste(pasted: &str, k: &Kit, layer: &mut Vec<El>) {
     let button = |label, variant, key: &'static str, send| {
@@ -384,8 +416,8 @@ fn ask_paste(pasted: &str, k: &Kit, layer: &mut Vec<El>) {
     };
     let shown = &pasted[..pasted.floor_char_boundary(SHOWN)];
     let mut about = format!(
-        "The program in the terminal takes each line end as Enter, so {} lines would run one after the other.",
-        pasted.lines().count()
+        "The program in the terminal takes each line end as Enter. {}",
+        what_runs(pasted)
     );
     if shown.len() < pasted.len() {
         about += &format!(
@@ -696,6 +728,74 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(shows(&ide, "yes-1") && !shows(&ide, "no") && !shows(&ide, "xecho"));
+    }
+
+    #[test]
+    fn composed_text_is_checked_like_a_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        start(&mut ide, dir.path());
+        // As a key, Ctrl+C would throw the line away.
+        ide.composed("echo com\x03posed-ok");
+        assert!(ide.terminals[0].asked_paste.is_none());
+        ide.composed("\n");
+        wait_for(|| {
+            let rows = ide.terminals[0].screen().rows;
+            let line = |r: &Vec<Run>| r.iter().map(|r| r.text.as_str()).collect::<String>();
+            rows.iter().any(|r| line(r).starts_with("composed-ok"))
+        });
+        ide.composed("a\nb");
+        assert_eq!(ide.terminals[0].asked_paste.as_deref(), Some("a\nb"));
+    }
+
+    #[test]
+    fn the_question_says_what_runs() {
+        assert_eq!(what_runs("a\nb\n"), "2 lines would run.");
+        assert_eq!(
+            what_runs("a\nb"),
+            "1 line would run, and the last one would wait for Enter."
+        );
+    }
+
+    #[test]
+    fn a_leftover_paste_mode_does_not_skip_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mode.txt"), "\x1b[?2004h").unwrap();
+        let mut ide = Ide::new(dir.path().join("config.json"));
+        start(&mut ide, dir.path());
+        let id = ide.terminals[0].id;
+        let print: &[u8] = if cfg!(windows) {
+            b"type mode.txt\r"
+        } else {
+            b"cat mode.txt\r"
+        };
+        ide.terminals[0].write(print);
+        wait_for(|| ide.terminals[0].bracketed_paste());
+        // On other systems `cat` may still be ending.
+        wait_for(|| !ide.terminals[0].has_child());
+        ide.pasted(id, "echo a\necho b\n");
+        assert!(ide.terminals[0].asked_paste.is_some());
+        ide.answer_paste(false);
+
+        // With a program in the shell the mode counts.
+        let wait: &[u8] = if cfg!(windows) {
+            b"ping -n 60 127.0.0.1\r"
+        } else {
+            b"sleep 60\r"
+        };
+        ide.terminals[0].write(wait);
+        wait_for(|| ide.terminals[0].has_child());
+        assert!(ide.terminals[0].bracketed_paste());
+        ide.pasted(id, "a\nb\n");
+        assert!(ide.terminals[0].asked_paste.is_none());
+    }
+
+    fn wait_for(mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed().as_secs() < 10, "waited too long");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

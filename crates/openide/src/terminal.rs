@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Instant;
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, VoidListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -21,9 +21,10 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{
-    Color as Ansi, CursorShape, NamedColor, Processor, Rgb, StdSyncHandler,
+    Color as Ansi, CursorShape, Handler, NamedColor, Processor, Rgb, StdSyncHandler,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::app::Wake;
 
@@ -162,7 +163,12 @@ impl Shared {
             Some(bytes) => output.apply(&mut *term, bytes),
             None => output.parser.stop_sync(&mut *term),
         }
-        for event in lock(&self.events.0).drain(..) {
+        let Asked { replies, title } = std::mem::take(&mut *lock(&self.events.0));
+        if let Some(title) = title {
+            let shown = title.chars().filter(|c| !c.is_control()).take(200);
+            *lock(&self.title) = shown.collect();
+        }
+        for event in replies {
             let reply = match event {
                 Event::PtyWrite(text) => text,
                 Event::ColorRequest(index, format) => {
@@ -172,15 +178,6 @@ impl Shared {
                         Some(color) => format(color),
                         None => continue,
                     }
-                }
-                Event::Title(title) => {
-                    let shown = title.chars().filter(|c| !c.is_control()).take(200);
-                    *lock(&self.title) = shown.collect();
-                    continue;
-                }
-                Event::ResetTitle => {
-                    lock(&self.title).clear();
-                    continue;
                 }
                 _ => continue,
             };
@@ -194,79 +191,242 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What the screen model asks for, in order. Clipboard requests are not answered.
-#[derive(Clone, Default)]
+/// What the screen model asks for. Clipboard requests are not answered.
 // shortcut: on Windows 11 its console host answers DA1 and drops colour queries before they get here
 // (checked on build 26300), ship a newer conpty.dll if programs there must know the theme.
-struct Events(Arc<Mutex<Vec<Event>>>);
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Asked>>);
+
+#[derive(Default)]
+struct Asked {
+    /// Queries, in order.
+    replies: Vec<Event>,
+    /// The newest title, if there is one. Empty is none.
+    title: Option<String>,
+}
 
 impl EventListener for Events {
     fn send_event(&self, event: Event) {
-        // The others are many, and would take the room of these.
-        if !matches!(
-            event,
-            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::Title(_) | Event::ResetTitle
-        ) {
-            return;
-        }
-        let mut waiting = lock(&self.0);
-        if waiting.len() < WRITES {
-            waiting.push(event);
+        let mut asked = lock(&self.0);
+        match event {
+            Event::Title(title) => asked.title = Some(title),
+            Event::ResetTitle => asked.title = Some(String::new()),
+            Event::PtyWrite(_) | Event::ColorRequest(..) if asked.replies.len() < WRITES => {
+                asked.replies.push(event);
+            }
+            _ => {}
         }
     }
 }
 
-/// The way of the program's output to the screen model, which itself sets no limit to some things.
+/// The way of the program's output to the screen model.
 #[derive(Default)]
 struct Output {
-    filter: OscFilter,
+    filter: Filter,
     parser: Processor<StdSyncHandler>,
 }
 
 impl Output {
     fn apply<T: EventListener>(&mut self, term: &mut Term<T>, bytes: &[u8]) {
+        // Output that is held back may still change the mode.
+        if self.parser.sync_bytes_count() == 0 {
+            self.filter.no_wrap = !term.mode().contains(TermMode::LINE_WRAP);
+        }
         self.parser.advance(term, &self.filter.pass(bytes));
-        // shortcut: a row that scrolls away within the same chunk keeps its marks, look at the
-        // scrollback too if that is ever used to fill the memory.
-        for line in 0..term.screen_lines() as i32 {
-            for cell in &mut term.grid_mut()[Line(line)] {
-                if cell.zerowidth().is_some_and(|m| m.len() > MARKS) {
-                    cell.extra = None;
-                }
-            }
+    }
+}
+
+/// Takes out what the screen model would store without a limit: long OSC strings, links (which are
+/// not used here), and marks beyond `MARKS` on a character. Marks count only right after their
+/// character: once the cursor may have moved, they could pile up on any cell.
+///
+/// It follows the parser, which knows only the two-byte forms of the OSC introducer and terminator:
+/// treating the one-character forms alike would eat plain text.
+struct Filter {
+    state: State,
+    /// The start of a character.
+    partial: Vec<u8>,
+    marks_left: usize,
+    /// The parser's last character is a mark, which a program can have repeated.
+    after_mark: bool,
+    /// Wide characters may not be drawn for want of room, so that marks go to the one before.
+    no_wrap: bool,
+    /// Tells how wide the screen model takes a character to be.
+    probe: Term<VoidListener>,
+}
+
+enum State {
+    Text,
+    Escape,
+    /// Until a byte from `end` to `~`. `seven`: there is a 7 in it, as in the mode for wrapping.
+    Sequence {
+        end: u8,
+        seven: bool,
+    },
+    Osc {
+        len: usize,
+        eight: bool,
+    },
+    /// Another kind of string, which the parser skips.
+    Skipped,
+}
+
+impl Default for Filter {
+    fn default() -> Filter {
+        let config = Config {
+            scrolling_history: 0,
+            ..Config::default()
+        };
+        Filter {
+            state: State::Text,
+            partial: Vec::new(),
+            marks_left: 0,
+            after_mark: false,
+            no_wrap: false,
+            probe: Term::new(config, &Size { cols: 4, rows: 1 }, VoidListener),
         }
     }
 }
 
-/// Cuts OSC strings at `OSC_MAX`. It follows the parser, which knows only the two-byte forms of
-/// the introducer and terminator: treating the one-character forms alike would eat plain text.
-#[derive(Default)]
-enum OscFilter {
-    #[default]
-    Text,
-    Escape,
-    Osc(usize),
-}
-
-impl OscFilter {
+impl Filter {
     fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let keep = |&byte: &u8| {
-            let mut keep = true;
-            *self = match (&*self, byte) {
-                (_, 0x1b) => OscFilter::Escape,
-                (_, 0x18 | 0x1a) | (OscFilter::Text, _) => OscFilter::Text,
-                (OscFilter::Escape, b']') => OscFilter::Osc(0),
-                (OscFilter::Escape, b' '..=b'~') => OscFilter::Text,
-                (OscFilter::Escape, _) => OscFilter::Escape,
-                (OscFilter::Osc(_), 0x07) => OscFilter::Text,
-                (OscFilter::Osc(n), _) => {
-                    keep = *n < OSC_MAX;
-                    OscFilter::Osc(n + usize::from(keep))
-                }
-            };
-            keep
+        let mut out = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            if !byte.is_ascii() && !matches!(self.state, State::Escape | State::Osc { .. }) {
+                self.part(byte, &mut out);
+            } else {
+                self.cut_short(&mut out);
+                out.extend(self.ascii(byte));
+            }
+        }
+        out
+    }
+
+    /// Any byte outside of text, and ASCII there.
+    fn ascii(&mut self, byte: u8) -> Option<u8> {
+        if matches!(self.state, State::Text) && matches!(byte, b' '..=b'~') {
+            self.printed(1);
+            return Some(byte);
+        }
+        self.marks_left = 0;
+        self.state = match (&self.state, byte) {
+            (_, 0x1b) => State::Escape,
+            (_, 0x18 | 0x1a) | (State::Osc { .. }, 0x07) => State::Text,
+            (State::Escape, b'[') => State::Sequence {
+                end: b'@',
+                seven: false,
+            },
+            (State::Escape, b']') => State::Osc {
+                len: 0,
+                eight: false,
+            },
+            (State::Escape, b'P' | b'X' | b'^' | b'_') => State::Skipped,
+            (State::Escape, b' '..=b'/') => State::Sequence {
+                end: b'0',
+                seven: false,
+            },
+            (State::Escape, b'0'..=b'~') => State::Text,
+            (&State::Sequence { end, seven }, b' '..=b'~') if byte >= end => {
+                self.no_wrap |= seven && byte == b'l';
+                self.state = State::Text;
+                // Repeating a mark becomes a sequence that means nothing.
+                let repeat = end == b'@' && byte == b'b' && self.after_mark;
+                return Some(if repeat { b'y' } else { byte });
+            }
+            (&State::Sequence { end, seven }, _) => State::Sequence {
+                end,
+                seven: seven || byte == b'7',
+            },
+            // The parser skips these, but they would hide an 8 from here.
+            (State::Osc { .. }, 0..b' ') => return None,
+            (&State::Osc { len, eight }, _) => {
+                let link = len == 1 && eight && byte == b';';
+                let keep = len < OSC_MAX && !link;
+                self.state = State::Osc {
+                    len: if keep { len + 1 } else { OSC_MAX },
+                    eight: len == 0 && byte == b'8',
+                };
+                return keep.then_some(byte);
+            }
+            (State::Text, _) => State::Text,
+            (State::Escape, _) => State::Escape,
+            (State::Skipped, _) => State::Skipped,
         };
-        bytes.iter().copied().filter(keep).collect()
+        Some(byte)
+    }
+
+    /// A byte of a character that has several.
+    fn part(&mut self, byte: u8, out: &mut Vec<u8>) {
+        let first = byte >= 0xc0;
+        if first {
+            self.cut_short(out);
+        } else if self.partial.is_empty() {
+            out.push(byte);
+            return;
+        }
+        self.partial.push(byte);
+        let len = match self.partial[0] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        if self.partial.len() < len {
+            return;
+        }
+        let c = str::from_utf8(&self.partial)
+            .ok()
+            .and_then(|s| s.chars().next());
+        let Some(c) = c else {
+            return self.cut_short(out);
+        };
+        let mut keep = true;
+        if c.is_control() {
+            self.marks_left = 0;
+        } else {
+            match self.width(c) {
+                0 => {
+                    keep = self.marks_left > 0;
+                    self.marks_left = self.marks_left.saturating_sub(1);
+                    self.after_mark |= keep;
+                }
+                width => self.printed(width),
+            }
+        }
+        if keep {
+            out.append(&mut self.partial);
+        }
+        self.partial.clear();
+    }
+
+    /// The parser puts a replacement character for one that is not complete.
+    fn cut_short(&mut self, out: &mut Vec<u8>) {
+        if !self.partial.is_empty() {
+            out.append(&mut self.partial);
+            self.printed(1);
+        }
+    }
+
+    fn printed(&mut self, width: usize) {
+        if matches!(self.state, State::Text) {
+            self.after_mark = false;
+            if width == 1 || !self.no_wrap {
+                self.marks_left = MARKS;
+            }
+        }
+    }
+
+    fn width(&mut self, c: char) -> usize {
+        if in_font(c) {
+            return 1;
+        }
+        self.probe.carriage_return();
+        self.probe.input(c);
+        let width = self.probe.grid().cursor.point.column.0;
+        if width == 0 {
+            self.probe.grid_mut()[Line(0)][Column(0)].extra = None;
+        }
+        width
     }
 }
 
@@ -508,6 +668,26 @@ impl Terminal {
             .lock()
             .mode()
             .contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Whether the shell runs a program, which may be the one that reads.
+    // shortcut: one in the background, or with a window of its own, counts too: a paste goes unasked
+    // then if the mode is on. Ask the console which process reads if that must be exact.
+    pub fn has_child(&self) -> bool {
+        let (Some(pid), Ok(mut system)) = (self.pid().map(Pid::from_u32), System::new()) else {
+            return false;
+        };
+        let kind = ProcessRefreshKind::nothing();
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        let Some(shell) = system.process(pid) else {
+            return false;
+        };
+        system.processes().values().any(|p| {
+            // An older one is the child of a process that had the same id.
+            p.parent() == Some(pid)
+                && p.start_time() >= shell.start_time()
+                && !p.name().eq_ignore_ascii_case("conhost.exe")
+        })
     }
 
     /// Starts a selection at a cell: by characters, or by words or lines for 2 or 3 clicks.
@@ -788,10 +968,12 @@ pub enum Paste {
     Ask(String),
 }
 
-pub fn check_paste(text: &str, bracketed: bool) -> Paste {
+/// `bracketed` is only what the output said last: a program that crashed leaves it on, and a file
+/// that is printed can set it. So it counts only while there is a program besides the shell.
+pub fn check_paste(text: &str, bracketed: bool, has_child: bool) -> Paste {
     let text = pasteable(text);
     let line = text.strip_suffix('\r').unwrap_or(&text);
-    if bracketed {
+    if bracketed && has_child {
         Paste::Send(encode_paste(&text, true))
     } else if line.contains('\r') {
         Paste::Ask(text.replace('\r', "\n"))
@@ -885,7 +1067,6 @@ pub fn path_links(line: &str) -> Vec<(Range<usize>, String, Option<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::event::VoidListener;
     use std::time::Duration;
 
     fn text(row: &[Run]) -> String {
@@ -1061,7 +1242,7 @@ mod tests {
             "\x1b]4;110;rgb:8787/afaf/d7d7\x07"
         );
         // Events that need no answer do not take the place of one.
-        let busy = b"\x1b[?1000h".repeat(2 * WRITES);
+        let busy = b"\x1b[?1000h\x1b]0;t\x07".repeat(2 * WRITES);
         assert_eq!(replies(&[&[&busy[..], b"\x1b[c"].concat()]), "\x1b[?6c");
         // More than fit are dropped, not kept.
         assert_eq!(replies(&[&b"\x1b[c".repeat(5000)]).len(), WRITES * 5);
@@ -1070,7 +1251,7 @@ mod tests {
     #[test]
     fn long_osc_strings_are_cut() {
         let filter = |pieces: &[&[u8]]| {
-            let mut filter = OscFilter::default();
+            let mut filter = Filter::default();
             let out: Vec<u8> = pieces.iter().flat_map(|p| filter.pass(p)).collect();
             out
         };
@@ -1110,15 +1291,8 @@ mod tests {
         output.apply(&mut term, &b"\x1b[22t".repeat(5000));
         // The title that each push has kept.
         output.apply(&mut term, b"\x1b[23t");
-        let titles = events.0.lock().unwrap();
-        assert_eq!(titles.len(), 2);
-        for event in titles.iter() {
-            assert!(
-                matches!(event, Event::Title(t) if t.len() <= OSC_MAX),
-                "{event:?}"
-            );
-        }
-        drop(titles);
+        let title = events.0.lock().unwrap().title.take().unwrap();
+        assert!(title.starts_with('t') && title.len() <= OSC_MAX);
 
         // One cell with ever more accents, and one with a few.
         output.apply(&mut term, "e\u{301}\u{302}\r\na".as_bytes());
@@ -1128,6 +1302,111 @@ mod tests {
         let screen = read_screen(&term);
         assert_eq!(screen.rows[0][0].text, "e\u{301}\u{302}");
         assert!(screen.rows[1][0].text.chars().count() <= 1 + MARKS);
+    }
+
+    /// The most marks in any cell, the scrollback included, and whether any cell has a link.
+    fn kept(term: &Term<VoidListener>) -> (usize, bool) {
+        let (mut marks, mut link) = (0, false);
+        for line in term.topmost_line().0..term.screen_lines() as i32 {
+            for cell in &term.grid()[Line(line)] {
+                marks = marks.max(cell.zerowidth().map_or(0, <[char]>::len));
+                link |= cell.hyperlink().is_some();
+            }
+        }
+        (marks, link)
+    }
+
+    #[test]
+    fn links_are_not_kept() {
+        let link = |end: &str| format!("\x1b]8;;http://a/{}{end}x\x1b]8;;{end}y", "u".repeat(3000));
+        for link in [
+            link("\x07"),
+            link("\x1b\\"),
+            link("\x07").replace("8;;", "8;id=1;"),
+        ] {
+            for size in [1, 7, link.len()] {
+                let mut term = feed(80, 24, b"");
+                let mut output = Output::default();
+                for piece in link.as_bytes().chunks(size) {
+                    output.apply(&mut term, piece);
+                }
+                assert!(!kept(&term).1);
+                assert_eq!(read_screen(&term).rows[0][0].text.trim_end(), "xy");
+            }
+        }
+        // The parser skips control characters inside, so this is a link to it too.
+        assert!(!kept(&feed(80, 24, b"\x1b]\x018\x00;;http://a/\x07x")).1);
+        // Neither 80 nor a colour with an 8 in it is a link.
+        assert_eq!(
+            replies(&[b"\x1b]4;8;?\x07"]),
+            "\x1b]4;8;rgb:0707/0808/0909\x07"
+        );
+    }
+
+    #[test]
+    fn marks_do_not_pile_up_even_out_of_sight() {
+        let mark = "\u{301}";
+        let many = mark.repeat(5000);
+        let away = "\r\n".repeat(30);
+        let (sync, done) = ("\x1b[?2026h", "\x1b[?2026l");
+        for attack in [
+            format!("e{many}{away}"),
+            format!("{sync}e{many}{away}{done}"),
+            // Held back until the time limit.
+            format!("{sync}e{many}{away}"),
+            // Escapes, controls and a string in between.
+            format!(
+                "e{}{away}",
+                format!("{mark}\x1b[0m{mark}\x07\x1bPa\x1b\\").repeat(500)
+            ),
+            // Goes elsewhere to print, and comes back.
+            format!(
+                "e{}{away}",
+                format!("\x1b[9Gx\x1b[2G{}", mark.repeat(32)).repeat(100)
+            ),
+            format!("ab{}{away}", format!("\x08{}", mark.repeat(32)).repeat(100)),
+            // Repeats the last character.
+            format!("e{mark}\x1b[5000b{away}"),
+            format!("e{mark}\x1b[5000\x07b{away}"),
+            // Wide characters that are not drawn for want of room.
+            format!(
+                "\x1b[?7l\x1b[80Ge{}{away}",
+                format!("\u{6f22}{}", mark.repeat(32)).repeat(100)
+            ),
+            format!(
+                "\x1b[?25;07l\x1b[80Ge{}\x1b[?1007h{away}",
+                format!("\x1b[7h\u{6f22}{}", mark.repeat(32)).repeat(100)
+            ),
+            // Broken characters between.
+            format!("e{}{away}", format!("{mark}\u{85}{mark}\x7f").repeat(500)),
+        ] {
+            for size in [3, attack.len()] {
+                let mut term = feed(80, 24, b"");
+                let mut output = Output::default();
+                for piece in attack.as_bytes().chunks(size) {
+                    output.apply(&mut term, piece);
+                }
+                output.parser.stop_sync(&mut term);
+                let marks = kept(&term).0;
+                assert!(marks <= MARKS, "{marks} from {attack:.30?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_passes_however_it_is_cut() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{fe0f}";
+        let text = format!(
+            "a\u{300}\u{e9}\u{6f22}\u{302}{family}\x1b[31m\u{2500}\u{e01}\u{e34}\x1b]0;\u{e9}\x07z"
+        );
+        let mut bytes = text.into_bytes();
+        // Not UTF-8, as the parser gets it: alone, cut short, and before an escape.
+        bytes.extend(b"\x85\xffa\xe2\x82b\xc3\x1b[0m\xed\xa0\x80\xf0\x9f\x91\xcc\x81c");
+        for size in 1..=bytes.len() {
+            let mut filter = Filter::default();
+            let out: Vec<u8> = bytes.chunks(size).flat_map(|p| filter.pass(p)).collect();
+            assert_eq!(out, bytes, "in pieces of {size}");
+        }
     }
 
     #[test]
@@ -1261,24 +1540,34 @@ mod tests {
     #[test]
     fn a_paste_never_presses_enter_unasked() {
         let send = |bytes: &[u8]| Paste::Send(bytes.to_vec());
-        assert_eq!(check_paste("dir", false), send(b"dir"));
+        assert_eq!(check_paste("dir", false, false), send(b"dir"));
         for one_line in ["dir\n", "dir\r\n", "dir\r", "dir\x03\n"] {
-            assert_eq!(check_paste(one_line, false), send(b"dir"), "{one_line:?}");
+            assert_eq!(
+                check_paste(one_line, false, false),
+                send(b"dir"),
+                "{one_line:?}"
+            );
         }
         assert_eq!(
-            check_paste("a\r\n\x1bb\n", false),
+            check_paste("a\r\n\x1bb\n", false, false),
             Paste::Ask("a\nb\n".into())
         );
         for several in ["a\n\n", "\ndir", "a\x00\rb"] {
-            let asked = matches!(check_paste(several, false), Paste::Ask(_));
+            let asked = matches!(check_paste(several, false, false), Paste::Ask(_));
             assert!(asked, "{several:?}");
         }
         // The program sees that these lines were pasted.
         assert_eq!(
-            check_paste("a\nb\n", true),
+            check_paste("a\nb\n", true, true),
             send(b"\x1b[200~a\rb\r\x1b[201~")
         );
-        assert_eq!(check_paste("", false), send(b""));
+        // It does not if only the shell is there, or if it never said so.
+        for (bracketed, has_child) in [(true, false), (false, true)] {
+            let asked = check_paste("a\nb\n", bracketed, has_child);
+            assert_eq!(asked, Paste::Ask("a\nb\n".into()));
+        }
+        assert_eq!(check_paste("a\n", true, false), send(b"a"));
+        assert_eq!(check_paste("", false, false), send(b""));
     }
 
     #[test]
