@@ -24,7 +24,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
-**Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
+**Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
 **Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Keys are stored in the Windows Credential Manager, never in a file. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. If you change a provider's address to another server, the saved key is removed. A key from an environment variable is not: it goes to whatever server the provider names.
 
@@ -52,6 +52,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
+- Only the folder that was open last gets its tabs back, at most 100, and only if OpenIDE was closed properly: after a crash it starts without tabs. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.
 - Follow mode shows nothing while the editor has the keyboard or the tab in front has unsaved changes.
 - A paste of several lines into WSL always asks first.
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.

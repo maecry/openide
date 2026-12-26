@@ -29,6 +29,9 @@ pub struct Config {
     pub active: Option<ActiveModel>,
     pub dark: Option<bool>,
     pub last_folder: Option<PathBuf>,
+    /// The tabs of `last_folder` when the window was last closed. Empty while it is open.
+    pub open_files: Vec<PathBuf>,
+    pub active_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -120,6 +123,8 @@ mod tests {
             }),
             dark: Some(true),
             last_folder: Some(PathBuf::from("some folder")),
+            open_files: vec!["some folder/a".into(), "b".into()],
+            active_file: Some("b".into()),
         }
     }
 
@@ -190,6 +195,15 @@ mod tests {
         let path = tmp.path().join("config.json");
         fs::write(&path, r#"{"future": 1, "dark": false}"#).unwrap();
         assert_eq!(Config::load(&path).unwrap().dark, Some(false));
+    }
+
+    #[test]
+    fn an_old_file_gets_the_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, r#"{"dark":true}"#).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.open_files.is_empty() && config.active_file.is_none());
     }
 
     #[test]

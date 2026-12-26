@@ -619,6 +619,11 @@ impl Following {
         self.preview.take_if(|p| p == path);
     }
 
+    /// Whether follow mode opened this tab and the user has not worked in it.
+    pub fn is_preview(&self, path: &Path) -> bool {
+        self.preview.as_deref() == Some(path)
+    }
+
     /// The user goes somewhere else, so the diff does not come along.
     pub fn leave(&mut self) {
         self.stage = None;

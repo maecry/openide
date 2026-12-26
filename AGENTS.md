@@ -36,6 +36,7 @@ already open, for a file, a folder or saving; `file-dialog-cancel` cancels it. W
 `directory` and `fileName`. `{"focus":false}` and `{"focus":true}` take the window's focus away and give it back (`App::on_focus`). `"wait_s":2` on a keyed step waits for the element (not verified).
 In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
 A closed `SplitView` pane stays in `elements` (opacity 0, no width, not focusable); only `accessibility` shows that it is gone.
+Headless `close_request` runs `app::on_close_request` with all it does (`shut_down`, the tab list), so it is a proper close, but the end of a run is not one.
 Headless a closed window keeps drawing, so closing shows only in a real window: `--window-script s.json` replays there (no `close_request`).
 
 ## App, state, background threads
@@ -65,6 +66,9 @@ App::new(AppSpec {
 - Closing with unsaved work: `on_close_request` opens a dialog and returns `Defer`; the dialog's button calls `tx.close_window()`, which
   closes without asking again (checked in a real window). `tx.quit()` also exists (not verified).
 - `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
+- `Config::{open_files, active_file}` are empty while a folder is open: `open_folder` clears them on disk before a file is read, so that a file that
+  stops the app does so once, and only `Ide::remember_tabs` (from `shut_down`) fills them. It reads the settings file again first and changes only its own
+  fields: another window or an editor may have written there. Restored tabs give no field the keyboard, and typing then goes nowhere.
 - `on_layout` reports only changes: state that holds a size must keep it when the rest is made anew (`AgentPanel::new_chat`).
 - A document's identity is `Doc::path`: the real path, or the relative `Untitled-1` while `Doc::untitled`, which must not reach the disk. Ask
   `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for

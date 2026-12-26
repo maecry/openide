@@ -25,7 +25,7 @@ use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::quick_open::{self, FileList, Picker};
-use crate::save::Then;
+use crate::save::{Then, same_file};
 use crate::search_view::{self, Search};
 use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
@@ -33,6 +33,9 @@ use crate::terminal::Terminal;
 use crate::terminal_view;
 use crate::watch::Watch;
 use crate::{editor, explorer};
+
+/// How many of the last tabs a start opens at most: it reads them before the window shows.
+const MAX_TABS: usize = 100;
 
 /// Makes the window poll. Call it after sending something from another thread.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -235,9 +238,10 @@ impl Ide {
     }
 
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
+    /// The last folder gets its last tabs back.
     pub fn open_start(&mut self, arg: Option<&Path>) {
         match arg {
-            Some(path) if path.is_dir() => self.open_folder(path.to_owned()),
+            Some(path) if path.is_dir() => self.open_start_folder(path.to_owned()),
             Some(path) => match canonical_file(path) {
                 Ok(path) => {
                     if let Some(parent) = path.parent() {
@@ -258,9 +262,81 @@ impl Ide {
             None => {
                 // A last folder that is gone is no error: the empty window asks for one.
                 if let Some(last) = self.cfg.last_folder.clone().filter(|p| p.is_dir()) {
-                    self.open_folder(last);
+                    self.open_start_folder(last);
                 }
             }
+        }
+    }
+
+    fn open_start_folder(&mut self, path: PathBuf) {
+        // `open_folder` clears these, on disk too, before any of the files is read.
+        let (files, active) = (self.cfg.open_files.clone(), self.cfg.active_file.clone());
+        let last = self.cfg.last_folder.clone();
+        self.open_folder(path);
+        if let (Some(folder), Some(last)) = (&self.folder, &last)
+            && same_file(folder, last)
+        {
+            self.restore_tabs(files, active);
+        }
+    }
+
+    /// Opens these again as far as they can be edited, without a word about the others. Moves no
+    /// focus. The list comes from disk and may hold anything.
+    pub fn restore_tabs(&mut self, files: Vec<PathBuf>, active: Option<PathBuf>) {
+        let notice = self.notice.take();
+        for path in files.iter().take(MAX_TABS) {
+            if self.may_restore(path) {
+                self.open_file(path);
+            }
+        }
+        self.notice = notice;
+        if let Some(i) = self
+            .docs
+            .iter()
+            .position(|d| Some(&d.path) == active.as_ref())
+        {
+            self.active = Some(i);
+        }
+    }
+
+    /// Only a plain file, and only under its real path, as `remember_tabs` wrote it: a link put in
+    /// its place since could lead anywhere.
+    fn may_restore(&self, path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        // Refused before touching the disk: a server gets the user's credentials, and one that is
+        // away holds up the start.
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            && !self.is_inside(path)
+        {
+            return false;
+        }
+        path.is_file() && canonical_file(path).is_ok_and(|real| same_file(&real, path))
+    }
+
+    /// Writes down which files are open, for the next start. Only paths of files, never a text.
+    // shortcut: only on closing, so a crash loses the list since the last proper close; write it
+    // whenever a tab opens or closes if that is missed.
+    pub fn remember_tabs(&mut self) {
+        // Without a folder the list still is that of the last one, which may only be away.
+        let (None, Some(folder)) = (&self.cfg_error, &self.folder) else {
+            return;
+        };
+        // Not `self.cfg`: another window or an editor may have written settings since.
+        let Ok(mut cfg) = Config::load(&self.cfg_path) else {
+            return;
+        };
+        // A path that is no Unicode would make the whole file unwritable.
+        let kept = |d: &&Doc| {
+            !d.untitled && !self.following.is_preview(&d.path) && d.path.to_str().is_some()
+        };
+        cfg.open_files = (self.docs.iter().filter(kept))
+            .map(|d| d.path.clone())
+            .collect();
+        cfg.active_file = self.active_doc().filter(kept).map(|d| d.path.clone());
+        cfg.last_folder = Some(folder.clone());
+        if let Err(e) = cfg.save(&self.cfg_path) {
+            self.notice = Some(format!("Could not save the settings: {e}"));
         }
     }
 
@@ -294,6 +370,9 @@ impl Ide {
         self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
         self.cfg.last_folder = Some(root.clone());
+        // They are of the folder before. Only `remember_tabs` writes them, for a closed window.
+        self.cfg.open_files.clear();
+        self.cfg.active_file = None;
         self.notice = stopped;
         self.save_cfg();
         self.watch = Watch::new(&root, self.wake_handle())
@@ -640,6 +719,7 @@ impl Ide {
 
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
     fn shut_down(&mut self) {
+        self.remember_tabs();
         self.search.stop();
         self.bulk.stop();
         self.stop_copy();
@@ -1094,6 +1174,221 @@ mod tests {
         assert_eq!(again.folder, f.ide.folder);
         assert!(again.folder.is_some() && again.files.contains("a.txt"));
         assert!(!again.folder.unwrap().to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    /// A new start with the settings as they are on disk now.
+    fn start(f: &Fixture, arg: Option<&Path>) -> Ide {
+        let mut ide = Ide::new(f.dir.path().join("cfg/config.json"));
+        ide.open_start(arg);
+        ide
+    }
+
+    fn tabs(ide: &Ide) -> Vec<String> {
+        ide.docs.iter().map(|d| name(&d.path)).collect()
+    }
+
+    fn front(ide: &Ide) -> Option<String> {
+        ide.active_doc().map(|d| name(&d.path))
+    }
+
+    #[test]
+    fn tabs_come_back() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        let work = f.ide.folder.clone().unwrap();
+        let out = work.with_file_name("out.txt");
+        fs::write(&out, "secret of out\n").unwrap();
+        f.open("a.txt");
+        f.open("b.txt");
+        f.ide.open_file(&out);
+        f.ide.new_untitled();
+        f.edit();
+        f.open("a.txt");
+        f.edit(); // closed with "Don't Save"
+        f.ide.shut_down();
+
+        let path = f.dir.path().join("cfg/config.json");
+        let kept = fs::read_to_string(&path).unwrap();
+        assert!(!kept.contains("Untitled") && !kept.contains("new "));
+        assert!(!kept.contains("secret of out"));
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+
+        for arg in [None, Some(&*work)] {
+            fs::write(&path, &kept).unwrap();
+            let mut ide = start(&f, arg);
+            assert_eq!(tabs(&ide), ["a.txt", "b.txt", "out.txt"]);
+            assert_eq!(front(&ide).as_deref(), Some("a.txt"));
+            assert!(ide.effects.is_empty() && ide.notice.is_none());
+            assert!(ide.docs.iter().all(|d| !d.dirty() && !d.text.focused));
+            assert_eq!(ide.docs[0].text.text, "text\n");
+            poll(&mut ide);
+            assert_eq!(ide.followed_files(), 0);
+        }
+    }
+
+    #[test]
+    fn files_that_are_gone_do_not_come_back() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "big", "bin", "latin", "d.txt"]);
+        for n in ["a.txt", "b.txt", "big", "bin", "latin", "d.txt", "c.txt"] {
+            f.open(n);
+        }
+        f.ide.shut_down();
+        fs::remove_file(f.path("a.txt")).unwrap();
+        fs::remove_file(f.path("c.txt")).unwrap();
+        fs::remove_file(f.path("d.txt")).unwrap();
+        fs::create_dir(f.path("d.txt")).unwrap();
+        fs::write(f.path("bin"), b"\0").unwrap();
+        fs::write(f.path("latin"), b"\xe9").unwrap();
+        let big = fs::File::create(f.path("big")).unwrap();
+        big.set_len(crate::doc::MAX_LEN + 1).unwrap();
+        let ide = start(&f, None);
+        assert_eq!(tabs(&ide), ["b.txt"]);
+        // Its own tab is gone, so another one is in front.
+        assert_eq!(front(&ide).as_deref(), Some("b.txt"));
+        assert!(ide.notice.is_none() && ide.effects.is_empty());
+    }
+
+    #[test]
+    fn another_folder_brings_no_tabs() {
+        let mut f = Fixture::new(&["a.txt", "other/b.txt"]);
+        f.open("a.txt");
+        f.ide.shut_down();
+        assert!(start(&f, Some(&f.path("other"))).docs.is_empty());
+        // Nor do they wait for the first folder: the list was that of the folder opened last.
+        assert!(start(&f, Some(&f.path(""))).docs.is_empty());
+    }
+
+    #[test]
+    fn a_crash_after_changing_folder_brings_no_tabs() {
+        let mut f = Fixture::new(&["a.txt", "other/b.txt"]);
+        f.open("a.txt");
+        f.ide.shut_down();
+        let mut ide = start(&f, None);
+        assert_eq!(tabs(&ide), ["a.txt"]);
+        ide.open_folder(f.path("other"));
+        drop(ide);
+        let again = start(&f, None);
+        assert!(again.folder.as_ref().unwrap().ends_with("other"));
+        assert!(again.docs.is_empty());
+    }
+
+    /// So a file that stops the app does so once.
+    #[test]
+    fn a_start_that_did_not_end_well_brings_no_tabs_next_time() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.shut_down();
+        assert_eq!(tabs(&start(&f, None)), ["a.txt"]);
+        assert!(start(&f, None).docs.is_empty());
+    }
+
+    #[test]
+    fn unreadable_settings_are_not_written_on_closing() {
+        let f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/config.json");
+        fs::write(&path, "{").unwrap();
+        let mut ide = start(&f, Some(&f.path("a.txt")));
+        ide.notice = None;
+        ide.shut_down();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert!(ide.notice.is_none());
+        // Also if they broke only since the start.
+        let mut ide = Ide::new(f.dir.path().join("cfg/other.json"));
+        ide.open_start(Some(&f.path("a.txt")));
+        fs::write(f.dir.path().join("cfg/other.json"), "{").unwrap();
+        ide.shut_down();
+        let kept = fs::read_to_string(f.dir.path().join("cfg/other.json"));
+        assert_eq!(kept.unwrap(), "{");
+    }
+
+    #[test]
+    fn closing_keeps_settings_written_by_another_window() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let path = f.dir.path().join("cfg/config.json");
+        let mut other = Config::load(&path).unwrap();
+        other.dark = Some(true);
+        other.last_folder = None;
+        other.save(&path).unwrap();
+        f.ide.shut_down();
+        assert_eq!(Config::load(&path).unwrap().dark, Some(true));
+        assert_eq!(tabs(&start(&f, None)), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_tab_that_follow_mode_opened_is_not_kept() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.ide.follow.forced = Some(true);
+        fs::write(f.path("b.txt"), "agent\n").unwrap();
+        crate::testing::until(&mut f.ide, false, |s| s.docs.len() == 2);
+        f.ide.shut_down();
+        let ide = start(&f, None);
+        assert_eq!((tabs(&ide), ide.active), (vec!["a.txt".into()], Some(0)));
+    }
+
+    #[test]
+    fn only_paths_as_they_are_kept_come_back() {
+        let f = Fixture::new(&["a.txt", "sub/b.txt"]);
+        let work = f.ide.folder.clone().unwrap();
+        let out = work.with_file_name("out.txt");
+        fs::write(&out, "x").unwrap();
+        let mut files: Vec<PathBuf> = vec![
+            "a.txt".into(),
+            "Cargo.toml".into(), // is there, in the folder tests run in
+            "Untitled-1".into(),
+            "".into(),
+            "NUL".into(),
+            r"\\.\NUL".into(),
+            r"\\localhost\none\x.txt".into(),
+            work.join("sub/../a.txt"),
+            work.join("../out.txt"),
+            work.clone(),
+            work.join("a.txt"),
+            work.join("a.txt"),
+            work.join("sub").join("b.txt"),
+        ];
+        let linked = crate::testing::link_dir(&work.join("sub"), &work.join("link"));
+        if linked {
+            files.push(work.join("link").join("b.txt"));
+        }
+        if cfg!(windows) {
+            files.push(work.join("A.TXT"));
+        }
+        let mut ide = Ide::new(f.dir.path().join("cfg/config.json"));
+        ide.open_folder(work.clone());
+        ide.restore_tabs(files, Some("nonsense".into()));
+        assert_eq!(tabs(&ide), ["a.txt", "b.txt"]);
+        assert!(ide.notice.is_none());
+    }
+
+    #[test]
+    fn a_long_list_opens_only_so_many_tabs() {
+        let f = Fixture::new(&[]);
+        let work = f.ide.folder.clone().unwrap();
+        for i in 0..MAX_TABS + 5 {
+            fs::write(work.join(format!("{i}.txt")), "x").unwrap();
+        }
+        let path = f.dir.path().join("cfg/config.json");
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.open_files = (0..10_000).map(|i| work.join(format!("{i}.txt"))).collect();
+        cfg.active_file = Some(work.join("7.txt"));
+        cfg.save(&path).unwrap();
+        let ide = start(&f, None);
+        assert_eq!((ide.docs.len(), ide.active), (MAX_TABS, Some(7)));
+    }
+
+    #[test]
+    fn a_folder_that_is_away_keeps_its_tabs() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.shut_down();
+        let away = f.dir.path().join("away");
+        fs::rename(f.path(""), &away).unwrap();
+        let mut ide = start(&f, None);
+        assert!(ide.docs.is_empty() && ide.notice.is_none());
+        ide.shut_down();
+        fs::rename(&away, f.path("")).unwrap();
+        assert_eq!(tabs(&start(&f, None)), ["a.txt"]);
     }
 
     /// Starts with `cfg/config.json` as it is and does what saves the settings.
