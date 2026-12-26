@@ -256,7 +256,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - What a child of `row_el` adds comes after `TreeItem::trailing`, so a button behind such a text is a child too. A press on a button in a row does not
   open the row; with `.preserve_focus_on_press(true)` the keyboard stays in the field.
 - **Changing many files for the user** goes through `Ide::bulk_edit("Replace", edits, ask)` (`bulk.rs`): one `FileEdit` for each file with the `Stamp` it must
-  still have and, for an unsaved document, the text it must still hold. It writes on a thread through `write_whole` (temp file, then replace), leaves
+  still have and, for an unsaved document, the text it must still hold. It writes on a thread through `write_whole` (temp file, then replace) or in place where that is refused, leaves
   alone what changed, tells follow mode, and reports in one notice. While `Ide::writing()` the watcher's batches wait, saving is refused, and closing the
   window or the folder too (`Ide::unfinished()`, `refuse_unfinished()`).
 - Follow mode reads at most 200 files of a batch, those of an agent first. `Follow::own_text(path, Some(text_hash(text)))` after a write leaves out
@@ -277,10 +277,14 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Auto save writes only what `Ide::needs_no_question` allows, through `Ide::write_docs`. After a delay it never tidies.
 - Leaving the editor: `El::on_focus_within_change` on `editor/pane` only sets `Ide::left`; `app::timers` acts on it once something else has the keyboard.
   It comes also when the keyboard goes nowhere for a frame (the find bar opens), when Escape takes it, and when an overlay opens: none of these is leaving.
+  While an overlay is open the question waits (`Ide::settling`); one frame after it closed the keyboard is back in the pane, or it was a leaving.
 - The right-click menu of a text field belongs to the system, not to Rune's elements: the field keeps the focus. Headless it is `popupMenu` in the dump, and
   a scripted Escape goes to the field and not to the menu.
 - Documents are written by `bulk::write_doc`: through `write_whole`, or in place where `must_stay` says that another file would not be the same or the
   system refuses. `write_whole` uses `ReplaceFileW`, never a rename over the file, which would give it the folder's rights and drop its streams.
+- `ReplaceFileW` always gets a backup name of ours (`<temp>-old<n>`): without one Windows moves the old file to `name~RF<hex>.TMP`, which every watcher
+  sees. Only `after_replace` decides whether the temp file and the backup may go; what may be the only copy stays and is named (`bulk::Kept`).
+  Tests put a `bulk::System` in place of the system's calls. The prefix is `openide_agent::workspace::TEMP`; the agent's tools pass over such names.
 - In a test `window()` has no poll: set `rt.poll`. `tx.after_presented` waits until `answer_after_presented` is called (`save.rs`, `settle`).
 - The agent's `write_file` is refused for a file not read whole since it last changed (`Agent::seen`), before any question.
 - Follow mode may read a file between two saves and take that in after the second: `Follow::is_past_save` knows the first.

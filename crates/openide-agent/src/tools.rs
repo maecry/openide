@@ -1,7 +1,7 @@
 //! The six things the agent can do. Every file path goes through `Workspace`.
 
 use crate::agent::CANCELLED;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, is_temp};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -15,7 +15,7 @@ pub const MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 30_000;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_SEARCH_HITS: usize = 200;
-const MAX_RETURN_BYTES: usize = 100_000;
+pub(crate) const MAX_RETURN_BYTES: usize = 100_000;
 const MAX_HIT_LINE_BYTES: usize = 300;
 const STALE: &str = "File changed since the edit was proposed";
 
@@ -103,13 +103,22 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
+/// Refuses what the app itself puts beside the files it writes, and what is in there.
+fn in_project(ws: &Workspace, full: PathBuf, shown: &str) -> Result<PathBuf, String> {
+    let inside = full.strip_prefix(ws.root()).unwrap_or(&full);
+    match inside.iter().any(is_temp) {
+        true => Err(format!("{shown}: not a project file")),
+        false => Ok(full),
+    }
+}
+
 pub fn read_file(ws: &Workspace, path: &str) -> Result<String, String> {
     read(ws, path).map(|(text, _)| text)
 }
 
 /// What `read_file` gives, and the real path of the file if that is all of it as it is.
 pub(crate) fn read(ws: &Workspace, path: &str) -> Result<(String, Option<PathBuf>), String> {
-    let full = ws.resolve(path)?;
+    let full = in_project(ws, ws.resolve(path)?, path)?;
     let bytes = load(&full, path)?;
     let (text, whole) = match String::from_utf8(bytes) {
         Ok(text) => (text, true),
@@ -126,8 +135,12 @@ pub(crate) fn read(ws: &Workspace, path: &str) -> Result<(String, Option<PathBuf
 pub fn list_dir(ws: &Workspace, path: &str) -> Result<String, String> {
     let err = |e: std::io::Error| format!("{path}: {e}");
     let mut names = Vec::new();
-    for entry in fs::read_dir(ws.resolve(path)?).map_err(err)? {
+    let folder = in_project(ws, ws.resolve(path)?, path)?;
+    for entry in fs::read_dir(folder).map_err(err)? {
         let entry = entry.map_err(err)?;
+        if is_temp(&entry.file_name()) {
+            continue;
+        }
         let slash = if entry.file_type().map_err(err)?.is_dir() {
             "/"
         } else {
@@ -163,7 +176,7 @@ pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String
         .hidden(false)
         .require_git(git)
         .parents(git)
-        .filter_entry(|e| !is_git(e.file_name()))
+        .filter_entry(|e| !is_git(e.file_name()) && (e.depth() == 0 || !is_temp(e.file_name())))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
     let mut out = String::new();
@@ -227,7 +240,7 @@ fn writable(ws: &Workspace, path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    Ok(full)
+    in_project(ws, full, &path.display().to_string())
 }
 
 pub fn plan_edit(ws: &Workspace, path: &str, old: &str, new: &str) -> Result<Edit, String> {
@@ -457,6 +470,30 @@ mod tests {
     } else {
         "sleep 30"
     };
+
+    #[test]
+    fn the_apps_own_temporary_files_are_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let name = format!("{}3", crate::workspace::TEMP);
+        let inside = format!("{name}4/b.txt");
+        fs::create_dir(ws.root().join(format!("{name}4"))).unwrap();
+        for file in ["a.txt", &name, &inside] {
+            fs::write(ws.root().join(file), "needle").unwrap();
+        }
+        assert_eq!(list_dir(&ws, ".").unwrap(), "a.txt");
+        let found = search(&ws, "needle").unwrap();
+        assert_eq!(found, "a.txt:1: needle");
+        for file in [&name, &inside] {
+            let not = Err(format!("{file}: not a project file"));
+            assert_eq!(read_file(&ws, file), not);
+            assert_eq!(plan_write(&ws, file, "x").map(|_| String::new()), not);
+            let edit = plan_edit(&ws, file, "needle", "x");
+            assert_eq!(edit.map(|_| String::new()), not);
+        }
+        assert!(list_dir(&ws, &format!("{name}4")).is_err());
+        assert!(plan_write(&ws, &name.to_uppercase().replace('3', "9"), "x").is_err());
+    }
 
     #[test]
     fn specs_name_six_tools() {

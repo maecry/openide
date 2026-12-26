@@ -19,6 +19,7 @@ pub const HISTORY_BUDGET_BYTES: usize = 400_000;
 const DROPPED: &str = "[output dropped]";
 pub(crate) const CANCELLED: &str = "Cancelled.";
 const NOT_READ: &str = "Read the file before replacing it.";
+const TOO_LARGE: &str = "Too large to replace whole; use edit_file.";
 const CHANGED: &str = "File changed since you read it. Read it again.";
 
 #[derive(Clone, Debug)]
@@ -246,7 +247,14 @@ impl Agent {
                 // Else what the user wrote since would go, and with changes allowed for the session
                 // nobody would see that.
                 if edit.path.exists() {
-                    match self.seen.get(&edit.path) {
+                    let known = self.seen.get(&edit.path);
+                    match known {
+                        // Reading it would not help: it is cut.
+                        _ if edit.before.len() > tools::MAX_RETURN_BYTES
+                            && known != Some(&hash(&edit.before)) =>
+                        {
+                            return Err(TOO_LARGE.into());
+                        }
                         None => return Err(NOT_READ.into()),
                         Some(seen) if *seen != hash(&edit.before) => return Err(CHANGED.into()),
                         Some(_) => {}
@@ -677,7 +685,7 @@ mod tests {
             text("ok"),
         ]));
         assert!(f.results()[0].contains("[file cut: "));
-        assert_eq!(f.results()[1], READ_FIRST);
+        assert_eq!(f.results()[1], "Too large to replace whole; use edit_file.");
         assert!(f.file() == long && f.host.asked.is_empty());
     }
 

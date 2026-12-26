@@ -96,7 +96,7 @@ impl Ide {
                 due.push(i);
             }
         }
-        self.write_docs(&due, false);
+        self.write_docs(&due, false, false);
         (!due.is_empty(), next)
     }
 
@@ -106,7 +106,7 @@ impl Ide {
         if self.cfg.editor.auto_save == AutoSave::OnFocusChange && self.may_auto_save() {
             let all = 0..self.docs.len();
             let due: Vec<_> = all.filter(|i| self.needs_no_question(*i)).collect();
-            self.write_docs(&due, true);
+            self.write_docs(&due, true, false);
         }
     }
 
@@ -917,6 +917,79 @@ mod tests {
         rt.update(|_, tx| tx.focus("agent/input", false));
         settle(&mut rt);
         assert_eq!(read(), "foo\ntext\n");
+    }
+
+    #[test]
+    fn leaving_through_an_overlay_saves_once_it_is_closed() {
+        for (open, to) in [
+            ("workbench.action.showCommands", "agent/input"),
+            ("workbench.action.quickOpen", "explorer/tree"),
+        ] {
+            let mut rt = leaving(Fixture::new(&["a.txt"]));
+            let path = rt.state.docs[0].path.clone();
+            let read = || fs::read_to_string(&path).unwrap();
+            press(&mut rt, rune::Key::Text("foo ".into()));
+            press(&mut rt, rune::Key::Enter);
+            // Back to the editor, which is none.
+            command(&mut rt, open);
+            press(&mut rt, rune::Key::Escape);
+            settle(&mut rt);
+            assert_eq!(read(), "text\n", "{open}");
+            assert!(!rt.state.left && !rt.state.settling);
+            command(&mut rt, open);
+            assert_eq!(read(), "text\n", "{open}");
+            rt.update(|s, tx| {
+                s.overlay = Overlay::None;
+                tx.focus(to, false);
+            });
+            settle(&mut rt);
+            assert_eq!(read(), "foo\ntext\n", "{open}");
+        }
+    }
+
+    #[test]
+    fn a_refused_overwrite_forgets_its_document() {
+        let (mut f, _) = auto(AutoSave::Off, &["a.txt", "b.txt"]);
+        f.edit();
+        let a = f.path("a.txt");
+        fs::write(&a, "from elsewhere").unwrap();
+        let i = f.ide.docs.iter().position(|d| d.path == a).unwrap();
+        f.ide.active = Some(i);
+        f.run("workbench.action.files.save");
+        assert!(matches!(f.ide.overlay, Overlay::Confirm(_)));
+        f.ide.bulk = crate::bulk::Bulk::busy();
+        f.ide.overlay = Overlay::None;
+        f.ide.overwrite();
+        assert_eq!(disk(&f, "a.txt"), "from elsewhere");
+        f.ide.bulk = Default::default();
+        f.ide.active = Some(1 - i);
+        f.ide.docs[1 - i].text.replace_text("other");
+        f.ide.revert();
+        assert_eq!(f.ide.docs[1 - i].text.text, "text\n");
+        assert_eq!(f.ide.docs[i].text.text, "new text\n");
+    }
+
+    #[test]
+    fn a_failed_overwrite_knows_no_more_of_the_disk() {
+        let (mut f, _) = auto(AutoSave::Off, &["a.txt"]);
+        let a = f.path("a.txt");
+        fs::write(&a, "from elsewhere").unwrap();
+        f.run("workbench.action.files.save");
+        let read_only = |on| {
+            let mut rights = fs::metadata(&a).unwrap().permissions();
+            rights.set_readonly(on);
+            fs::set_permissions(&a, rights).unwrap();
+        };
+        read_only(true);
+        f.ide.overwrite();
+        read_only(false);
+        assert!(f.ide.notice.take().unwrap().starts_with("Could not save"));
+        // Back at the text the disk had when it was read: that is not what is there.
+        f.ide.docs[0].text.replace_text("text\n");
+        assert!(f.ide.docs[0].changed_on_disk());
+        f.ide.overlay = Overlay::None;
+        f.run("workbench.action.files.save");
+        assert_eq!(disk(&f, "a.txt"), "from elsewhere");
     }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {

@@ -19,7 +19,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::bulk::{BUSY, Bulk, count, list};
+use crate::bulk::{BUSY, Bulk, count, is_kept, list};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
@@ -102,6 +102,8 @@ pub struct Ide {
     pub reveal: bool,
     /// The keyboard went out of the editor's pane, and `timers` has yet to look where to.
     pub left: bool,
+    /// An overlay had the keyboard since, which is on its way to where it stays.
+    pub settling: bool,
     pub file_list: FileList,
     pub watch: Option<Watch>,
     /// Folders to read again in the explorer: ids, and "" for the root.
@@ -231,6 +233,7 @@ impl Ide {
             drop_on: None,
             reveal: false,
             left: false,
+            settling: false,
             file_list: FileList::default(),
             watch: None,
             stale_folders: HashSet::new(),
@@ -711,17 +714,23 @@ impl Ide {
             return;
         }
         self.notice = None;
-        self.write_docs(&[i], true);
+        self.write_docs(&[i], true, false);
     }
 
     /// Writes these documents. `notice` changes only to say what failed, and goes once none of what
     /// it said that about is unsaved.
-    pub fn write_docs(&mut self, which: &[usize], tidy: bool) {
+    ///
+    /// `over`: whatever is on the disk.
+    pub fn write_docs(&mut self, which: &[usize], tidy: bool, over: bool) {
         let (mut failed, mut written) = (Vec::new(), Vec::new());
         for &i in which {
             let tidied = if tidy { self.tidied(i) } else { None };
             let doc = &mut self.docs[i];
-            match doc.save(tidied) {
+            let saved = match over {
+                true => doc.save_to(doc.path.clone(), tidied),
+                false => doc.save(tidied),
+            };
+            match saved {
                 Ok(()) => {
                     written.push(doc.path.clone());
                     self.learn_saved(i);
@@ -748,11 +757,15 @@ impl Ide {
                 None
             }
             [(_, e)] => Some(format!("Could not save {}: {e}", names[0])),
-            _ => Some(format!(
-                "Could not save {}: {}.",
-                count(names.len(), "file"),
-                list(&names)
-            )),
+            _ => {
+                let files = count(names.len(), "file");
+                let mut said = format!("Could not save {files}: {}.", list(&names));
+                // All of them: nobody else knows of the files they name.
+                for ((_, e), name) in failed.iter().zip(&names).filter(|((_, e), _)| is_kept(e)) {
+                    said += &format!(" {name}: {e}.");
+                }
+                Some(said)
+            }
         };
         if let Some(said) = said {
             self.notice = Some(said.clone());
@@ -870,13 +883,14 @@ impl Ide {
     }
 
     pub fn overwrite(&mut self) {
-        // Before the document takes the file for known.
+        // Also if it is refused: else the next command would be about this document.
+        let target = self.take_target();
         if self.refuse_unfinished() {
             return;
         }
-        if let Some(i) = self.take_target() {
-            self.docs[i].accept_disk();
-            self.write(i);
+        if let Some(i) = target {
+            self.notice = None;
+            self.write_docs(&[i], true, true);
         }
     }
 
@@ -1084,12 +1098,14 @@ pub fn poll(ide: &mut Ide) -> bool {
 /// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.
 pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
-    if s.left && !(matches!(s.overlay, Overlay::None) && s.menu.is_none()) {
-        // It gives the keyboard back as it closes, and what is typed then goes on.
-        s.left = false;
+    if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
+        s.settling = s.left;
+    } else if s.settling {
+        // Most give the keyboard back to the editor, but only with the next frame.
+        tx.after_presented(|s: &mut Ide, _, _| s.settling = false);
     }
     // Nowhere is not elsewhere: the find bar is about to get it, or Escape took it.
-    let left = s.left && !s.writing() && tx.focused().is_some();
+    let left = s.left && !s.settling && !s.writing() && tx.focused().is_some();
     if left {
         s.left = false;
         s.left_editor();

@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use rune::{Caret, TextEdit};
 
-use crate::bulk::{stamp_in, stamp_of, write_doc};
+use crate::bulk::{SYSTEM, stamp_in, write_doc};
 use crate::search::Stamp;
 
 /// Larger files are not opened for editing.
@@ -114,13 +114,6 @@ impl Doc {
         self.agrees() == Some(true)
     }
 
-    /// Takes what is on the disk for known, though not its text: the user wants it overwritten.
-    pub fn accept_disk(&mut self) {
-        if let Ok(stamp) = stamp_of(&self.path) {
-            (self.disk_mtime, self.disk_len) = stamp;
-        }
-    }
-
     fn has_file(&self) -> io::Result<()> {
         match self.untitled {
             true => Err(io::Error::other("it has not been saved as a file yet")),
@@ -150,7 +143,12 @@ impl Doc {
             fs::create_dir_all(folder)?;
         }
         let text = tidied.as_ref().map_or(&self.text.text, |(text, _)| text);
-        write_doc(&path, denormalise(text, self.eol).as_bytes(), stamp)?;
+        write_doc(
+            &SYSTEM,
+            &path,
+            denormalise(text, self.eol).as_bytes(),
+            stamp,
+        )?;
         let meta = fs::metadata(&path)?;
         if let Some((text, carets)) = tidied {
             self.text.replace_text_recorded(text);
@@ -443,6 +441,13 @@ mod tests {
         assert_eq!(old, "one");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert!(set.is_none() || before.is_some_and(|b| !b.contains("(I)")));
+        // And one that has those of the folder still has them from there.
+        let (_dir, path) = write(b"one");
+        let before = rights(&path, &[]);
+        let mut doc = open(&path);
+        doc.text.insert("x");
+        doc.save(None).unwrap();
+        assert_eq!(rights(&path, &[]), before);
     }
 
     #[test]
@@ -453,8 +458,7 @@ mod tests {
         fs::write(&path, "outside").unwrap();
         assert!(doc.save(None).is_err() && doc.dirty());
         assert_eq!(fs::read(&path).unwrap(), b"outside");
-        doc.accept_disk();
-        doc.save(None).unwrap();
+        doc.save_to(path.clone(), None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"xone");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }

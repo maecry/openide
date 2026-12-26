@@ -4,6 +4,16 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+/// The start of the name of a file or folder that the app is about to put in another's place. No
+/// part of the project.
+pub const TEMP: &str = ".openide-tmp-";
+
+pub fn is_temp(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.get(..TEMP.len())
+        .is_some_and(|n| n.eq_ignore_ascii_case(TEMP))
+}
+
 #[derive(Clone)]
 pub struct Workspace {
     root: PathBuf,

@@ -233,7 +233,7 @@ impl Ide {
         let new = match bulk::change(text, &edit) {
             Ok((new, ..)) => new,
             Err(Left::Changed) => return, // there was no match
-            Err(Left::Failed(why)) => {
+            Err(Left::Failed(why) | Left::Kept(why)) => {
                 self.notice = Some(format!("Could not replace: {why}."));
                 return;
             }
