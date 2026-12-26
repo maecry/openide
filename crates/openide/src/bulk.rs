@@ -1,0 +1,977 @@
+//! Changes to many files at once, made for the user on a thread of their own.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread::JoinHandle;
+
+use openide_agent::workspace::Workspace;
+
+use crate::agent_panel::visible;
+use crate::app::{Confirm, Ide, Overlay};
+use crate::doc::{Eol, MAX_LEN, normalise};
+use crate::search::{Hit, Matcher, Stamp};
+use crate::text_pos::{Change, Unit, apply};
+
+/// The start of the name of a file that is to take another's place. `Watch` passes over them.
+pub const TEMP: &str = ".openide-tmp-";
+const MAX_FILES: usize = 2_000;
+pub const BUSY: &str = "Still writing files. Try again in a moment.";
+
+pub struct FileEdit {
+    pub path: PathBuf,
+    /// What the file must still have.
+    pub stamp: Stamp,
+    /// What an unsaved document must still hold.
+    pub buffer: Option<String>,
+    pub changes: Vec<Change>,
+    pub unit: Unit,
+    /// If set, each change is for a match of this, in bytes, and its `new` is what the user typed.
+    /// `$1` in that is filled in as the change is made, and a match that is gone is passed over.
+    pub matcher: Option<Matcher>,
+}
+
+/// The job that runs, and the one the user is asked about.
+#[derive(Default)]
+pub struct Bulk {
+    /// With how many places.
+    pub asked: Option<(Vec<FileEdit>, usize)>,
+    /// "Replace": what the last job was started for.
+    what: &'static str,
+    job: Option<Job>,
+}
+
+struct Job {
+    done: Receiver<(PathBuf, Outcome)>,
+    thread: JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
+    tally: Tally,
+}
+
+type Outcome = Result<Written, Left>;
+
+/// A file as it is now, with `\n` line endings.
+struct Written {
+    /// The real path.
+    path: PathBuf,
+    text: String,
+    eol: Eol,
+    places: usize,
+    skipped: usize,
+}
+
+/// Why a file was left as it was.
+enum Left {
+    Changed,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Tally {
+    places: usize,
+    files: usize,
+    /// Places whose text was another by now.
+    skipped: usize,
+    written: Vec<PathBuf>,
+    changed: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl Tally {
+    fn left(&mut self, file: String, why: Left) {
+        match why {
+            Left::Changed => self.changed.push(file),
+            Left::Failed(why) => self.failed.push(format!("{file} ({})", visible(&why))),
+        }
+    }
+
+    fn report(&self, what: &str) -> String {
+        let mut out = if self.places > 0 {
+            let (places, files) = (count(self.places, "place"), count(self.files, "file"));
+            format!("{what}d {places} in {files}.")
+        } else {
+            format!("Nothing was {}d.", what.to_lowercase())
+        };
+        if self.skipped > 0 {
+            let places = were(self.skipped, "place");
+            out += &format!(" {places} passed over because the text there changed.");
+        }
+        if !self.changed.is_empty() {
+            let files = were(self.changed.len(), "file");
+            let they = if self.changed.len() == 1 {
+                "it"
+            } else {
+                "they"
+            };
+            let names = list(&self.changed);
+            out += &format!(" {files} left alone because {they} changed: {names}.");
+        }
+        if self.skipped > 0 || !self.changed.is_empty() {
+            out += " Search again.";
+        }
+        if !self.failed.is_empty() {
+            let files = count(self.failed.len(), "file");
+            out += &format!(" {files} could not be changed: {}.", list(&self.failed));
+        }
+        out
+    }
+}
+
+/// "1 file", "2 files".
+pub fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+fn were(n: usize, one: &str) -> String {
+    format!("{} {}", count(n, one), if n == 1 { "was" } else { "were" })
+}
+
+/// The first three.
+fn list(names: &[String]) -> String {
+    let shown = names[..names.len().min(3)].join(", ");
+    match names.len() {
+        n @ 4.. => format!("{shown} and {} more", n - 3),
+        _ => shown,
+    }
+}
+
+fn stamp_of(path: &Path) -> io::Result<Stamp> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.modified().ok(), meta.len()))
+}
+
+/// Puts `bytes` in place of what the file holds: all of them, or on any failure none. False, and
+/// nothing changed, if the file no longer has `stamp`.
+// shortcut: on Windows the new file has the folder's rights and none of the old one's attributes,
+// and other hard links to the old one keep its text; use `ReplaceFileW` if someone needs them kept.
+pub fn write_whole(path: &Path, bytes: &[u8], stamp: Stamp) -> io::Result<bool> {
+    let mut n = 0;
+    let (mut file, temp) = loop {
+        let temp = path.with_file_name(format!("{TEMP}{n}"));
+        match File::create_new(&temp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            file => break (file?, temp),
+        }
+    };
+    let write = || {
+        #[cfg(unix)]
+        file.set_permissions(fs::metadata(path)?.permissions())?;
+        file.write_all(bytes)?;
+        // Else a power cut could leave an empty file in the place of a good one.
+        file.sync_all()?;
+        drop(file);
+        // As late as can be: what another program writes from here on is lost.
+        if stamp_of(path)? != stamp {
+            return Ok(false);
+        }
+        fs::rename(&temp, path).map(|()| true)
+    };
+    let done = write();
+    if !matches!(done, Ok(true)) {
+        fs::remove_file(&temp).ok();
+    }
+    done
+}
+
+/// The text with the changes made, how many those are, and how many were passed over.
+fn change(text: &str, edit: &FileEdit) -> Result<(String, usize, usize), Left> {
+    let made: Vec<Change>;
+    let changes = match &edit.matcher {
+        None => &edit.changes,
+        Some(matcher) => {
+            let lines: Vec<_> = text.split('\n').collect();
+            let filled = edit.changes.iter().filter_map(|c| {
+                let hit = Hit {
+                    line: c.start.line,
+                    start: c.start.col,
+                    end: c.end.col,
+                };
+                let new = matcher.replacement(lines.get(hit.line)?, &hit, &c.new)?;
+                Some(Change { new, ..*c })
+            });
+            made = filled.collect();
+            &made
+        }
+    };
+    if changes.is_empty() {
+        return Err(Left::Changed);
+    }
+    let new = apply(text, changes, edit.unit).map_err(|e| Left::Failed(e.to_owned()))?;
+    if new.len() as u64 > MAX_LEN {
+        return Err(Left::Failed("it would be larger than 5 MB".to_owned()));
+    }
+    Ok((new, changes.len(), edit.changes.len() - changes.len()))
+}
+
+fn change_file(ws: &Workspace, edit: &FileEdit) -> Outcome {
+    let failed = |e: io::Error| Left::Failed(e.to_string());
+    let path = ws.resolve(&edit.path.to_string_lossy()).map_err(|e| {
+        let entry = edit.path.symlink_metadata();
+        match entry.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            true => Left::Changed,
+            false => Left::Failed(e),
+        }
+    })?;
+    if stamp_of(&path).map_err(failed)? != edit.stamp {
+        return Err(Left::Changed);
+    }
+    if (fs::metadata(&path).map_err(failed)?.permissions()).readonly() {
+        return Err(Left::Failed("it is read-only".to_owned()));
+    }
+    // The rename below needs no right to write the file itself, so this asks for it.
+    File::options().write(true).open(&path).map_err(failed)?;
+    let bytes = fs::read(&path).map_err(failed)?;
+    let text = String::from_utf8(bytes).map_err(|_| Left::Changed)?;
+    let (new, places, skipped) = change(&text, edit)?;
+    if !write_whole(&path, new.as_bytes(), edit.stamp).map_err(failed)? {
+        return Err(Left::Changed);
+    }
+    let (text, eol) = normalise(&new);
+    Ok(Written {
+        path,
+        text,
+        eol,
+        places,
+        skipped,
+    })
+}
+
+/// Changes the files one by one. Stops only between two of them.
+fn run(
+    root: &Path,
+    edits: Vec<FileEdit>,
+    cancel: &AtomicBool,
+    mut done: impl FnMut(PathBuf, Outcome),
+) {
+    let ws = Workspace::new(root).map_err(|e| e.to_string());
+    for edit in edits {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let outcome = match &ws {
+            Ok(ws) => change_file(ws, &edit),
+            Err(e) => Err(Left::Failed(e.clone())),
+        };
+        done(edit.path, outcome);
+    }
+}
+
+impl Bulk {
+    pub fn running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// For when the window goes: ends the job after the file it is at, and waits for that.
+    pub fn stop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            job.thread.join().ok();
+        }
+    }
+}
+
+impl Ide {
+    /// Changes the files for the user, after a question or at once. `what` is a verb that ends in
+    /// "e": "Replace". A document with unsaved edits is changed and not saved. What is no longer as
+    /// the edit says is left alone, and a notice says so.
+    pub fn bulk_edit(&mut self, what: &'static str, edits: Vec<FileEdit>, ask: bool) {
+        if self.refuse_unfinished() {
+            return;
+        }
+        if edits.len() > MAX_FILES {
+            self.notice = Some("Too many files to change at once.".to_owned());
+            return;
+        }
+        let Some(first) = edits.iter().find_map(|e| e.changes.first()) else {
+            return;
+        };
+        self.bulk.what = what;
+        if !ask {
+            return self.start_bulk(edits);
+        }
+        let mut new = visible(&first.new);
+        if let Some((cut, _)) = new.char_indices().nth(60) {
+            new.truncate(cut);
+            new += "...";
+        }
+        let places = edits.iter().map(|e| e.changes.len()).sum();
+        let (n, files) = (count(places, "place"), count(edits.len(), "file"));
+        let mut message = format!("{what} {n} in {files} with \"{new}\"?");
+        let unsaved = |e: &&FileEdit| matches!(self.find_target(e), Ok(Some(_)));
+        message += &match edits.iter().filter(unsaved).count() {
+            0 => String::new(),
+            1 => " 1 open file has unsaved edits: it is changed but not saved.".to_owned(),
+            n => format!(" {n} open files have unsaved edits: they are changed but not saved."),
+        };
+        self.overlay = Overlay::Confirm(Confirm {
+            message,
+            buttons: vec![
+                (what, "openide.bulk.confirm"),
+                ("Cancel", "openide.confirm.cancel"),
+            ],
+            focus: "search/replace",
+        });
+        self.bulk.asked = Some((edits, places));
+    }
+
+    pub fn confirm_bulk(&mut self) {
+        if let Some((edits, _)) = self.bulk.asked.take() {
+            self.start_bulk(edits);
+        }
+    }
+
+    /// The unsaved document to change, or `None` to change the file on disk.
+    fn find_target(&self, edit: &FileEdit) -> Result<Option<usize>, Left> {
+        let at = self.docs.iter().position(|d| d.path == edit.path);
+        let doc = at.map(|i| &self.docs[i]);
+        // An edit for unsaved text that is gone does not fit what is on disk.
+        if edit.buffer.is_some() && edit.buffer.as_ref() != doc.map(|d| &d.text.text) {
+            return Err(Left::Changed);
+        }
+        match doc {
+            Some(doc) if doc.dirty() => match edit.buffer {
+                Some(_) => Ok(at),
+                None => Err(Left::Changed),
+            },
+            Some(doc) if (doc.disk_mtime, doc.disk_len) != edit.stamp => Err(Left::Changed),
+            _ => Ok(None),
+        }
+    }
+
+    fn start_bulk(&mut self, edits: Vec<FileEdit>) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        let mut tally = Tally::default();
+        let mut on_disk = Vec::new();
+        for edit in edits {
+            let changed = match self.find_target(&edit) {
+                Ok(None) => {
+                    on_disk.push(edit);
+                    continue;
+                }
+                Ok(Some(i)) => change(&self.docs[i].text.text, &edit).map(|new| (i, new)),
+                Err(why) => Err(why),
+            };
+            match changed {
+                Ok((i, (text, places, skipped))) => {
+                    let caret = self.docs[i].text.focus;
+                    self.docs[i].replace_recorded(text, caret);
+                    tally.places += places;
+                    tally.files += 1;
+                    tally.skipped += skipped;
+                }
+                Err(why) => tally.left(visible(&self.tab_id(&edit.path)), why),
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop, wake) = (cancel.clone(), self.wake_handle());
+        let (tx, done) = channel();
+        let thread = std::thread::spawn(move || {
+            run(&root, on_disk, &stop, |path, outcome| {
+                tx.send((path, outcome)).ok();
+                wake();
+            });
+            // Closed before the last wake, so that the end is seen.
+            drop(tx);
+            wake();
+        });
+        self.bulk.job = Some(Job {
+            done,
+            thread,
+            cancel,
+            tally,
+        });
+    }
+
+    pub fn pump_bulk(&mut self) -> bool {
+        let Some(mut job) = self.bulk.job.take() else {
+            return false;
+        };
+        loop {
+            match job.done.try_recv() {
+                Ok((_, Ok(file))) => {
+                    self.follow.learn(&file.path, &file.text, file.eol, true);
+                    job.tally.places += file.places;
+                    job.tally.files += 1;
+                    job.tally.skipped += file.skipped;
+                    job.tally.written.push(file.path);
+                }
+                Ok((path, Err(why))) => job.tally.left(visible(&self.tab_id(&path)), why),
+                Err(TryRecvError::Empty) => {
+                    self.bulk.job = Some(job);
+                    return false;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        // `learn` forgets the oldest of many files.
+        for path in &job.tally.written {
+            self.follow.own(path);
+        }
+        self.reload_clean_docs();
+        let mut notice = job.tally.report(self.bulk.what);
+        if job.thread.join().is_err() {
+            notice += " An error in OpenIDE ended this early.";
+        }
+        self.notice = Some(notice);
+        // What it found has moved.
+        if self.search.is_current() {
+            self.run_search();
+        }
+        true
+    }
+
+    /// Whether the app writes files for the user. What the watcher tells waits until it has ended.
+    pub fn writing(&self) -> bool {
+        self.bulk.running()
+    }
+
+    /// Whether a job runs that must not be broken off by closing the window or the folder.
+    pub fn unfinished(&self) -> bool {
+        self.bulk.running()
+    }
+
+    /// `unfinished`, and says so.
+    pub fn refuse_unfinished(&mut self) -> bool {
+        let busy = self.unfinished();
+        if busy {
+            self.notice = Some(BUSY.to_owned());
+        }
+        busy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Effect;
+    use crate::testing::{Fixture, sync, until};
+    use crate::text_pos::Spot;
+    use rune::TextEdit;
+    use std::time::{Duration, Instant};
+
+    /// The folder with these files in it from before it was opened, and follow mode on.
+    fn fixture(files: &[(&str, &[u8])]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        for (name, bytes) in files {
+            fs::write(work.join(name), bytes).unwrap();
+        }
+        let mut ide = Ide::new(dir.path().join("cfg/config.json"));
+        ide.open_folder(work);
+        ide.follow.forced = Some(true);
+        until(&mut ide, false, |s| s.file_list.has("").is_some());
+        Fixture { dir, ide }
+    }
+
+    fn search(f: &mut Fixture, query: &str, with: &str) {
+        f.ide.search.query = TextEdit::new(query);
+        f.ide.search.replace = TextEdit::new(with);
+        f.run("openide.search.run");
+        until(&mut f.ide, false, |s| !s.search.running());
+    }
+
+    fn finish(f: &mut Fixture) {
+        until(&mut f.ide, false, |s| !s.writing());
+    }
+
+    /// Replace All, and its question answered with yes.
+    fn replace_all(f: &mut Fixture) {
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        finish(f);
+    }
+
+    fn bytes(f: &Fixture, name: &str) -> Vec<u8> {
+        fs::read(f.path(name)).unwrap()
+    }
+
+    fn notice(f: &Fixture) -> &str {
+        f.ide.notice.as_deref().unwrap()
+    }
+
+    fn no_temp_file(f: &Fixture) {
+        let all = fs::read_dir(f.path("")).unwrap().flatten();
+        let mut names = all.map(|e| e.file_name().to_string_lossy().into_owned());
+        assert_eq!(names.find(|n| n.starts_with(TEMP)), None);
+    }
+
+    fn message(f: &Fixture) -> &str {
+        let Overlay::Confirm(c) = &f.ide.overlay else {
+            panic!("no question")
+        };
+        &c.message
+    }
+
+    #[test]
+    fn replace_all_asks_then_writes() {
+        let mut f = fixture(&[("a.txt", b"one needle\n"), ("b.txt", b"needle needle\n")]);
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        assert_eq!(message(&f), "Replace 3 places in 2 files with \"pin\"?");
+        assert!(!f.ide.writing());
+        f.answer("openide.confirm.cancel");
+        assert!(f.ide.bulk.asked.is_none() && !f.ide.writing());
+        assert_eq!(bytes(&f, "a.txt"), b"one needle\n");
+        assert_eq!(bytes(&f, "b.txt"), b"needle needle\n");
+
+        replace_all(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"one pin\n");
+        assert_eq!(bytes(&f, "b.txt"), b"pin pin\n");
+        assert_eq!(notice(&f), "Replaced 3 places in 2 files.");
+        no_temp_file(&f);
+        // The search runs again.
+        until(&mut f.ide, false, |s| !s.search.running());
+        assert!(f.ide.search.ran.is_some() && f.ide.search.files.is_empty());
+    }
+
+    #[test]
+    fn each_line_keeps_its_ending() {
+        for (text, query, with, want) in [
+            ("a x\r\nb x\nc\r\n", "x", "yy", "a yy\r\nb yy\nc\r\n"),
+            ("a x\nb x\r\nc x", "x", "yy", "a yy\nb yy\r\nc yy"),
+            ("x\r\nx\r\n", "x", "", "\r\n\r\n"),
+            ("x\n\nx\n", "x", "yy", "yy\n\nyy\n"),
+            ("\u{feff}x a\r\nx", "x", "yy", "\u{feff}yy a\r\nyy"),
+            // Several in one line, longer and shorter than what they replace.
+            ("x-xx x\u{e9}x\n", "x", "ab", "ab-abab ab\u{e9}ab\n"),
+            ("long long,long\r\n", "long", "s", "s s,s\r\n"),
+            ("x\ry\rx\n", "x", "z", "z\ry\rz\n"),
+        ] {
+            for open in [false, true] {
+                let mut f = fixture(&[("a.txt", text.as_bytes())]);
+                if open {
+                    f.open("a.txt");
+                }
+                search(&mut f, query, with);
+                replace_all(&mut f);
+                let got = String::from_utf8(bytes(&f, "a.txt")).unwrap();
+                assert_eq!(got, want, "{text:?}, open: {open}");
+                if open {
+                    let doc = &f.ide.docs[0];
+                    assert_eq!(doc.text.text, normalise(want).0);
+                    assert!(!doc.dirty() && !doc.changed_on_disk());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_expression_puts_its_groups_in() {
+        // Past what is kept of a line to be shown.
+        let far = format!("{} k=7\r\n", "\u{e01}".repeat(200));
+        let text = format!("n=1, mm=22\r\n{far}");
+        let mut f = fixture(&[("a.txt", text.as_bytes()), ("b.txt", text.as_bytes())]);
+        f.open("b.txt");
+        f.edit();
+        f.ide.search.options.regex = true;
+        search(&mut f, r"(\w+)=(\d+)", "$2:$1");
+        replace_all(&mut f);
+        let want = format!("1:n, 22:mm\r\n{}", far.replace("k=7", "7:k"));
+        assert_eq!(bytes(&f, "a.txt"), want.as_bytes());
+        assert_eq!(bytes(&f, "b.txt"), text.as_bytes());
+        let buffer = format!("new {}", normalise(&want).0);
+        assert_eq!(f.ide.docs[0].text.text, buffer);
+    }
+
+    #[test]
+    fn typing_after_the_search_changes_nothing() {
+        for unsaved in [false, true] {
+            let mut f = fixture(&[("a.txt", b"needle\n"), ("b.txt", b"needle\n")]);
+            f.open("a.txt");
+            if unsaved {
+                f.edit();
+            }
+            search(&mut f, "needle", "pin");
+            f.ide.docs[0].text.set_caret(0);
+            f.ide.docs[0].text.insert("needle\n");
+            let typed = f.ide.docs[0].text.text.clone();
+            replace_all(&mut f);
+            assert_eq!(f.ide.docs[0].text.text, typed);
+            assert_eq!(bytes(&f, "a.txt"), b"needle\n");
+            assert_eq!(bytes(&f, "b.txt"), b"pin\n");
+            assert_eq!(
+                notice(&f),
+                "Replaced 1 place in 1 file. 1 file was left alone because it changed: a.txt. \
+                 Search again."
+            );
+        }
+    }
+
+    #[test]
+    fn unsaved_text_that_was_searched_is_not_looked_for_on_disk() {
+        let mut f = fixture(&[("a.txt", b"needle\nneedle\n")]);
+        f.open("a.txt");
+        f.edit();
+        search(&mut f, "needle", "pin");
+        // Closed without saving: what was found is not what the file holds.
+        f.ide.remove_tab(0);
+        replace_all(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"needle\nneedle\n");
+        assert!(notice(&f).starts_with("Nothing was replaced. 1 file was left alone"));
+    }
+
+    #[test]
+    fn a_file_that_changed_since_is_left_alone() {
+        let mut f = fixture(&[
+            ("a.txt", b"needle\n"),
+            ("b.txt", b"needle\n"),
+            ("c.txt", b"needle\n"),
+        ]);
+        f.open("c.txt");
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        // Of the same length, and one of them open.
+        for name in ["b.txt", "c.txt"] {
+            fs::write(f.path(name), "NEEDLE\n").unwrap();
+        }
+        f.answer("openide.bulk.confirm");
+        finish(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"pin\n");
+        assert_eq!(bytes(&f, "b.txt"), b"NEEDLE\n");
+        assert_eq!(bytes(&f, "c.txt"), b"NEEDLE\n");
+        assert!(
+            notice(&f).ends_with(
+                "2 files were left alone because they changed: b.txt, c.txt. Search again."
+            ),
+            "{}",
+            notice(&f)
+        );
+    }
+
+    /// A program can put a file's time back.
+    #[test]
+    fn a_place_that_no_longer_matches_is_passed_over() {
+        let mut f = fixture(&[("a.txt", b"needle needle\n"), ("b.txt", b"needle\n")]);
+        search(&mut f, "needle", "pin");
+        for (name, text) in [("a.txt", "noodle needle\n"), ("b.txt", "noodle\n")] {
+            let time = fs::metadata(f.path(name)).unwrap().modified().unwrap();
+            fs::write(f.path(name), text).unwrap();
+            let file = File::options().write(true).open(f.path(name)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        replace_all(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"noodle pin\n");
+        assert_eq!(bytes(&f, "b.txt"), b"noodle\n");
+        assert_eq!(
+            notice(&f),
+            "Replaced 1 place in 1 file. 1 place was passed over because the text there changed. \
+             1 file was left alone because it changed: b.txt. Search again."
+        );
+    }
+
+    #[test]
+    fn unsaved_edits_are_changed_and_not_saved() {
+        let mut f = fixture(&[("a.txt", b"one needle\r\n"), ("b.txt", b"needle\n")]);
+        f.open("a.txt");
+        f.ide.docs[0].text.insert("mine ");
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        assert_eq!(
+            message(&f),
+            "Replace 2 places in 2 files with \"pin\"? 1 open file has unsaved edits: it is \
+             changed but not saved."
+        );
+        f.answer("openide.bulk.confirm");
+        finish(&mut f);
+        let doc = &mut f.ide.docs[0];
+        assert_eq!(doc.text.text, "mine one pin\n");
+        assert!(doc.dirty() && !doc.changed_on_disk());
+        doc.text.undo();
+        assert_eq!(doc.text.text, "mine one needle\n");
+        assert_eq!(bytes(&f, "a.txt"), b"one needle\r\n");
+        assert_eq!(bytes(&f, "b.txt"), b"pin\n");
+    }
+
+    #[test]
+    fn an_open_clean_file_can_be_undone() {
+        let mut f = fixture(&[("a.txt", b"one needle\n")]);
+        f.open("a.txt");
+        search(&mut f, "needle", "pin");
+        replace_all(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"one pin\n");
+        let doc = &mut f.ide.docs[0];
+        assert_eq!(doc.text.text, "one pin\n");
+        assert!(!doc.dirty() && !doc.changed_on_disk());
+        doc.text.undo();
+        assert_eq!(doc.text.text, "one needle\n");
+        assert!(doc.dirty());
+    }
+
+    #[test]
+    fn what_is_typed_during_a_job_stays_and_is_not_saved_over_it() {
+        let mut f = fixture(&[("a.txt", b"one needle\n")]);
+        f.open("a.txt");
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        f.edit();
+        // A save could land between the job's last look and its write.
+        f.run("workbench.action.files.save");
+        assert_eq!(notice(&f), BUSY);
+        assert!(f.ide.docs[0].dirty());
+        finish(&mut f);
+        assert_eq!(f.ide.docs[0].text.text, "new one needle\n");
+        assert_eq!(bytes(&f, "a.txt"), b"one pin\n");
+        f.run("workbench.action.files.save");
+        assert!(f.asks());
+    }
+
+    #[test]
+    fn follow_mode_does_not_show_the_users_replacement() {
+        let names: Vec<_> = (0..300).map(|i| format!("f{i}.txt")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), &b"needle\n"[..]))
+            .collect();
+        let mut f = fixture(&files);
+        search(&mut f, "needle", "pin");
+        replace_all(&mut f);
+        assert_eq!(notice(&f), "Replaced 300 places in 300 files.");
+        sync(&mut f.ide, false);
+        let listed = f.ide.follow.session();
+        assert!(listed.is_empty(), "{}", listed.len());
+        assert!(f.names().iter().all(|n| n == "sync.txt"));
+        assert!(names.iter().all(|n| bytes(&f, n) == b"pin\n"));
+    }
+
+    #[test]
+    fn an_agents_change_during_a_job_is_still_recorded() {
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        assert!(f.ide.writing());
+        fs::write(f.path("c.txt"), "agent\n").unwrap();
+        finish(&mut f);
+        sync(&mut f.ide, false);
+        let listed: Vec<_> = f.ide.follow.session().iter().map(|c| &c.path).collect();
+        assert_eq!(listed, [&f.ide.folder.clone().unwrap().join("c.txt")]);
+    }
+
+    #[test]
+    fn the_watchers_news_waits_for_the_job() {
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
+        f.open("c.txt");
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        fs::write(f.path("c.txt"), "agent\n").unwrap();
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 500 {
+            assert!(!f.ide.pump_watch());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(f.ide.docs[0].text.text, "c\n");
+        until(&mut f.ide, false, |s| s.docs[0].text.text == "agent\n");
+    }
+
+    #[test]
+    fn nothing_closes_during_a_job() {
+        let mut f = fixture(&[("a.txt", b"needle\n")]);
+        let other = f.dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let folder = f.ide.folder.clone();
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        assert!(f.ide.writing() && f.ide.unfinished());
+        f.ide.effects.clear();
+        f.run("workbench.action.closeWindow");
+        assert!(!f.asks() && !f.ide.effects.contains(&Effect::CloseWindow));
+        assert_eq!(f.ide.notice.take().unwrap(), BUSY);
+        // The window's own close button.
+        let mut tx = rune::Tx::default();
+        let answer = crate::app::on_close_request(&mut f.ide, &mut tx);
+        assert!(matches!(answer, rune::CloseResponse::Defer));
+        assert!(f.ide.writing() && f.ide.notice.take().unwrap() == BUSY);
+        f.ide.open_folder(other.clone());
+        assert_eq!(f.ide.folder, folder);
+        assert_eq!(f.ide.notice.take().unwrap(), BUSY);
+        finish(&mut f);
+        f.ide.open_folder(other);
+        assert_ne!(f.ide.folder, folder);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_leaves_no_temp_file() {
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        let mut f = fixture(&names.map(|n| (n, &b"needle\n"[..])));
+        search(&mut f, "needle", "pin");
+        let read_only = |on| {
+            let mut rights = fs::metadata(f.path("b.txt")).unwrap().permissions();
+            rights.set_readonly(on);
+            fs::set_permissions(f.path("b.txt"), rights).unwrap();
+        };
+        read_only(true);
+        fs::remove_file(f.path("c.txt")).unwrap();
+        replace_all(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"pin\n");
+        assert_eq!(bytes(&f, "b.txt"), b"needle\n");
+        assert!(!f.path("c.txt").exists());
+        assert_eq!(bytes(&f, "d.txt"), b"pin\n");
+        no_temp_file(&f);
+        assert_eq!(
+            notice(&f),
+            "Replaced 2 places in 2 files. 1 file was left alone because it changed: c.txt. \
+             Search again. 1 file could not be changed: b.txt (it is read-only)."
+        );
+        // Else the folder cannot be removed.
+        let mut rights = fs::metadata(f.path("b.txt")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        fs::set_permissions(f.path("b.txt"), rights).unwrap();
+    }
+
+    #[test]
+    fn whole_or_not_at_all() {
+        let f = fixture(&[("a.txt", b"old")]);
+        let (path, stamp) = (f.path("a.txt"), stamp_of(&f.path("a.txt")).unwrap());
+        // What a crash left behind is not written over.
+        let left = f.path(&format!("{TEMP}0"));
+        fs::write(&left, "left").unwrap();
+        assert!(!write_whole(&path, b"new", (stamp.0, 99)).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(write_whole(&path, b"new", stamp).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&left).unwrap(), b"left");
+        fs::remove_file(&left).unwrap();
+        no_temp_file(&f);
+        // A folder cannot be replaced by a file.
+        fs::create_dir(f.path("dir")).unwrap();
+        fs::write(f.path("dir/in"), "").unwrap();
+        let stamp = stamp_of(&f.path("dir")).unwrap();
+        assert!(write_whole(&f.path("dir"), b"new", stamp).is_err());
+        no_temp_file(&f);
+    }
+
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn edit(path: PathBuf, new: &str) -> FileEdit {
+        let at = |col| Spot { line: 0, col };
+        FileEdit {
+            stamp: stamp_of(&path).unwrap(),
+            path,
+            buffer: None,
+            changes: vec![Change {
+                start: at(0),
+                end: at(1),
+                new: new.to_owned(),
+            }],
+            unit: Unit::Bytes,
+            matcher: None,
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_folder_is_not_written() {
+        let mut f = fixture(&[("a.txt", b"x")]);
+        let out = f.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("s.txt"), "x").unwrap();
+        if !link_dir(&out, &f.path("link")) {
+            println!("skipped: no link could be made");
+            return;
+        }
+        let edits = vec![
+            edit(f.path("link/s.txt"), "y"),
+            edit(out.join("s.txt"), "y"),
+        ];
+        f.ide.bulk_edit("Replace", edits, false);
+        finish(&mut f);
+        assert_eq!(fs::read(out.join("s.txt")).unwrap(), b"x");
+        assert!(notice(&f).contains("2 files could not be changed"));
+        assert!(notice(&f).contains("outside the open folder"));
+    }
+
+    #[test]
+    fn a_cancelled_job_stops_between_files() {
+        let f = fixture(&[("a.txt", b"x1"), ("b.txt", b"x2"), ("c.txt", b"x3")]);
+        let edits = ["a.txt", "b.txt", "c.txt"].map(|n| edit(f.path(n), "y"));
+        let cancel = AtomicBool::new(false);
+        let mut done = Vec::new();
+        run(&f.path(""), edits.into(), &cancel, |path, _| {
+            done.push(path);
+            cancel.store(done.len() == 2, Ordering::Relaxed);
+        });
+        assert_eq!(done, [f.path("a.txt"), f.path("b.txt")]);
+        assert_eq!(bytes(&f, "a.txt"), b"y1");
+        assert_eq!(bytes(&f, "b.txt"), b"y2");
+        assert_eq!(bytes(&f, "c.txt"), b"x3");
+    }
+
+    #[test]
+    fn a_window_that_goes_all_the_same_waits_for_the_file_being_written() {
+        let names: Vec<_> = (0..100).map(|i| format!("f{i}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let mut f = fixture(&files);
+        let edits = names.iter().map(|n| edit(f.path(n), "whole")).collect();
+        f.ide.bulk_edit("Replace", edits, false);
+        f.ide.bulk.stop();
+        assert!(!f.ide.writing());
+        let now: Vec<_> = names.iter().map(|n| bytes(&f, n)).collect();
+        assert!(now.iter().all(|b| b == b"x" || b == b"whole"));
+        no_temp_file(&f);
+        std::thread::sleep(Duration::from_millis(50));
+        let later: Vec<_> = names.iter().map(|n| bytes(&f, n)).collect();
+        assert_eq!(now, later);
+    }
+
+    #[test]
+    fn too_many_files_are_refused() {
+        let mut f = fixture(&[("a.txt", b"x")]);
+        let edits = (0..=MAX_FILES).map(|_| edit(f.path("a.txt"), "y"));
+        let edits = edits.collect();
+        f.ide.bulk_edit("Replace", edits, false);
+        assert!(!f.ide.writing() && !f.asks());
+        assert_eq!(notice(&f), "Too many files to change at once.");
+    }
+
+    #[test]
+    fn one_place_and_one_file_are_replaced_without_a_question() {
+        let mut f = fixture(&[("a.txt", b"x x\n"), ("b.txt", b"x x\n")]);
+        search(&mut f, "x", "y");
+        f.ide.search.tree.select("a.txt:0:2");
+        // A place has no file command and the reverse, so nothing happens by mistake.
+        f.run("search.action.replaceAllInFile");
+        assert!(!f.ide.writing());
+        f.run("search.action.replace");
+        assert!(!f.asks());
+        finish(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"x y\n");
+        until(&mut f.ide, false, |s| !s.search.running());
+        f.ide.search.tree.select("b.txt");
+        f.run("search.action.replace");
+        assert!(!f.ide.writing());
+        f.run("search.action.replaceAllInFile");
+        assert!(!f.asks());
+        finish(&mut f);
+        assert_eq!(bytes(&f, "a.txt"), b"x y\n");
+        assert_eq!(bytes(&f, "b.txt"), b"y y\n");
+    }
+
+    #[test]
+    fn long_lists_and_texts_are_cut_short() {
+        let names = ["a", "b", "c", "d", "e"].map(str::to_owned);
+        assert_eq!(list(&names[..3]), "a, b, c");
+        assert_eq!(list(&names), "a, b, c and 2 more");
+        let mut f = fixture(&[("a.txt", b"x")]);
+        search(&mut f, "x", &"\u{e01}\u{202e}".repeat(100));
+        f.run("search.action.replaceAll");
+        assert!(message(&f).contains("<U+202E>") && message(&f).len() < 300);
+    }
+}

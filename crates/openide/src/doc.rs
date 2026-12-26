@@ -93,14 +93,19 @@ impl Doc {
                 "it is no longer an editable text file",
             ));
         };
-        let caret = self.text.focus;
-        self.text.replace_text_recorded(new.saved.as_str());
-        self.text.set_caret(caret);
+        self.replace_recorded(new.saved.clone(), self.text.focus);
         *self = Doc {
             text: std::mem::take(&mut self.text),
             ..new
         };
         Ok(())
+    }
+
+    /// Puts in another text, as one undo step. The caret goes to a byte, or to the start of the
+    /// character that byte is in.
+    pub fn replace_recorded(&mut self, text: String, caret: usize) {
+        self.text.replace_text_recorded(text);
+        self.text.set_caret(caret);
     }
 
     /// A Rune highlighter name, from the file's name.

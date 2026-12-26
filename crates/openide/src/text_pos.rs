@@ -61,6 +61,10 @@ impl<'a> Lines<'a> {
             return self.text.len();
         };
         let line = self.line(at.line);
+        if unit == Unit::Bytes {
+            // At once: a long line may have thousands of changes.
+            return start + line.floor_char_boundary(at.col);
+        }
         let mut col = 0;
         for (i, c) in line.char_indices() {
             col += unit.len(c);

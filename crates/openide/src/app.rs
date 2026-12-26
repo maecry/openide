@@ -17,6 +17,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
+use crate::bulk::{BUSY, Bulk};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, Opened};
 use crate::find;
@@ -61,6 +62,7 @@ pub struct Ide {
     /// The text searched for, while the find bar is open.
     pub find: Option<TextEdit>,
     pub search: Search,
+    pub bulk: Bulk,
     /// Whether `Effect::ShowMatch` scrolls to the selection, also without the find bar.
     pub reveal: bool,
     pub file_list: FileList,
@@ -179,6 +181,7 @@ impl Ide {
             menu: None,
             find: None,
             search: Search::default(),
+            bulk: Bulk::default(),
             reveal: false,
             file_list: FileList::default(),
             watch: None,
@@ -240,6 +243,9 @@ impl Ide {
 
     /// Open documents stay open: they may hold unsaved text. The agent stops and its chat goes.
     pub fn open_folder(&mut self, path: PathBuf) {
+        if self.refuse_unfinished() {
+            return;
+        }
         let opened = Workspace::new(&path)
             .map_err(|e| e.to_string())
             .and_then(|ws| {
@@ -430,6 +436,11 @@ impl Ide {
     }
 
     fn write(&mut self, i: usize) {
+        // Between the job's last look at a file and its write, this save would be lost.
+        if self.bulk.running() {
+            self.notice = Some(BUSY.to_owned());
+            return;
+        }
         let doc = &mut self.docs[i];
         let saved = doc.save();
         if saved.is_ok() {
@@ -470,6 +481,9 @@ impl Ide {
 
     /// Closes the window, or asks once about all unsaved documents.
     pub fn close_window(&mut self) {
+        if self.refuse_unfinished() {
+            return;
+        }
         let dirty: Vec<_> = self
             .docs
             .iter()
@@ -553,6 +567,7 @@ impl Ide {
     /// Ends what runs in the background, before the window goes: nothing is dropped after that.
     fn shut_down(&mut self) {
         self.search.stop();
+        self.bulk.stop();
         self.agent.shut_down();
         // Killing takes a moment each. The scope waits for all of them.
         std::thread::scope(|scope| {
@@ -643,7 +658,9 @@ pub fn entry_path(path: &Path) -> io::Result<PathBuf> {
 /// Takes in what background threads sent. True if the state changed. Each part of the app that has
 /// a thread adds its pump here; `|`, not `||`, so that all of them run.
 pub fn poll(ide: &mut Ide) -> bool {
-    ide.pump_watch()
+    // First: the watcher's news waits for it.
+    ide.pump_bulk()
+        | ide.pump_watch()
         | ide.pump_file_list()
         | ide.pump_settings()
         | ide.pump_agent()
@@ -673,7 +690,7 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
-    if s.docs.iter().any(Doc::dirty) {
+    if s.unfinished() || s.docs.iter().any(Doc::dirty) {
         run_command(s, "workbench.action.closeWindow", tx);
         CloseResponse::Defer
     } else {

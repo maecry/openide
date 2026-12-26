@@ -94,6 +94,17 @@ impl Commands {
             Ide::find_in_files,
         );
         add("openide.search.run", "", Ide::run_search);
+        add("workbench.action.replaceInFiles", "Replace in Files", |s| {
+            s.find_in_files();
+            s.search.show_replace = true;
+        });
+        add("openide.search.toggleReplace", "", |s| {
+            s.search.show_replace ^= true
+        });
+        add("search.action.replace", "", Ide::replace_match);
+        add("search.action.replaceAllInFile", "", Ide::replace_in_file);
+        add("search.action.replaceAll", "", Ide::replace_in_files);
+        add("openide.bulk.confirm", "", Ide::confirm_bulk);
         add("search.action.cancel", "Stop Search", |s| s.search.stop());
         add("toggleSearchCaseSensitive", "", |s| {
             s.search.options.case ^= true;
@@ -189,6 +200,7 @@ impl Commands {
         add("openide.confirm.cancel", "", |s| {
             s.overlay = Overlay::None;
             s.target = None;
+            s.bulk.asked = None;
         });
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
@@ -236,6 +248,7 @@ impl Commands {
         c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
         c.bind("mod+shift+e", "workbench.view.explorer");
         c.bind("mod+shift+f", "workbench.action.findInFiles");
+        c.bind("mod+shift+h", "workbench.action.replaceInFiles");
         c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
         c.bind("mod+p", "workbench.action.quickOpen");
         c.bind("mod+shift+p", "workbench.action.showCommands");

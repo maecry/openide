@@ -8,13 +8,17 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use rune::{El, TextEdit, TextHighlight, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, TextInput, Tree, TreeItem, TreeModel, file_icon,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, Tree,
+    TreeItem, TreeModel, file_icon,
 };
+
+use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, Side, run_command};
+use crate::bulk::{FileEdit, count};
 use crate::search::{self, FileHits, Found, Hit, Job, Matcher, Query};
-use crate::text_pos::{Lines, Spot, Unit};
+use crate::text_pos::{Change, Lines, Spot, Unit};
 
 /// The most files taken in by one poll, so that the window stays quick.
 const BATCH: usize = 200;
@@ -37,18 +41,18 @@ impl Node {
 
 pub struct Search {
     pub query: TextEdit,
-    #[allow(dead_code)] // Task 4 uses it
     pub replace: TextEdit,
     pub include: TextEdit,
     pub exclude: TextEdit,
     /// Its text is not used: a run takes that from `query`.
     pub options: Query,
-    #[allow(dead_code)] // Task 4 uses it
     pub show_replace: bool,
     pub files: Vec<FileHits>,
     pub tree: TreeModel<Node>,
     /// What `files` are for.
     pub ran: Option<Query>,
+    /// The include and exclude lists of that run.
+    globs: (String, String),
     pub skipped: usize,
     pub cut: bool,
     /// It ended before it was done: `files` may not be all there is.
@@ -75,6 +79,7 @@ impl Default for Search {
             files: Vec::new(),
             tree: new_tree(),
             ran: None,
+            globs: Default::default(),
             skipped: 0,
             cut: false,
             partial: false,
@@ -111,28 +116,6 @@ impl Search {
         self.matcher = None;
     }
 
-    #[allow(dead_code)] // Task 4 uses it
-    pub fn drop_file(&mut self, file: usize) {
-        self.files.remove(file);
-        self.rebuild_tree();
-    }
-
-    /// Makes the rows again after `files` changed. Closed files stay closed.
-    pub fn rebuild_tree(&mut self) {
-        // A `TreeModel` cannot drop a row, so this builds another.
-        let old = std::mem::replace(&mut self.tree, new_tree());
-        for i in 0..self.files.len() {
-            self.add_rows(i);
-            let id = &self.files[i].id;
-            if old.contains(id) {
-                self.tree.set_expanded(id, old.is_expanded(id));
-            }
-        }
-        if let Some(id) = old.selected().next() {
-            self.tree.select(id);
-        }
-    }
-
     fn add_rows(&mut self, file: usize) {
         let FileHits { id, hits, .. } = &self.files[file];
         let node = Node::File {
@@ -147,18 +130,60 @@ impl Search {
         self.tree.set_expanded(id, true);
     }
 
+    fn wanted(&self) -> Query {
+        Query {
+            text: self.query.text.clone(),
+            ..self.options.clone()
+        }
+    }
+
+    /// Whether the fields still say what the last run was for.
+    pub fn is_current(&self) -> bool {
+        self.ran.as_ref() == Some(&self.wanted())
+            && self.globs.0 == self.include.text
+            && self.globs.1 == self.exclude.text
+    }
+
+    /// Whether what was found can be replaced: only what the screen says, and all of it.
+    fn can_replace(&self) -> bool {
+        !self.running() && self.is_current() && !self.files.is_empty()
+    }
+
+    /// The change of these matches of a file into what the replace field says.
+    fn edit(&self, file: &FileHits, hits: &[Hit]) -> FileEdit {
+        let change = |h: &Hit| {
+            let at = |col| Spot { line: h.line, col };
+            Change {
+                start: at(h.start),
+                end: at(h.end),
+                new: self.replace.text.clone(),
+            }
+        };
+        FileEdit {
+            path: file.path.clone(),
+            stamp: file.stamp,
+            buffer: file.text.clone(),
+            changes: hits.iter().map(change).collect(),
+            unit: Unit::Bytes,
+            matcher: self.matcher.clone(),
+        }
+    }
+
+    fn selected(&self) -> Option<&Node> {
+        self.tree.get(self.tree.selected().next()?)
+    }
+
     fn status(&self) -> Option<String> {
         self.ran.as_ref()?;
         if self.running() && self.files.is_empty() {
             return Some("Searching".to_owned());
         }
-        let many = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-        let results = self.files.iter().map(|f| f.hits.len()).sum();
-        let mut out = format!(
-            "{} in {}",
-            many(results, "result"),
-            many(self.files.len(), "file")
-        );
+        let mut out = "No results".to_owned();
+        if !self.files.is_empty() {
+            let results = self.files.iter().map(|f| f.hits.len()).sum();
+            let files = count(self.files.len(), "file");
+            out = format!("{} in {files}", count(results, "result"));
+        }
         if self.cut {
             out.push_str(", more than 10 000: narrow the search");
         }
@@ -166,7 +191,7 @@ impl Search {
             out.push_str(", stopped early");
         }
         if self.skipped > 0 {
-            let skipped = many(self.skipped, "file");
+            let skipped = count(self.skipped, "file");
             out.push_str(&format!(", {skipped} skipped (binary or over 5 MB)"));
         }
         Some(out)
@@ -197,10 +222,7 @@ impl Ide {
             return;
         };
         let search = &mut self.search;
-        let query = Query {
-            text: search.query.text.clone(),
-            ..search.options.clone()
-        };
+        let query = search.wanted();
         if query.text.is_empty() {
             return;
         }
@@ -215,6 +237,7 @@ impl Ide {
         };
         search.matcher = Some(matcher.clone());
         search.ran = Some(query);
+        search.globs = (include.clone(), exclude.clone());
         // A document's path is the real one below the real root, as the walk gives it.
         let dirty = self.docs.iter().filter(|d| d.dirty());
         let unsaved: HashMap<_, _> = dirty
@@ -261,6 +284,49 @@ impl Ide {
         true
     }
 
+    /// Replaces the match in the selected row.
+    pub fn replace_match(&mut self) {
+        let search = &self.search;
+        if !search.can_replace() {
+            return;
+        }
+        if let Some(&Node::Hit { file, hit }) = search.selected() {
+            let file = &search.files[file];
+            let edit = search.edit(file, &file.hits[hit..=hit]);
+            self.bulk_edit("Replace", vec![edit], false);
+        }
+    }
+
+    /// Replaces the matches of the file in the selected row.
+    pub fn replace_in_file(&mut self) {
+        let search = &self.search;
+        if !search.can_replace() {
+            return;
+        }
+        if let Some(Node::File { id, .. }) = search.selected()
+            && let Some(file) = search.files.iter().find(|f| f.id == *id)
+        {
+            let edit = search.edit(file, &file.hits);
+            self.bulk_edit("Replace", vec![edit], false);
+        }
+    }
+
+    /// Asks before it replaces all that was found.
+    pub fn replace_in_files(&mut self) {
+        let search = &self.search;
+        if !search.can_replace() || search.cut {
+            return;
+        }
+        let edits = search.files.iter().map(|f| search.edit(f, &f.hits));
+        let edits = edits.collect();
+        self.bulk_edit("Replace", edits, true);
+        if self.search.partial
+            && let Overlay::Confirm(c) = &mut self.overlay
+        {
+            c.message += " The search was stopped early, so other files may have more.";
+        }
+    }
+
     /// Opens the match with this row id and selects it. If the text there is another by now, only
     /// puts the caret there.
     pub fn open_hit(&mut self, id: &str) {
@@ -304,7 +370,12 @@ impl Ide {
 /// A match's line as it is shown, without its indent, and where the match is in that. No place if
 /// the kept start of the line ends before the match does.
 fn shown(line: &str, hit: &Hit) -> (String, Option<Range<usize>>) {
-    let indent = line.len() - line.trim_start().len();
+    let text = match line.strip_prefix('\u{feff}') {
+        // A byte order mark, no part of the text.
+        Some(text) if hit.line == 0 => text,
+        _ => line,
+    };
+    let indent = line.len() - text.trim_start().len();
     // The match may be in the indent.
     let from = indent.min(hit.start);
     let line = &line[from..];
@@ -395,7 +466,44 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
             "toggleSearchRegex",
         ))
         .child(row().grow(1.0))
+        .child(toggle(
+            "search/toggle-replace",
+            "Replace",
+            "Show the Replace field",
+            search.show_replace,
+            "openide.search.toggleReplace",
+        ))
         .child(run);
+    let ready = search.can_replace() && !s.unfinished();
+    let replace = search.show_replace.then(|| {
+        let edit = field("search/replace", "Replace", |s| &mut s.search.replace);
+        let all = Button::new("Replace All")
+            .control_size(ControlSize::Small)
+            .disabled(!ready || search.cut)
+            .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "search.action.replaceAll", tx))
+            .build(k)
+            .preserve_focus_on_press(true)
+            .key("search/replace-all");
+        let edit = edit(&search.replace).grow(1.0).min_w(0.0);
+        row().w_full().gap(6.0).center_y().child(edit).child(all)
+    });
+    let shows = search.show_replace;
+    let replace_button = move |row: &str, label: &'static str, command: &'static str| {
+        let id = row.to_owned();
+        let button = IconButton::new(&icons::PENCIL_LINE)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(label)
+            .disabled(!ready)
+            .on_press(move |s: &mut Ide, tx: &mut Tx| {
+                s.search.tree.select(&id);
+                run_command(s, command, tx)
+            });
+        shows.then(|| {
+            let button = button.build(k).preserve_focus_on_press(true);
+            button.key(format!("search/replace/{row}"))
+        })
+    };
     let query = field("search/query", "Search", |s| &mut s.search.query);
     let include = field("search/include", "Files to include", |s| {
         &mut s.search.include
@@ -419,6 +527,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         .pb(8.0)
         .gap(6.0)
         .child(query(&search.query))
+        .children(replace)
         .child(toggles)
         .child(include(&search.include).help(globs))
         .child(exclude(&search.exclude).help(globs))
@@ -438,22 +547,27 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         Node::label,
     )
     .name("Search results")
-    .row(|node, _| match node {
+    .row(move |node, row| match node {
         Node::File { id, count } => {
-            let id = visible(id);
-            let (dir, name) = id.rsplit_once('/').unwrap_or(("", &id));
-            TreeItem::new(format!("{name}  {dir}").trim_end())
+            let shown = visible(id);
+            let (dir, name) = shown.rsplit_once('/').unwrap_or(("", &shown));
+            let item = TreeItem::new(format!("{name}  {dir}").trim_end())
                 .icon(file_icon(name))
-                .badge(count.to_string())
+                .badge(count.to_string());
+            let button =
+                replace_button(row.id, "Replace in File", "search.action.replaceAllInFile");
+            button.into_iter().fold(item, TreeItem::trailing)
         }
         Node::Hit { .. } => TreeItem::new(""),
     })
     // The line comes from the state, which `row` does not get.
-    .row_el(move |s: &Ide, node, _, el| match *node {
+    .row_el(move |s: &Ide, node, row, el| match *node {
         Node::Hit { file, hit } => match s.search.files.get(file) {
             Some(file) => {
                 let (line, place) = shown(&file.lines[hit], &file.hits[hit]);
-                el.label(line.clone()).child(hit_line(line, place, k))
+                el.label(line.clone())
+                    .child(hit_line(line, place, k))
+                    .children(replace_button(row.id, "Replace", "search.action.replace"))
             }
             None => el,
         },
@@ -699,6 +813,60 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_screen_says_is_replaced() {
+        let mut f = fixture();
+        search(&mut f, "needle");
+        let asks = |f: &mut Fixture| {
+            f.run("search.action.replaceAll");
+            let Overlay::Confirm(c) = std::mem::replace(&mut f.ide.overlay, Overlay::None) else {
+                return None;
+            };
+            f.run("openide.confirm.cancel");
+            Some(c.message)
+        };
+        let all = "Replace 3 places in 2 files with \"\"?";
+        assert_eq!(asks(&mut f).unwrap(), all);
+        // The fields say something else than what was searched for.
+        for field in [
+            (|s| &mut s.search.query) as fn(&mut Ide) -> &mut TextEdit,
+            |s| &mut s.search.include,
+            |s| &mut s.search.exclude,
+        ] {
+            let before = std::mem::replace(field(&mut f.ide), TextEdit::new("b.txt"));
+            f.ide.search.tree.select("a.txt");
+            assert_eq!(asks(&mut f), None);
+            f.run("search.action.replaceAllInFile");
+            f.ide.search.tree.select("a.txt:0:4");
+            f.run("search.action.replace");
+            assert!(!f.ide.writing());
+            *field(&mut f.ide) = before;
+        }
+        f.ide.search.options.case = true;
+        assert_eq!(asks(&mut f), None);
+        f.ide.search.options.case = false;
+        f.ide.search.cut = true;
+        assert_eq!(asks(&mut f), None);
+        f.ide.search.cut = false;
+        // While it runs, and after it was stopped.
+        f.ide.search.running = Some((channel().1, Arc::default()));
+        assert_eq!(asks(&mut f), None);
+        f.run("search.action.cancel");
+        let partial = format!("{all} The search was stopped early, so other files may have more.");
+        assert_eq!(asks(&mut f).unwrap(), partial);
+    }
+
+    #[test]
+    fn replace_in_files_opens_the_field() {
+        let mut f = fixture();
+        f.run("workbench.action.replaceInFiles");
+        assert!(f.ide.search.show_replace && f.ide.side == Side::Search);
+        f.run("workbench.action.replaceInFiles");
+        assert!(f.ide.search.show_replace);
+        f.run("openide.search.toggleReplace");
+        assert!(!f.ide.search.show_replace);
+    }
+
+    #[test]
     fn find_in_files_takes_a_selection_within_a_line() {
         let mut f = fixture();
         f.open("a.txt");
@@ -710,20 +878,6 @@ mod tests {
         f.ide.docs[0].text.set_selection(4, 11);
         f.run("workbench.action.findInFiles");
         assert_eq!(f.ide.search.query.text, "needle");
-    }
-
-    #[test]
-    fn dropping_a_file_keeps_the_others_as_they_were() {
-        let mut f = fixture();
-        search(&mut f, "needle");
-        f.ide.search.tree.set_expanded("b.txt", false);
-        f.ide.search.tree.select("b.txt");
-        f.ide.search.drop_file(0);
-        assert_eq!(rows(&f, None), ["b.txt"]);
-        assert!(!f.ide.search.tree.is_expanded("b.txt"));
-        assert!(f.ide.search.tree.is_selected("b.txt"));
-        f.ide.open_hit("b.txt:0:7");
-        assert_eq!(selection(&f), (7, 13));
     }
 
     #[test]
@@ -746,6 +900,7 @@ mod tests {
                 "<U+202E>a<U+202E>b␀",
                 Some(8..17),
             ),
+            ("\u{feff} ab", hit(4, 6), "ab", Some(0..2)),
             // The match is behind what is kept of the line, which is all indent.
             ("    ", hit(400, 409), "…", None),
         ] {
@@ -770,6 +925,6 @@ mod tests {
         s.files.clear();
         s.cut = false;
         s.skipped = 0;
-        assert_eq!(s.status().unwrap(), "0 results in 0 files");
+        assert_eq!(s.status().unwrap(), "No results");
     }
 }

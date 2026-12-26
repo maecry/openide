@@ -5,6 +5,7 @@
 
 mod agent_panel;
 mod app;
+mod bulk;
 mod commands;
 mod doc;
 mod editor;
@@ -15,7 +16,7 @@ mod inline_edit;
 mod keys;
 mod procs;
 mod quick_open;
-#[allow(dead_code)] // Task 4 uses the rest
+#[allow(dead_code)] // Task 5 uses the rest
 mod search;
 mod search_view;
 mod settings;
@@ -24,7 +25,7 @@ mod terminal;
 mod terminal_view;
 #[cfg(test)]
 mod testing;
-#[allow(dead_code)] // Task 5 uses it
+#[allow(dead_code)] // Task 18 uses the rest
 mod text_pos;
 mod watch;
 

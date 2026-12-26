@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::app::{Ide, Overlay, name, poll};
 use crate::commands::Commands;
@@ -61,10 +62,35 @@ impl Fixture {
 
 /// Polls as the window does, until `done` or five seconds have passed.
 pub(crate) fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while !done(ide) {
         assert!(start.elapsed().as_secs() < 5, "nothing arrived");
         poll(ide);
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Polls as the window does, follow mode too, until `done` or ten seconds have passed. `in_editor`:
+/// the keyboard is in the middle of the window.
+pub(crate) fn until(ide: &mut Ide, in_editor: bool, done: impl Fn(&Ide) -> bool) {
+    let start = Instant::now();
+    while !done(ide) {
+        assert!(start.elapsed().as_secs() < 10, "it did not happen");
+        poll(ide);
+        ide.follow_step(Instant::now(), in_editor);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `until` a change to a file made after everything before it has been taken in by follow mode,
+/// which must be on.
+pub(crate) fn sync(ide: &mut Ide, in_editor: bool) {
+    let path = ide.folder.as_ref().unwrap().join("sync.txt");
+    let text = format!("{:?}", Instant::now());
+    fs::write(&path, &text).unwrap();
+    until(ide, in_editor, |s| {
+        let mut all = s.follow.session().iter();
+        all.any(|c| c.path == path && c.after == text)
+    });
+    ide.follow.unlist(&path);
 }

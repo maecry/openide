@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use rune_fs_watch::{RecursiveMode, Watcher};
 
 use crate::app::{Ide, Wake};
+use crate::bulk::TEMP;
 use crate::explorer;
 
 /// One write is several events: a batch ends when nothing came for this long.
@@ -17,7 +18,7 @@ const LONGEST: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Changes {
-    /// In the form of the watched folder's path. Nothing under `.git`.
+    /// In the form of the watched folder's path. Nothing under `.git`, and no `bulk::TEMP`.
     pub paths: HashSet<PathBuf>,
     /// Events were lost: anything may have changed.
     pub all: bool,
@@ -40,6 +41,10 @@ impl Watch {
         })?;
         watcher.watch(folder, RecursiveMode::Recursive)?;
         let git = folder.join(".git");
+        let temp = |p: &PathBuf| {
+            let mut names = p.iter().map(|n| n.to_string_lossy());
+            names.any(|n| n.starts_with(TEMP))
+        };
         std::thread::spawn(move || {
             while let Ok(first) = events.recv() {
                 let start = Instant::now();
@@ -50,7 +55,9 @@ impl Watch {
                         Ok(ev) => {
                             batch.all |= ev.need_rescan();
                             let paths = ev.paths.into_iter();
-                            batch.paths.extend(paths.filter(|p| !p.starts_with(&git)));
+                            batch
+                                .paths
+                                .extend(paths.filter(|p| !p.starts_with(&git) && !temp(p)));
                         }
                         Err(_) => batch.all = true,
                     }
@@ -77,6 +84,10 @@ impl Watch {
 
 impl Ide {
     pub fn pump_watch(&mut self) -> bool {
+        // Until it is known which changes are the user's.
+        if self.writing() {
+            return false;
+        }
         let mut hit = false;
         while let Some(batch) = self.watch.as_ref().and_then(|w| w.batches.try_recv().ok()) {
             self.files_changed(&batch);
@@ -112,5 +123,29 @@ impl Ide {
                 self.stale_folders.insert(id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn files_that_are_to_take_anothers_place_are_no_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = Watch::new(dir.path(), Arc::new(|| {})).unwrap();
+        let temp = dir.path().join(format!("{TEMP}0"));
+        fs::write(&temp, "x").unwrap();
+        fs::rename(&temp, dir.path().join("a.txt")).unwrap();
+        fs::write(dir.path().join("end.txt"), "").unwrap();
+        let mut seen = HashSet::new();
+        while !seen.contains("end.txt") {
+            let batch = watch.batches.recv_timeout(Duration::from_secs(5)).unwrap();
+            seen.extend(batch.paths.iter().map(|p| crate::app::name(p)));
+        }
+        assert!(seen.contains("a.txt"));
+        assert!(!seen.iter().any(|n| n.starts_with(TEMP)), "{seen:?}");
     }
 }

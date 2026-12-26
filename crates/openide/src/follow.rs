@@ -109,7 +109,7 @@ pub struct Follow {
     /// More changed than `session` holds.
     cut: bool,
     /// What the app itself renamed or deleted, and when.
-    own: Vec<(PathBuf, Instant)>,
+    own: HashMap<PathBuf, Instant>,
 }
 
 impl Follow {
@@ -292,8 +292,8 @@ impl Follow {
     /// The app itself renames or deletes this, so it is no agent's work.
     pub fn own(&mut self, path: &Path) {
         let now = Instant::now();
-        self.own.retain(|(_, at)| now < *at + OWN);
-        self.own.push((path.to_owned(), now));
+        self.own.retain(|_, at| now < *at + OWN);
+        self.own.insert(path.to_owned(), now);
     }
 
     /// Drops all that is known about a file or folder that is no longer there.
@@ -304,10 +304,10 @@ impl Follow {
     }
 
     fn is_own(&self, path: &Path, now: Instant) -> bool {
-        let fresh = |at: Instant| now < at + OWN;
-        self.own
-            .iter()
-            .any(|(p, at)| path.starts_with(p) && fresh(*at))
+        let fresh = |at: &Instant| now < *at + OWN;
+        // By key: a job may have written thousands of files.
+        let mut above = path.ancestors();
+        above.any(|p| self.own.get(p).is_some_and(fresh))
     }
 }
 
@@ -569,7 +569,9 @@ fn work(job: Job) -> Done {
 
 /// What the files hold now, oldest change first. Leaves out what git ignores and what the editor
 /// does not open.
-fn read(root: &Path, looks: Vec<Look>) -> Batch {
+fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
+    // The user's own, which a job may write by the thousand, must not use up the limit.
+    looks.sort_by_key(|l| !l.record);
     let mut batch = Batch::default();
     let Ok(ws) = Workspace::new(root) else {
         batch.unread = looks.into_iter().map(|l| l.path).collect();
@@ -1363,6 +1365,7 @@ fn question(change: &Change, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing;
 
     fn none() -> Option<(String, Eol)> {
         None
@@ -1373,6 +1376,11 @@ mod tests {
     }
 
     impl Follow {
+        /// Takes a file out of the list only: it still waits to be shown.
+        pub(crate) fn unlist(&mut self, path: &Path) {
+            self.session.retain(|c| c.path != path);
+        }
+
         fn disk(&mut self, path: &str, open: Option<&str>, after: &str) -> bool {
             let open = open.map(|t| (t, Eol::Lf));
             self.on_disk_change(&at(path), open, &none, (after.to_owned(), Eol::Lf))
@@ -1561,26 +1569,12 @@ mod tests {
             assert!(crate::commands::Commands::run(&mut self.ide, id));
         }
 
-        /// Runs the app's polls until `done`.
         fn until(&mut self, in_editor: bool, done: impl Fn(&Ide) -> bool) {
-            let start = Instant::now();
-            while !done(&self.ide) {
-                assert!(start.elapsed().as_secs() < 10, "it did not happen");
-                crate::app::poll(&mut self.ide);
-                self.ide.follow_step(Instant::now(), in_editor);
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            testing::until(&mut self.ide, in_editor, done);
         }
 
-        /// Runs until a change to a file made after everything before it has been taken in.
         fn sync(&mut self, in_editor: bool) {
-            self.write("sync.txt", &format!("{:?}", Instant::now()));
-            let path = self.root.join("sync.txt");
-            let text = fs::read_to_string(&path).unwrap();
-            self.until(in_editor, |s| {
-                s.follow.change(&path).is_some_and(|c| c.after == text)
-            });
-            self.ide.follow.session.retain(|c| c.path != path);
+            testing::sync(&mut self.ide, in_editor);
         }
 
         fn listed(&self) -> Vec<String> {
@@ -1825,6 +1819,23 @@ mod tests {
         assert_eq!((&*change.before, change.origin), ("", Origin::Unknown));
         f.run("openide.follow.clearChanges");
         assert!(!f.ide.follow.cut);
+    }
+
+    #[test]
+    fn the_users_own_files_do_not_push_out_an_agents() {
+        let mut f = Fixture::new(&[]);
+        let mut files: Vec<_> = (0..MAX_SESSION + 50).map(|i| format!("f{i}.txt")).collect();
+        for file in &files {
+            f.write(file, "mine");
+            f.ide.follow.own(&f.root.join(file));
+        }
+        let agents: Vec<_> = (0..20).map(|i| format!("agent{i}.txt")).collect();
+        for file in &agents {
+            f.write(file, "x");
+        }
+        files.extend(agents);
+        f.batch(&files);
+        assert_eq!((f.listed().len(), f.ide.follow.cut), (20, false));
     }
 
     #[test]

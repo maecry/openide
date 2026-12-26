@@ -192,6 +192,14 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   That is `keep_scan.rs:526` in Rune's paint cache, debug only, and another bug than `rollback_undo` (`app::new_diff`). Likely cause, from the source:
   `own_key_with` always hashes an extra value for a virtual list, so its key never equals `default_own`, and `keep.rs` stops at virtual lists only when
   `non_commit_clean || dirty_clean_ok`, not in the `clean_spans_ok` path. If the assert appears again, suspect an unchanged virtual list first.
+- What a child of `row_el` adds comes after `TreeItem::trailing`, so a button behind such a text is a child too. A press on a button in a row does not
+  open the row; with `.preserve_focus_on_press(true)` the keyboard stays in the field.
+- **Changing many files for the user** goes through `Ide::bulk_edit("Replace", edits, ask)` (`bulk.rs`): one `FileEdit` for each file with the `Stamp` it must
+  still have and, for an unsaved document, the text it must still hold. It writes on a thread through `write_whole` (temp file, then rename), leaves
+  alone what changed, tells follow mode, and reports in one notice. While `Ide::writing()` the watcher's batches wait, saving is refused, and closing the
+  window or the folder too (`Ide::unfinished()`, `refuse_unfinished()`).
+- Follow mode reads at most 200 files of a batch, those of an agent first.
+- A test with follow mode on makes its files before the folder is opened (else they are an agent's), polls with `testing::until`, and ends with `testing::sync`.
 - A name being typed in a tree stays in edit, uncommitted, if a command takes the keyboard and the tree leaves, but is **taken** when a press or
   a closing side bar takes the keyboard first. `Ide::drop_typed_name` drops it; a button that hides the tree needs
   `.keyboard_focus_only().preserve_focus_on_press(true)`, or the name is taken before its command runs.
