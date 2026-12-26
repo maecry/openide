@@ -1,6 +1,7 @@
 //! The file tree of the open folder. Folders are read when they are first opened.
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use rune::{El, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
 
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
+use crate::bulk::TEMP;
 
 /// Ends the id of the row a new file's name is typed in. A real path never holds `//`.
 const NEW: &str = "//new";
@@ -25,7 +27,7 @@ pub fn open(root: &Path) -> Result<Files, ignore::Error> {
     load(&mut files, root, None).map(|()| files)
 }
 
-/// Visits what the app shows of the opened folder: everything but `.git` and what git ignores.
+/// Visits what the app shows of the opened folder: everything but `hidden` and what git ignores.
 pub fn walker(root: &Path) -> WalkBuilder {
     walk(root, in_git_repo(root))
 }
@@ -37,8 +39,13 @@ fn walk(dir: &Path, git: bool) -> WalkBuilder {
         .ignore(false)
         .require_git(git)
         .parents(git)
-        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
+        .filter_entry(|e| e.depth() == 0 || !hidden(e.file_name()));
     walk
+}
+
+/// What the app never shows, by name: `.git`, and what a crash left of a `bulk::write_whole`.
+pub fn hidden(name: &OsStr) -> bool {
+    name == ".git" || name.to_string_lossy().starts_with(TEMP)
 }
 
 /// The id of a path from the root.
@@ -508,6 +515,16 @@ mod tests {
         assert!(files.is_branch("src") && !files.has_children("src"));
         load(&mut files, root, Some("src")).unwrap();
         assert_eq!(names(&files, Some("src")), ["src/deep", "src/b.rs"]);
+    }
+
+    #[test]
+    fn what_a_crash_left_of_a_replacement_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(format!("{TEMP}0")), "").unwrap();
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+        assert_eq!(names(&open(dir.path()).unwrap(), None), ["a.txt"]);
+        let walked = walker(dir.path()).build().flatten();
+        assert_eq!(walked.filter(|e| e.depth() > 0).count(), 1);
     }
 
     #[test]

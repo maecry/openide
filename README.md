@@ -40,7 +40,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - A search shows the first 10,000 results and only finds matches within one line. It skips what `.gitignore` names, binary files, files over 5 MB and files that are not UTF-8.
 - Find in the open file also finds matches within one line only.
 - Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, and a file that changed since the search is left alone. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
-- On Windows a file changed by Replace takes the access rights of its folder, and is no longer the same file as its hard links.
+- On Windows a file changed by Replace takes the access rights of its folder, loses attributes such as hidden and any alternate data streams, and is no longer the same file as its hard links.
+- What another program writes into a file in the instant between Replace's last look at it and its own write is lost.
+- If OpenIDE or the computer stops in the middle of a Replace, a file named `.openide-tmp-` and a number can stay in the folder. OpenIDE does not show it. It may be deleted.
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - Follow mode shows nothing while the editor has the keyboard or the tab in front has unsaved changes.
 - A paste of several lines into WSL always asks first.

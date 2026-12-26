@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use rune_kit::{
 
 use crate::agent_panel::visible_texts;
 use crate::app::{Effect, Ide, Overlay, Wake, name, new_diff, run_command};
+use crate::bulk::BUSY;
 use crate::doc::{Doc, Eol, Opened, denormalise, normalise};
 use crate::explorer;
 use crate::procs::agent_under;
@@ -108,8 +110,9 @@ pub struct Follow {
     last_shown: Option<Instant>,
     /// More changed than `session` holds.
     cut: bool,
-    /// What the app itself renamed or deleted, and when.
-    own: HashMap<PathBuf, Instant>,
+    /// What the app itself renamed, deleted or replaced, and when. With `text_hash` of what it
+    /// wrote, if it says: another text is another's work then.
+    own: HashMap<PathBuf, (Instant, Option<u64>)>,
 }
 
 impl Follow {
@@ -291,9 +294,15 @@ impl Follow {
 
     /// The app itself renames or deletes this, so it is no agent's work.
     pub fn own(&mut self, path: &Path) {
+        self.own_text(path, None);
+    }
+
+    /// The app itself wrote the text with this `text_hash`. `learn` is not enough for many files,
+    /// as it forgets the oldest.
+    pub fn own_text(&mut self, path: &Path, hash: Option<u64>) {
         let now = Instant::now();
-        self.own.retain(|_, at| now < *at + OWN);
-        self.own.insert(path.to_owned(), now);
+        self.own.retain(|_, (at, _)| now < *at + OWN);
+        self.own.insert(path.to_owned(), (now, hash));
     }
 
     /// Drops all that is known about a file or folder that is no longer there.
@@ -303,12 +312,21 @@ impl Follow {
         self.baselines.retain(|b| !b.path.starts_with(path));
     }
 
-    fn is_own(&self, path: &Path, now: Instant) -> bool {
-        let fresh = |at: &Instant| now < *at + OWN;
+    /// Whether the app did something to this, and the hash of the text it wrote, if it told.
+    fn is_own(&self, path: &Path, now: Instant) -> Option<Option<u64>> {
         // By key: a job may have written thousands of files.
-        let mut above = path.ancestors();
-        above.any(|p| self.own.get(p).is_some_and(fresh))
+        let above = path.ancestors().filter_map(|p| self.own.get(p));
+        // The latest counts: a folder may be deleted right after a file in it was written.
+        let fresh = above.filter(|(at, _)| now < *at + OWN);
+        fresh.max_by_key(|(at, _)| *at).map(|(_, hash)| *hash)
     }
+}
+
+/// Of a text with `\n` line endings.
+pub fn text_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The first line, from 0, in which the texts differ.
@@ -373,6 +391,8 @@ struct Look {
     existed: Option<bool>,
     /// False for what is only to be learned: no agent runs, or the app did it itself.
     record: bool,
+    /// The hash of what the app just wrote there. That text is no news.
+    wrote: Option<u64>,
 }
 
 struct Seen {
@@ -508,6 +528,12 @@ impl Following {
         self.shells = shells;
     }
 
+    /// Why the last revert was not done.
+    #[cfg(test)]
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
+    }
+
     pub fn hold(&mut self, path: &Path, text: &str, eol: Eol) {
         if text.len() <= MAX_TEXT && !self.held.contains_key(path) {
             self.held.insert(path.to_owned(), (text.to_owned(), eol));
@@ -581,7 +607,8 @@ fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
     let mut ask_git = true;
     for look in looks {
         let gone = look.path.symlink_metadata().is_err();
-        let was_there = look.open.is_some() || look.known || look.existed == Some(true);
+        let was_there =
+            look.existed == Some(true) || look.open.is_some() || look.known || look.wrote.is_some();
         // The second also refuses a link that leads out of the folder.
         let follow = if gone {
             was_there
@@ -609,8 +636,14 @@ fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
             batch.unread.push(look.path);
             continue;
         };
+        // Before it counts for the limit.
+        if !gone && look.wrote == Some(text_hash(&after.0)) {
+            continue;
+        }
         let mut git = None;
-        if look.record && !look.known && look.open.is_none() && ask_git {
+        // The last commit is older than what the app wrote: going back to it would lose that.
+        let unknown = !look.known && look.open.is_none() && look.wrote.is_none();
+        if look.record && unknown && ask_git {
             let after = (!gone).then_some(after.1);
             match git_head(root, &look.path, after) {
                 Ok(text) => git = text,
@@ -639,7 +672,7 @@ fn not_ignored(root: &Path, looks: &[Look]) -> HashSet<PathBuf> {
         .collect();
     explorer::walker(root)
         .filter_entry(move |e| {
-            e.file_name() != ".git" && (e.depth() == 0 || wanted.contains(e.path()))
+            e.depth() == 0 || !explorer::hidden(e.file_name()) && wanted.contains(e.path())
         })
         .build()
         .flatten()
@@ -743,18 +776,22 @@ impl Ide {
                 let id = explorer::id_of(path.strip_prefix(&root).ok()?);
                 let own = self.follow.is_own(&path, now);
                 let known = self.follow.knows(&path);
-                if !active && !own && !known {
+                if !active && own.is_none() && !known {
                     return None;
                 }
+                let wrote = own.flatten();
                 let doc = self.docs.iter().find(|d| d.path == path);
                 let held = self.following.held.get(&path);
+                let open = held
+                    .cloned()
+                    .or_else(|| doc.map(|d| (d.saved.clone(), d.eol)));
                 Some(Look {
-                    open: held
-                        .cloned()
-                        .or_else(|| doc.map(|d| (d.saved.clone(), d.eol))),
+                    // That may be from before the app wrote.
+                    open: open.filter(|_| wrote.is_none()),
                     known,
                     existed: self.file_list.has(&id),
-                    record: active && !own,
+                    record: active && (own.is_none() || wrote.is_some()),
+                    wrote,
                     path,
                 })
             })
@@ -940,7 +977,7 @@ impl Ide {
             let git = || git.clone();
             let open = look.open.as_ref().map(|(text, eol)| (text.as_str(), *eol));
             if self.follow.on_disk_change(&look.path, open, &git, after) {
-                let existed = look.existed != Some(false) || look.known;
+                let existed = look.existed != Some(false) || look.known || look.wrote.is_some();
                 self.follow.note(&look.path, existed, gone);
             }
         }
@@ -1063,6 +1100,10 @@ impl Ide {
         let Some(change) = self.following.asked.take() else {
             return;
         };
+        // The job could write over this right after its last look at the file, or this over it.
+        if self.bulk.running() {
+            return self.following.refused = Some(BUSY.to_owned());
+        }
         let now = match self.revertible(&change) {
             Ok(now) => now,
             Err(e) => return self.following.refused = Some(e),
@@ -1498,6 +1539,19 @@ mod tests {
         // The agent goes on from there: going back must not lose what the user wrote.
         assert!(f.disk("a", None, "agent 2"));
         assert_eq!(f.revert_text(&at("a")).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn the_last_thing_the_app_did_to_a_file_counts() {
+        let mut f = Follow::default();
+        f.own_text(&at("dir/a"), Some(1));
+        let now = Instant::now();
+        assert_eq!(f.is_own(&at("dir/a"), now), Some(Some(1)));
+        assert_eq!(f.is_own(&at("dir/b"), now), None);
+        std::thread::sleep(Duration::from_millis(2));
+        f.own(&at("dir"));
+        assert_eq!(f.is_own(&at("dir/a"), now), Some(None));
+        assert_eq!(f.is_own(&at("dir/a"), Instant::now() + OWN), None);
     }
 
     #[test]

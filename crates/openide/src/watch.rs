@@ -42,8 +42,8 @@ impl Watch {
         watcher.watch(folder, RecursiveMode::Recursive)?;
         let git = folder.join(".git");
         let temp = |p: &PathBuf| {
-            let mut names = p.iter().map(|n| n.to_string_lossy());
-            names.any(|n| n.starts_with(TEMP))
+            let mut names = p.iter();
+            names.any(|n| n.to_string_lossy().starts_with(TEMP))
         };
         std::thread::spawn(move || {
             while let Ok(first) = events.recv() {

@@ -11,8 +11,9 @@ use std::thread::JoinHandle;
 use openide_agent::workspace::Workspace;
 
 use crate::agent_panel::visible;
-use crate::app::{Confirm, Ide, Overlay};
+use crate::app::{Confirm, Effect, Ide, Overlay};
 use crate::doc::{Eol, MAX_LEN, normalise};
+use crate::follow::text_hash;
 use crate::search::{Hit, Matcher, Stamp};
 use crate::text_pos::{Change, Unit, apply};
 
@@ -58,6 +59,7 @@ struct Written {
     /// The real path.
     path: PathBuf,
     text: String,
+    hash: u64,
     eol: Eol,
     places: usize,
     skipped: usize,
@@ -73,9 +75,12 @@ pub enum Left {
 struct Tally {
     places: usize,
     files: usize,
+    /// How many of `files` were changed in the editor only.
+    unsaved: usize,
     /// Places whose text was another by now.
     skipped: usize,
-    written: Vec<PathBuf>,
+    /// With `follow::text_hash` of what was written.
+    written: Vec<(PathBuf, u64)>,
     changed: Vec<String>,
     failed: Vec<String>,
 }
@@ -91,7 +96,12 @@ impl Tally {
     fn report(&self, what: &str) -> String {
         let mut out = if self.places > 0 {
             let (places, files) = (count(self.places, "place"), count(self.files, "file"));
-            format!("{what}d {places} in {files}.")
+            let unsaved = match self.unsaved {
+                0 => String::new(),
+                n if n == self.files => ", not saved".to_owned(),
+                n => format!(", {n} of them not saved"),
+            };
+            format!("{what}d {places} in {files}{unsaved}.")
         } else {
             format!("Nothing was {}d.", what.to_lowercase())
         };
@@ -232,6 +242,7 @@ fn change_file(ws: &Workspace, edit: &FileEdit) -> Outcome {
     let (text, eol) = normalise(&new);
     Ok(Written {
         path,
+        hash: text_hash(&text),
         text,
         eol,
         places,
@@ -297,11 +308,33 @@ impl Ide {
             new.truncate(cut);
             new += "...";
         }
-        let places = edits.iter().map(|e| e.changes.len()).sum();
-        let (n, files) = (count(places, "place"), count(edits.len(), "file"));
+        let (mut places, mut files, mut unsaved) = (0, 0, 0);
+        let mut changed = Vec::new();
+        for edit in &edits {
+            match self.find_target(edit) {
+                Ok(target) => {
+                    places += edit.changes.len();
+                    files += 1;
+                    unsaved += usize::from(target.is_some());
+                }
+                Err(_) => changed.push(visible(&self.tab_id(&edit.path))),
+            }
+        }
+        if files == 0 {
+            // Nothing to ask about: this only says why.
+            return self.start_bulk(edits);
+        }
+        let (n, files) = (count(places, "place"), count(files, "file"));
         let mut message = format!("{what} {n} in {files} with \"{new}\"?");
-        let unsaved = |e: &&FileEdit| matches!(self.find_target(e), Ok(Some(_)));
-        message += &match edits.iter().filter(unsaved).count() {
+        if !changed.is_empty() {
+            let are = if changed.len() == 1 { "is" } else { "are" };
+            message += &format!(
+                " {} changed since the search and {are} skipped: {}.",
+                count(changed.len(), "file"),
+                list(&changed)
+            );
+        }
+        message += &match unsaved {
             0 => String::new(),
             1 => " 1 open file has unsaved edits: it is changed but not saved.".to_owned(),
             n => format!(" {n} open files have unsaved edits: they are changed but not saved."),
@@ -314,6 +347,9 @@ impl Ide {
             ],
             focus: "search/replace",
         });
+        // On the answer that changes nothing; Rune would take the cross in the corner.
+        self.effects
+            .push(Effect::Focus("confirm/openide.confirm.cancel"));
         self.bulk.asked = Some((edits, places));
     }
 
@@ -362,6 +398,7 @@ impl Ide {
                     self.docs[i].replace_recorded(text, caret);
                     tally.places += places;
                     tally.files += 1;
+                    tally.unsaved += 1;
                     tally.skipped += skipped;
                 }
                 Err(why) => tally.left(visible(&self.tab_id(&edit.path)), why),
@@ -385,6 +422,8 @@ impl Ide {
             cancel,
             tally,
         });
+        let verb = self.bulk.what.trim_end_matches('e');
+        self.notice = Some(format!("{verb}ing..."));
     }
 
     pub fn pump_bulk(&mut self) -> bool {
@@ -398,7 +437,7 @@ impl Ide {
                     job.tally.places += file.places;
                     job.tally.files += 1;
                     job.tally.skipped += file.skipped;
-                    job.tally.written.push(file.path);
+                    job.tally.written.push((file.path, file.hash));
                 }
                 Ok((path, Err(why))) => job.tally.left(visible(&self.tab_id(&path)), why),
                 Err(TryRecvError::Empty) => {
@@ -408,9 +447,8 @@ impl Ide {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
-        // `learn` forgets the oldest of many files.
-        for path in &job.tally.written {
-            self.follow.own(path);
+        for (path, hash) in &job.tally.written {
+            self.follow.own_text(path, Some(*hash));
         }
         self.reload_clean_docs();
         let mut notice = job.tally.report(self.bulk.what);
@@ -448,7 +486,6 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Effect;
     use crate::testing::{Fixture, sync, until};
     use crate::text_pos::Spot;
     use rune::TextEdit;
@@ -591,7 +628,15 @@ mod tests {
             f.ide.docs[0].text.set_caret(0);
             f.ide.docs[0].text.insert("needle\n");
             let typed = f.ide.docs[0].text.text.clone();
-            replace_all(&mut f);
+            f.run("search.action.replaceAll");
+            assert_eq!(
+                message(&f),
+                "Replace 1 place in 1 file with \"pin\"? 1 file changed since the search and is \
+                 skipped: a.txt."
+            );
+            f.answer("openide.bulk.confirm");
+            assert_eq!(notice(&f), "Replacing...");
+            finish(&mut f);
             assert_eq!(f.ide.docs[0].text.text, typed);
             assert_eq!(bytes(&f, "a.txt"), b"needle\n");
             assert_eq!(bytes(&f, "b.txt"), b"pin\n");
@@ -611,7 +656,10 @@ mod tests {
         search(&mut f, "needle", "pin");
         // Closed without saving: what was found is not what the file holds.
         f.ide.remove_tab(0);
-        replace_all(&mut f);
+        f.run("search.action.replaceAll");
+        // There is nothing to ask about.
+        assert!(!f.asks());
+        finish(&mut f);
         assert_eq!(bytes(&f, "a.txt"), b"needle\nneedle\n");
         assert!(notice(&f).starts_with("Nothing was replaced. 1 file was left alone"));
     }
@@ -681,6 +729,10 @@ mod tests {
         finish(&mut f);
         let doc = &mut f.ide.docs[0];
         assert_eq!(doc.text.text, "mine one pin\n");
+        assert_eq!(
+            f.ide.notice.as_deref().unwrap(),
+            "Replaced 2 places in 2 files, 1 of them not saved."
+        );
         assert!(doc.dirty() && !doc.changed_on_disk());
         doc.text.undo();
         assert_eq!(doc.text.text, "mine one needle\n");
@@ -752,6 +804,92 @@ mod tests {
         sync(&mut f.ide, false);
         let listed: Vec<_> = f.ide.follow.session().iter().map(|c| &c.path).collect();
         assert_eq!(listed, [&f.ide.folder.clone().unwrap().join("c.txt")]);
+    }
+
+    #[test]
+    fn an_agents_change_to_a_file_just_replaced_is_recorded() {
+        use crate::follow::Origin;
+        // More files than follow mode has baselines, and than it reads from one batch.
+        let names: Vec<_> = (0..400).map(|i| format!("f{i:03}.txt")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), &b"needle\n"[..]))
+            .collect();
+        for (n, open, origin, before) in [
+            (1, false, Origin::Known, "pin\n"),
+            (1, true, Origin::Known, "pin\n"),
+            // The job's text for the first of them is forgotten by the end: no way back over it.
+            (400, false, Origin::Unknown, ""),
+            (400, true, Origin::Unknown, ""),
+        ] {
+            let mut f = fixture(&files[..n]);
+            if open {
+                f.open("f000.txt");
+            }
+            search(&mut f, "needle", "pin");
+            f.run("search.action.replaceAll");
+            f.answer("openide.bulk.confirm");
+            let start = Instant::now();
+            while names[..n].iter().any(|n| bytes(&f, n) != b"pin\n") {
+                assert!(start.elapsed().as_secs() < 10);
+            }
+            fs::write(f.path("f000.txt"), "agent\n").unwrap();
+            finish(&mut f);
+            sync(&mut f.ide, false);
+            let [change] = f.ide.follow.session() else {
+                panic!("{n} {open}: {}", f.ide.follow.session().len())
+            };
+            assert_eq!(crate::app::name(&change.path), "f000.txt");
+            let got = (&*change.before, &*change.after, change.origin);
+            assert_eq!(got, (before, "agent\n", origin), "{n} {open}");
+        }
+    }
+
+    #[test]
+    fn a_revert_waits_for_the_job() {
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("c.txt", b"c\n")]);
+        f.open("c.txt");
+        fs::write(f.path("c.txt"), "agent\n").unwrap();
+        until(&mut f.ide, false, |s| !s.follow.session().is_empty());
+        search(&mut f, "needle", "pin");
+        f.run("search.action.replaceAll");
+        f.answer("openide.bulk.confirm");
+        f.ide.target = Some(f.ide.docs[0].path.clone());
+        f.run("openide.follow.revert");
+        f.run("openide.follow.confirmRevert");
+        assert_eq!(f.ide.following.refused(), Some(BUSY));
+        assert_eq!(bytes(&f, "c.txt"), b"agent\n");
+        finish(&mut f);
+        f.ide.target = Some(f.ide.docs[0].path.clone());
+        f.run("openide.follow.revert");
+        f.run("openide.follow.confirmRevert");
+        assert_eq!(bytes(&f, "c.txt"), b"c\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_is_named_and_the_job_goes_on() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        let mut f = fixture(&names.map(|n| (n, &b"needle\n"[..])));
+        search(&mut f, "needle", "pin");
+        let hold = |name, share| {
+            let file = File::options()
+                .read(true)
+                .share_mode(share)
+                .open(f.path(name));
+            file.unwrap()
+        };
+        // Nobody else may open the one; the other may be written, but not replaced.
+        let held = [hold("b.txt", 0), hold("c.txt", 3)];
+        replace_all(&mut f);
+        drop(held);
+        for (name, want) in names.iter().zip(["pin\n", "needle\n", "needle\n", "pin\n"]) {
+            assert_eq!(bytes(&f, name), want.as_bytes(), "{name}");
+        }
+        no_temp_file(&f);
+        let said = "Replaced 2 places in 2 files. 2 files could not be changed: b.txt (";
+        assert!(notice(&f).starts_with(said) && notice(&f).contains(", c.txt ("));
     }
 
     #[test]

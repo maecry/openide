@@ -299,7 +299,8 @@ impl Ide {
     /// Replaces the matches of the file in the selected row.
     pub fn replace_in_file(&mut self) {
         let search = &self.search;
-        if !search.can_replace() {
+        // The last file of a search that was cut may have more matches than are listed.
+        if !search.can_replace() || search.cut {
             return;
         }
         if let Some(Node::File { id, .. }) = search.selected()
@@ -477,11 +478,13 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         ))
         .child(run);
     let ready = search.can_replace() && !s.unfinished();
+    // Of the last file of a search that was cut only some matches may be listed.
+    let whole = ready && !search.cut;
     let replace = search.show_replace.then(|| {
         let edit = field("search/replace", "Replace", |s| &mut s.search.replace);
         let all = Button::new("Replace All")
             .control_size(ControlSize::Small)
-            .disabled(!ready || search.cut)
+            .disabled(!whole)
             .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "search.action.replaceAll", tx))
             .build(k)
             .preserve_focus_on_press(true)
@@ -490,13 +493,13 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
         row().w_full().gap(6.0).center_y().child(edit).child(all)
     });
     let shows = search.show_replace;
-    let replace_button = move |row: &str, label: &'static str, command: &'static str| {
+    let replace_button = move |row: &str, label: &'static str, command: &'static str, on: bool| {
         let id = row.to_owned();
         let button = IconButton::new(&icons::PENCIL_LINE)
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::GhostMuted)
             .label(label)
-            .disabled(!ready)
+            .disabled(!on)
             .on_press(move |s: &mut Ide, tx: &mut Tx| {
                 s.search.tree.select(&id);
                 run_command(s, command, tx)
@@ -556,8 +559,12 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
             let item = TreeItem::new(format!("{name}  {dir}").trim_end())
                 .icon(file_icon(name))
                 .badge(count.to_string());
-            let button =
-                replace_button(row.id, "Replace in File", "search.action.replaceAllInFile");
+            let button = replace_button(
+                row.id,
+                "Replace in File",
+                "search.action.replaceAllInFile",
+                whole,
+            );
             button.into_iter().fold(item, TreeItem::trailing)
         }
         Node::Hit { .. } => TreeItem::new(""),
@@ -569,7 +576,12 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
                 let (line, place) = shown(&file.lines[hit], &file.hits[hit]);
                 el.label(line.clone())
                     .child(hit_line(line, place, k))
-                    .children(replace_button(row.id, "Replace", "search.action.replace"))
+                    .children(replace_button(
+                        row.id,
+                        "Replace",
+                        "search.action.replace",
+                        ready,
+                    ))
             }
             None => el,
         },
@@ -848,6 +860,10 @@ mod tests {
         f.ide.search.options.case = false;
         f.ide.search.cut = true;
         assert_eq!(asks(&mut f), None);
+        // Of the last file only some matches may be listed.
+        f.ide.search.tree.select("b.txt");
+        f.run("search.action.replaceAllInFile");
+        assert!(!f.ide.writing());
         f.ide.search.cut = false;
         // While it runs, and after it was stopped.
         f.ide.search.running = Some((channel().1, Arc::default()));

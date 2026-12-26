@@ -200,7 +200,9 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   still have and, for an unsaved document, the text it must still hold. It writes on a thread through `write_whole` (temp file, then rename), leaves
   alone what changed, tells follow mode, and reports in one notice. While `Ide::writing()` the watcher's batches wait, saving is refused, and closing the
   window or the folder too (`Ide::unfinished()`, `refuse_unfinished()`).
-- Follow mode reads at most 200 files of a batch, those of an agent first.
+- Follow mode reads at most 200 files of a batch, those of an agent first. `Follow::own_text(path, Some(text_hash(text)))` after a write leaves out
+  exactly that text for 3 s, and what an agent writes over it still shows; plain `own(path)` takes everything there for the user's.
+- A dialog opens with the keyboard on the cross in its header. `Effect::Focus(key of a button)` pushed together with the overlay moves it there.
 - A test with follow mode on makes its files before the folder is opened (else they are an agent's), polls with `testing::until`, and ends with `testing::sync`.
 - A name being typed in a tree stays in edit, uncommitted, if a command takes the keyboard and the tree leaves, but is **taken** when a press or
   a closing side bar takes the keyboard first. `Ide::drop_typed_name` drops it; a button that hides the tree needs
