@@ -329,6 +329,38 @@ impl Ide {
         s.error.clone().or_else(|| s.env_error.clone())
     }
 
+    /// Takes settings that were edited as a text. As with the fields here, neither a key nor what
+    /// was allowed for the session goes on to another server.
+    pub fn take_cfg(&mut self, mut cfg: Config) {
+        let asked = |c: &Config| {
+            let active = c.active.clone()?;
+            let at = c.provider(&active.provider).map(|p| server(&p.base_url));
+            Some((active, at))
+        };
+        self.agent.forget_allows |= asked(&self.cfg) != asked(&cfg);
+        let moved = |p: &&Provider| {
+            let new = cfg.provider(&p.name);
+            new.is_some_and(|new| server(&new.base_url) != server(&p.base_url))
+        };
+        let moved: Vec<_> = (self.cfg.providers.iter().filter(moved))
+            .map(|p| p.name.clone())
+            .collect();
+        // Only a closed window has a list, which is of files that opened well.
+        cfg.open_files.clear();
+        cfg.active_file = None;
+        self.cfg = cfg;
+        self.following.set_wrap(self.cfg.editor.word_wrap);
+        if !moved.is_empty() {
+            self.notice = Some(format!(
+                "Another server for {}. A key saved for the old one was removed.",
+                moved.join(", ")
+            ));
+        }
+        for name in moved {
+            self.delete_key_of(name);
+        }
+    }
+
     /// Drops the request to this provider, if one is out, and what the last one said.
     fn stop_request(&mut self, provider: &str) {
         let s = &mut self.settings;

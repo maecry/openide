@@ -99,7 +99,7 @@ pub struct Row {
     pub id: String,
     pub label: String,
     pub detail: String,
-    pub keys: Option<&'static str>,
+    pub keys: Option<String>,
 }
 
 impl Ide {
@@ -180,7 +180,7 @@ impl Ide {
                         id: listed[i].id.to_owned(),
                         label: titles[i].clone(),
                         detail: String::new(),
-                        keys: self.commands.keys_for(listed[i].id),
+                        keys: self.commands.keys_for(listed[i].id).map(str::to_owned),
                     })
                     .collect()
             }
@@ -210,7 +210,7 @@ impl Ide {
                     id: OPEN_SETTINGS.to_owned(),
                     label: "Manage providers".to_owned(),
                     detail: String::new(),
-                    keys: self.commands.keys_for(OPEN_SETTINGS),
+                    keys: self.commands.keys_for(OPEN_SETTINGS).map(str::to_owned),
                 });
                 rows
             }
@@ -359,7 +359,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
         if files {
             item = item.leading(icon(file_icon(&r.label), 16.0));
         }
-        if let Some(keys) = r.keys {
+        if let Some(keys) = &r.keys {
             item = item.trailing(
                 text(chord_label(keys))
                     .font(k.ty.small)

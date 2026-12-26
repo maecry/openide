@@ -1,7 +1,8 @@
 //! The app's state, the window around the panes, and how commands reach both.
 
 use std::collections::HashSet;
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -33,7 +34,7 @@ use crate::status::{item, status_view};
 use crate::terminal::Terminal;
 use crate::terminal_view;
 use crate::watch::Watch;
-use crate::{editor, explorer};
+use crate::{editor, explorer, keymap};
 
 /// How many of the last tabs a start opens at most: it reads them before the window shows.
 const MAX_TABS: usize = 100;
@@ -199,14 +200,7 @@ impl Ide {
         let waker = Arc::default();
         let (cfg, cfg_error) = match Config::load(&cfg_path) {
             Ok(cfg) => (cfg, None),
-            Err(e) => {
-                let why = format!(
-                    "Could not read {}: {e}. The file is kept, and settings are not saved until it \
-                     can be read. Correct it or move it away, then start OpenIDE again.",
-                    cfg_path.display()
-                );
-                (Config::default(), Some(why))
-            }
+            Err(e) => (Config::default(), Some(unreadable(&cfg_path, &e))),
         };
         Ide {
             agent: AgentPanel::new(wake_with(&waker)),
@@ -268,6 +262,12 @@ impl Ide {
     /// Opens what the command line names (a folder, or a file and its folder), else the last folder.
     /// The last folder gets its last tabs back.
     pub fn open_start(&mut self, arg: Option<&Path>) {
+        self.open_start_arg(arg);
+        // Last, as opening takes the notice away.
+        self.load_keys();
+    }
+
+    fn open_start_arg(&mut self, arg: Option<&Path>) {
         match arg {
             Some(path) if path.is_dir() => self.open_start_folder(path.to_owned()),
             Some(path) => match canonical_file(path) {
@@ -434,6 +434,78 @@ impl Ide {
             return false;
         }
         true
+    }
+
+    /// Takes in the settings file, which was saved as a text. While it cannot be read, the settings
+    /// stay as they are and are not written over it.
+    pub fn load_cfg(&mut self) {
+        match Config::load(&self.cfg_path) {
+            Ok(cfg) => {
+                let was = self.cfg_error.take();
+                self.notice.take_if(|n| Some(&*n) == was.as_ref());
+                self.take_cfg(cfg);
+            }
+            Err(e) => {
+                self.cfg_error = Some(unreadable(&self.cfg_path, &e));
+                self.notice.clone_from(&self.cfg_error);
+            }
+        }
+    }
+
+    pub fn keys_path(&self) -> PathBuf {
+        self.cfg_path.with_file_name("keybindings.json")
+    }
+
+    /// Reads the user's keys again. What does not count is said beside what the notice says already.
+    pub fn load_keys(&mut self) {
+        const SAID: &str = "Problems in keybindings.json: ";
+        self.notice.take_if(|n| n.starts_with(SAID));
+        let (keys, problems) = match fs::read(self.keys_path()) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(json) => {
+                    let got = keymap::read(&json, &self.commands);
+                    (got.keys, got.problems)
+                }
+                Err(_) => (Vec::new(), vec!["The file is not UTF-8 text.".to_owned()]),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(e) => (Vec::new(), vec![format!("The file cannot be read: {e}.")]),
+        };
+        self.commands.set_user_keys(keys);
+        if problems.is_empty() {
+            return;
+        }
+        let mut said = format!("{SAID}{}", problems.len());
+        for line in problems.iter().take(3) {
+            said += &format!("\n{line}");
+        }
+        if let more @ 1.. = problems.len().saturating_sub(3) {
+            said += &format!("\nAnd {more} more.");
+        }
+        self.notice = Some(match self.notice.take() {
+            Some(before) => format!("{before}\n{said}"),
+            None => said,
+        });
+    }
+
+    pub fn open_settings_file(&mut self) {
+        if self.cfg_path.exists() || self.save_cfg() {
+            self.open_for_user(&self.cfg_path.clone());
+        }
+    }
+
+    /// Opens the user's keys, in a new file with an empty list if there is none.
+    pub fn open_keys_file(&mut self) {
+        let path = self.keys_path();
+        let made = (path.parent().map_or(Ok(()), fs::create_dir_all))
+            .and_then(|()| fs::File::create_new(&path))
+            .and_then(|mut file| file.write_all(b"[]\n"));
+        match made {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                self.notice = Some(format!("Could not make {}: {e}", path.display()));
+            }
+            _ => self.open_for_user(&path),
+        }
     }
 
     /// Shows the file's tab, opening it first if need be. Leaves the keyboard where it is; a caller
@@ -645,12 +717,15 @@ impl Ide {
     /// Writes these documents. `notice` changes only to say what failed, and goes once none of what
     /// it said that about is unsaved.
     pub fn write_docs(&mut self, which: &[usize], tidy: bool) {
-        let mut failed = Vec::new();
+        let (mut failed, mut written) = (Vec::new(), Vec::new());
         for &i in which {
             let tidied = if tidy { self.tidied(i) } else { None };
             let doc = &mut self.docs[i];
             match doc.save(tidied) {
-                Ok(()) => self.learn_saved(i),
+                Ok(()) => {
+                    written.push(doc.path.clone());
+                    self.learn_saved(i);
+                }
                 Err(e) => {
                     doc.edited = None;
                     failed.push((doc.path.clone(), e));
@@ -670,17 +745,22 @@ impl Ide {
                 {
                     self.notice = None;
                 }
-                return;
+                None
             }
-            [(_, e)] => format!("Could not save {}: {e}", names[0]),
-            _ => format!(
+            [(_, e)] => Some(format!("Could not save {}: {e}", names[0])),
+            _ => Some(format!(
                 "Could not save {}: {}.",
                 count(names.len(), "file"),
                 list(&names)
-            ),
+            )),
         };
-        self.notice = Some(said.clone());
-        self.not_saved = Some((said, failed.into_iter().map(|(p, _)| p).collect()));
+        if let Some(said) = said {
+            self.notice = Some(said.clone());
+            self.not_saved = Some((said, failed.into_iter().map(|(p, _)| p).collect()));
+        }
+        for path in written {
+            self.saved(&path);
+        }
     }
 
     /// What is due at `now`. Whether the state changed, and when to call this again.
@@ -947,6 +1027,14 @@ impl Ide {
             }
         }
     }
+}
+
+fn unreadable(path: &Path, e: &io::Error) -> String {
+    format!(
+        "Could not read {}: {e}. The file is kept, and settings are not saved until it can be read. \
+         Correct it with Open Settings File and save it, or move it away and start OpenIDE again.",
+        path.display()
+    )
 }
 
 fn wake_with(waker: &Arc<OnceLock<Waker>>) -> Wake {
@@ -1274,7 +1362,6 @@ mod tests {
     use super::*;
     use crate::testing::{Fixture, poll_until};
     use rune_kit::diff::FileDiff;
-    use std::fs;
 
     /// Step 0: a diff. Step 1: nothing. Step 2: `filler` elements. Step 3: one more, whose size
     /// the view asks for, so that Rune lays out twice.
@@ -1993,7 +2080,10 @@ mod tests {
             .iter()
             .find(|r| r.id == "workbench.action.files.save")
             .unwrap();
-        assert_eq!((save.label.as_str(), save.keys), ("Save", Some("mod+s")));
+        assert_eq!(
+            (save.label.as_str(), save.keys.as_deref()),
+            ("Save", Some("mod+s"))
+        );
     }
 
     #[test]
@@ -2236,5 +2326,196 @@ mod tests {
         f.run("renameFile");
         assert_eq!(f.ide.place(|k| k == "explorer/tree"), Place::Elsewhere);
         assert_eq!(f.ide.place(|k| k == "editor/code"), Place::Editor);
+    }
+
+    const SAVE: &str = "workbench.action.files.save";
+    const CLOSE_WINDOW: &str = "workbench.action.closeWindow";
+
+    /// Writes `text` into this file of the settings folder in the editor, and saves it.
+    fn save_own(f: &mut Fixture, file: &str, text: &str) {
+        let path = f.dir.path().join("cfg").join(file);
+        if !path.exists() {
+            fs::write(&path, "").unwrap();
+        }
+        f.ide.open_file(&path);
+        let i = f.ide.active.unwrap();
+        f.ide.docs[i].text.replace_text(text);
+        f.run(SAVE);
+        assert!(!f.ide.docs[i].dirty());
+    }
+
+    #[test]
+    fn saving_the_key_file_counts_at_once() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/keybindings.json");
+        f.run("workbench.action.openGlobalKeybindingsFile");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]\n");
+        assert_eq!(front(&f.ide).as_deref(), Some("keybindings.json"));
+        assert_eq!(f.ide.effects, [Effect::Focus(EDITOR)]);
+        let good = r#"[{"key": "ctrl+s", "command": "workbench.action.closeWindow"}]"#;
+        save_own(&mut f, "keybindings.json", good);
+        assert_eq!(f.ide.commands.keys_for(CLOSE_WINDOW), Some("ctrl+s"));
+        assert_eq!(f.ide.commands.keys_for(SAVE), None);
+        assert!(f.ide.notice.is_none());
+        // A second time it is opened as it is, and a new start reads it.
+        f.run("workbench.action.openGlobalKeybindingsFile");
+        assert_eq!(fs::read_to_string(&path).unwrap(), good);
+        assert_eq!(start(&f, None).commands.keys_for(SAVE), None);
+        // One that is no settings file changes nothing.
+        f.open("a.txt");
+        f.run(SAVE);
+        assert_eq!(f.ide.commands.keys_for(SAVE), None);
+        // Also under the name it gets.
+        fs::write(f.path("other.json"), "[]").unwrap();
+        f.open("other.json");
+        let i = (f.names().iter()).position(|n| n == "keybindings.json");
+        f.ide.remove_tab(i.unwrap());
+        let doc = f.ide.active_doc().unwrap().path.clone();
+        f.ide.save_as(&doc, &path, Then::Stay);
+        assert_eq!(f.ide.commands.keys_for(SAVE), Some("mod+s"));
+    }
+
+    #[test]
+    fn bad_keys_are_said_and_stay_in_the_file() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/keybindings.json");
+        let text = r#"[{"key": "a", "command": "x"}, 5, {"key": "f9"}, {"key": "f9", "command": "openide.agent.allow"},
+            {"key": "f9", "command": "workbench.action.files.save"}]"#;
+        fs::write(&path, text).unwrap();
+        for arg in [None, Some(f.path("a.txt"))] {
+            let mut ide = start(&f, arg.as_deref());
+            let notice = ide.notice.clone().unwrap();
+            assert!(
+                notice.contains("4") && notice.contains("Entry 1"),
+                "{notice}"
+            );
+            assert_eq!(notice.lines().count(), 5, "{notice}");
+            assert_eq!(ide.commands.keys_for(SAVE), Some("f9"));
+            ide.shut_down();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        save_own(&mut f, "keybindings.json", text);
+        assert!(f.ide.notice.is_some());
+        save_own(&mut f, "keybindings.json", "[]");
+        assert_eq!(f.ide.notice, None);
+    }
+
+    #[test]
+    fn a_broken_key_file_keeps_the_defaults() {
+        let mut f = Fixture::new(&[]);
+        let good = r#"[{"key": "ctrl+s", "command": "workbench.action.closeWindow"}]"#;
+        save_own(&mut f, "keybindings.json", good);
+        save_own(&mut f, "keybindings.json", "[\n{\"key\": ]");
+        assert!(f.ide.notice.as_ref().unwrap().contains("Line 2"));
+        assert_eq!(f.ide.commands.keys_for(SAVE), Some("mod+s"));
+        assert_eq!(f.ide.commands.keys_for(CLOSE_WINDOW), Some("mod+shift+w"));
+        let path = f.dir.path().join("cfg/keybindings.json");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[\n{\"key\": ]");
+        // No text at all, and no file.
+        fs::write(&path, b"\xff\xfe[]").unwrap();
+        f.ide.load_keys();
+        assert!(f.ide.notice.take().unwrap().contains("keybindings.json"));
+        fs::remove_file(&path).unwrap();
+        f.ide.load_keys();
+        assert_eq!(f.ide.notice, None);
+        fs::create_dir(&path).unwrap();
+        f.ide.load_keys();
+        assert!(f.ide.notice.is_some());
+    }
+
+    #[test]
+    fn a_broken_settings_file_saved_here_is_not_written_over() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.dir.path().join("cfg/config.json");
+        let read = || fs::read_to_string(&path).unwrap();
+        f.run("workbench.action.openSettingsJson");
+        assert_eq!(front(&f.ide).as_deref(), Some("config.json"));
+        let broken = r#"{"dark": tru"#;
+        save_own(&mut f, "config.json", broken);
+        assert!(f.ide.cfg_error.is_some() && f.ide.notice == f.ide.cfg_error);
+        assert!(!f.ide.save_cfg());
+        f.ide.remember_tabs();
+        f.ide.open_folder(f.path(""));
+        assert_eq!(read(), broken);
+
+        let good = r#"{"dark": true, "editor": {"word_wrap": true}, "open_files": ["x"]}"#;
+        save_own(&mut f, "config.json", good);
+        assert_eq!((&f.ide.cfg_error, &f.ide.notice), (&None, &None));
+        assert_eq!(f.ide.cfg.dark, Some(true));
+        assert!(f.ide.cfg.editor.word_wrap && f.ide.cfg.open_files.is_empty());
+        assert_eq!(read(), good);
+        assert!(f.ide.save_cfg());
+        // And one that was broken from the start.
+        fs::write(&path, broken).unwrap();
+        let mut f = Fixture {
+            ide: start(&f, None),
+            ..f
+        };
+        assert!(f.ide.cfg_error.is_some());
+        save_own(&mut f, "config.json", good);
+        assert!(f.ide.cfg_error.is_none() && f.ide.cfg.dark == Some(true));
+    }
+
+    /// As when it is changed in Settings: neither a key nor a permission goes to another server.
+    #[test]
+    fn another_server_in_the_saved_settings_ends_what_was_allowed() {
+        let mut f = Fixture::new(&[]);
+        let text = |url: &str| {
+            serde_json::json!({
+                "providers": [{"name": "Moved by hand", "base_url": url}],
+                "active": {"provider": "Moved by hand", "model": "m"},
+            })
+            .to_string()
+        };
+        save_own(&mut f, "config.json", &text("https://a.example/v1"));
+        crate::keys::set_key("Moved by hand", "secret").unwrap();
+        f.ide.agent.forget_allows = false;
+        save_own(&mut f, "config.json", &text("https://a.example/v2"));
+        assert!(!f.ide.agent.forget_allows && f.ide.notice.is_none());
+        save_own(&mut f, "config.json", &text("https://b.example/v1"));
+        assert!(f.ide.agent.forget_allows && f.ide.notice.is_some());
+        let provider = f.ide.cfg.providers[0].clone();
+        poll_until(&mut f.ide, |_| crate::keys::get_key(&provider).is_none());
+    }
+
+    /// Through the window, with the keyboard in each of its parts.
+    #[test]
+    fn no_key_answers_the_agent_and_the_terminal_keeps_its_own() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let bound = |key: &str, id: &str| format!(r#"{{"key": "{key}", "command": "{id}"}}"#);
+        let all = [
+            bound("f9", "openide.agent.allow"),
+            bound("f8", "openide.agent.allowSession"),
+            bound("ctrl+c", "workbench.action.showCommands"),
+        ];
+        save_own(&mut f, "keybindings.json", &format!("[{}]", all.join(",")));
+        f.ide.commands.force_user_key("f9", "openide.agent.allow");
+        f.ide
+            .commands
+            .force_user_key("f8", "openide.agent.allowSession");
+        let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let (dir, wake) = (f.path(""), f.ide.wake_handle());
+        let shell = Terminal::spawn_program(program.as_ref(), &[], &dir, 80, 24, wake);
+        f.ide.add_terminal(shell.unwrap());
+        let mut rt = crate::testing::window(f.ide);
+        let ctrl = rune::Mods::CTRL | rune::Mods::CMD;
+        for from in [EDITOR, "explorer/tree", "agent/input", terminal_view::VIEW] {
+            rt.update(|_, tx| tx.focus(from, false));
+            rt.frame(0.1);
+            let in_terminal = crate::testing::place(&mut rt) == Place::Terminal;
+            assert_eq!(in_terminal, from == terminal_view::VIEW);
+            let press = |rt: &mut rune::Runtime<Ide>, key, mods| {
+                let hit = std::cell::Cell::new(true);
+                rt.update(|s, tx| hit.set(on_key(s, &KeyEvent { key, mods }, tx)));
+                hit.get()
+            };
+            for n in [8, 9] {
+                assert!(!press(&mut rt, rune::Key::Function(n), rune::Mods::NONE));
+            }
+            let taken = press(&mut rt, rune::Key::Command('c'), ctrl);
+            assert_eq!(taken, !in_terminal);
+            assert_eq!(matches!(rt.state.overlay, Overlay::None), in_terminal);
+            rt.state.overlay = Overlay::None;
+        }
     }
 }

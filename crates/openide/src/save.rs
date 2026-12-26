@@ -23,6 +23,12 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || cfg!(windows) && lower(a) == lower(b)
 }
 
+/// Whether `real`, a real path, is the file that `path` names or leads to.
+fn is_really(path: &Path, real: &Path) -> bool {
+    let found = canonical_file(path).or_else(|_| entry_path(path));
+    found.is_ok_and(|found| same_file(&found, real))
+}
+
 /// The text without spaces and tabs at the ends of lines, and with a line break at its end, as far
 /// as asked for, and where the `carets` go, which are bytes of the text. `None` if nothing changes.
 pub fn tidy(
@@ -118,11 +124,17 @@ impl Ide {
 
     /// Whether document `i` is one of the app's own files, which count as soon as they are saved.
     fn is_settings_file(&self, i: usize) -> bool {
-        ["config.json", "keybindings.json"].iter().any(|file| {
-            let path = self.cfg_path.with_file_name(file);
-            let real = canonical_file(&path).or_else(|_| entry_path(&path));
-            real.is_ok_and(|real| same_file(&real, &self.docs[i].path))
-        })
+        let path = &self.docs[i].path;
+        [&self.cfg_path, &self.keys_path()].map(|own| is_really(own, path)) != [false; 2]
+    }
+
+    /// `path` was saved by the user: if it is one of the app's own files, it counts from now on.
+    pub fn saved(&mut self, path: &Path) {
+        if is_really(&self.keys_path(), path) {
+            self.load_keys();
+        } else if is_really(&self.cfg_path, path) {
+            self.load_cfg();
+        }
     }
 
     pub fn new_untitled(&mut self) {
@@ -183,6 +195,7 @@ impl Ide {
         }
         self.notice = None;
         self.learn_saved(i);
+        self.saved(&to);
         self.file_list.stale = true;
         self.mark_stale(&to);
         // Follow mode may have brought another to the front, which must not get the keyboard.

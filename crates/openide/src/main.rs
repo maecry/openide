@@ -15,6 +15,7 @@ mod file_ops;
 mod find;
 mod follow;
 mod inline_edit;
+mod keymap;
 mod keys;
 mod procs;
 mod quick_open;

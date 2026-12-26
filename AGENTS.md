@@ -95,6 +95,12 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 }
 ```
 - Capture runs before the focused field and before a dialog's Escape. `mod` is Ctrl on Windows.
+- The user's keys: `keymap::read` takes `keybindings.json` apart, `Commands::set_user_keys` keeps them, `for_event` asks them before the defaults. All three
+  go through `Commands::bindable`: only a command with a title, never `openide.agent.allow*`. So a title makes a command bindable: give none to an answer.
+- `Ide::saved(path)` runs after each save by the user and reads `config.json` or `keybindings.json` again (`load_cfg`, `load_keys`). Whatever follows a
+  setting at run time must be brought up to date in `Ide::take_cfg`.
+- `Chord::same_keys(&other, KeyPlatform::current())` finds `mod+s` and `ctrl+s` alike; `==` does not. `Chord::mods_on` gives `Primary` for Ctrl on Windows.
+- A character typed with AltGr comes as `Key::Text` with `ctrl` and `alt`, and `Chord::matches_tx` finds "ctrl+alt+q" in it: `for_event` leaves it to the field.
 - `App::keymap(Keymap::new().bind("mod+k mod+o", id))` with `El::on_action_id(id, |s, tx| true)` also handles two-step chords, but
   **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
 - When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.

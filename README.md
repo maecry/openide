@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -28,7 +28,22 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Keys are stored in the Windows Credential Manager, never in a file. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. If you change a provider's address to another server, the saved key is removed. A key from an environment variable is not: it goes to whatever server the provider names.
 
-**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` in another folder.
+**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open Settings File in the command palette opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start. If you give a provider another server there, its saved key is removed, as in Settings.
+
+**Your own keys:** Open Key Bindings File in the command palette opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
+
+```json
+[
+  { "key": "f9", "command": "workbench.action.showCommands" },
+  { "key": "ctrl+alt+n", "command": "explorer.newFile" }
+]
+```
+
+- The commands have VS Code's names where it has the same one; the others start with `openide.`. Every command in the palette can have a key. The answers to a question cannot, and nothing can be bound that approves what the agent wants to do.
+- A key is one key with its modifiers. It needs Ctrl or Alt, except F1 to F24. Two steps such as `ctrl+k ctrl+o`, and VS Code's `when`, are not supported.
+- Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else.
+- A key does not change where a command works. The terminal gets every key but those for Toggle Terminal and Focus Editor.
+- An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. The first 1,000 entries count.
 
 **Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one. For anything there that OpenIDE cannot use, such as text for a number, the default counts. The file keeps what you wrote until you change that setting in OpenIDE.
 
@@ -72,6 +87,6 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - In a very narrow window the review of a Ctrl+K edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
 - If the key store cannot be read, OpenIDE acts as if there was no key.
-- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until it is corrected and OpenIDE is started again.
+- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open Settings File and save it there, or until OpenIDE is started again with a file it can read.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.

@@ -1,7 +1,7 @@
 //! Every user action, by id. Keys, menus and buttons run commands and nothing else.
 
 use openide_agent::agent::Decision;
-use rune::{Chord, KeyEvent, Tx};
+use rune::{Chord, Key, KeyEvent, KeyPlatform, Tx};
 
 use crate::app::{EDITOR, Effect, Ide, Overlay, Side};
 use crate::save::Then;
@@ -22,7 +22,7 @@ pub enum Place {
     Elsewhere,
 }
 
-const PLACES: [Place; 4] = [
+pub const PLACES: [Place; 4] = [
     Place::Editor,
     Place::Explorer,
     Place::Terminal,
@@ -42,6 +42,16 @@ pub fn applies(id: &str, place: Place) -> bool {
     }
 }
 
+/// Whether the two on one key would be in each other's way somewhere.
+pub fn clash(a: &str, b: &str) -> bool {
+    PLACES.iter().any(|&p| applies(a, p) && applies(b, p))
+}
+
+/// Whether a command approves what an agent asks for. Only a click may.
+fn approves(id: &str) -> bool {
+    id.starts_with("openide.agent.allow")
+}
+
 pub struct Command {
     /// VS Code's id where it has one, else `openide.*`.
     pub id: &'static str,
@@ -54,6 +64,8 @@ pub struct Command {
 pub struct Commands {
     list: Vec<Command>,
     keys: Vec<(&'static str, &'static str)>,
+    /// The user's, from `keybindings.json`. They come before `keys`.
+    user: Vec<(String, &'static str)>,
 }
 
 impl Commands {
@@ -192,6 +204,16 @@ impl Commands {
             "Open Settings",
             Ide::open_settings,
         );
+        add(
+            "workbench.action.openSettingsJson",
+            "Open Settings File",
+            Ide::open_settings_file,
+        );
+        add(
+            "workbench.action.openGlobalKeybindingsFile",
+            "Open Key Bindings File",
+            Ide::open_keys_file,
+        );
         add("openide.settings.close", "", Ide::close_settings);
         add("openide.settings.models", "", |s| {
             s.show_settings_page(Page::Models)
@@ -325,11 +347,10 @@ impl Commands {
     /// `keys` as `rune::Chord` reads them: "mod+shift+p", where `mod` is Ctrl, or Cmd on a Mac.
     /// Panics if they are bound already to a command that applies in one of the same places.
     pub fn bind(&mut self, keys: &'static str, id: &'static str) {
-        let clash = |other| PLACES.iter().any(|&p| applies(id, p) && applies(other, p));
         let taken = self
             .keys
             .iter()
-            .any(|&(k, other)| k == keys && clash(other));
+            .any(|&(k, other)| k == keys && clash(id, other));
         assert!(!taken, "{keys} bound twice");
         self.keys.push((keys, id));
     }
@@ -358,18 +379,75 @@ impl Commands {
             .map(|(_, id)| *id)
     }
 
-    /// The command's key binding as `bind` got it; `chord_label` makes it readable.
-    pub fn keys_for(&self, id: &str) -> Option<&'static str> {
-        self.keys.iter().find(|(_, x)| *x == id).map(|(k, _)| *k)
+    /// Takes the place of the user's keys before. Whatever may not have one is left out.
+    pub fn set_user_keys(&mut self, mut keys: Vec<(String, &'static str)>) {
+        keys.retain(|(_, id)| self.bindable(id).is_some());
+        self.user = keys;
     }
 
-    /// The first command bound to this key that applies in `place`.
-    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx, place: Place) -> Option<&'static str> {
-        self.keys
+    /// The registered id, if the user may bind a key to it: a command with a title. The others
+    /// answer a question or need the button they belong to, and some approve what an agent does.
+    pub fn bindable(&self, id: &str) -> Option<&'static str> {
+        self.list
             .iter()
-            .filter(|(_, id)| applies(id, place))
-            .find(|(k, _)| Chord::parse(k).is_ok_and(|c| c.matches_tx(ev, tx)))
-            .map(|(_, id)| *id)
+            .find(|c| c.id == id && !c.title.is_empty() && !approves(id))
+            .map(|c| c.id)
+    }
+
+    /// A key that runs the command, the user's before the default; `chord_label` makes it readable.
+    /// `None` also if the user's keys have taken the default one everywhere.
+    pub fn keys_for(&self, id: &str) -> Option<&str> {
+        let users = (self.bindable(id)).and_then(|id| self.user.iter().find(|(_, x)| *x == id));
+        let mut defaults = self.keys.iter().filter(|(_, x)| *x == id);
+        (users.map(|(k, _)| k.as_str())).or_else(|| {
+            defaults
+                .find(|(k, id)| !self.hidden(k, id))
+                .map(|(k, _)| *k)
+        })
+    }
+
+    /// Whether the user's keys take this default one in every place where its command applies.
+    fn hidden(&self, keys: &str, id: &str) -> bool {
+        let Ok(chord) = Chord::parse(keys) else {
+            return false;
+        };
+        let same =
+            |k: &str| Chord::parse(k).is_ok_and(|c| c.same_keys(&chord, KeyPlatform::current()));
+        let taken: Vec<_> = self.user.iter().filter(|(k, _)| same(k)).collect();
+        PLACES
+            .iter()
+            .filter(|&&p| applies(id, p))
+            .all(|&p| taken.iter().any(|(_, other)| applies(other, p)))
+    }
+
+    /// The command that this key runs in `place`: the user's keys first, then the defaults.
+    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx, place: Place) -> Option<&'static str> {
+        // With AltGr, which is Ctrl+Alt to Windows, it is a character being typed.
+        if ev.mods.ctrl && ev.mods.alt && matches!(&ev.key, Key::Text(t) if t != " ") {
+            return None;
+        }
+        let hit = |keys: &str, id: &str| {
+            applies(id, place) && Chord::parse(keys).is_ok_and(|c| c.matches_tx(ev, tx))
+        };
+        // Both lists hold no approval; this is for the day when one gets in.
+        let users = self.user.iter().filter(|(k, id)| hit(k, id));
+        let mut users = users.filter_map(|(_, id)| self.bindable(id));
+        let mut defaults = self
+            .keys
+            .iter()
+            .filter(|(k, id)| !approves(id) && hit(k, id));
+        users.next().or_else(|| defaults.next().map(|(_, id)| *id))
+    }
+
+    #[cfg(test)]
+    pub fn user_keys(&self) -> &[(String, &'static str)] {
+        &self.user
+    }
+
+    /// Past every check, as a mistake elsewhere might.
+    #[cfg(test)]
+    pub fn force_user_key(&mut self, keys: &str, id: &'static str) {
+        self.user.insert(0, (keys.to_owned(), id));
     }
 
     /// The command's title, for a button's label. Empty if the id is unknown.
@@ -525,5 +603,96 @@ mod tests {
             commands.bind("f2", "workbench.action.files.save");
         });
         assert!(std::panic::catch_unwind(third).is_err());
+    }
+
+    fn event(key: rune::Key, mods: rune::Mods) -> KeyEvent {
+        KeyEvent { key, mods }
+    }
+
+    const CTRL: rune::Mods = rune::Mods {
+        ctrl: true,
+        cmd: true,
+        ..rune::Mods::NONE
+    };
+
+    #[test]
+    fn a_user_key_hides_the_default() {
+        let save = "workbench.action.files.save";
+        let close = "workbench.action.closeWindow";
+        let mut commands = Commands::default_set();
+        commands.set_user_keys(vec![("ctrl+s".into(), close)]);
+        assert_eq!(commands.keys_for(save), None);
+        assert_eq!(commands.keys_for(close), Some("ctrl+s"));
+        let ctrl_s = event(rune::Key::Command('s'), CTRL);
+        let at = |c: &Commands, ev: &KeyEvent, place| c.for_event(ev, &Tx::default(), place);
+        assert_eq!(at(&commands, &ctrl_s, Place::Editor), Some(close));
+        // The terminal gets it as before.
+        assert_eq!(at(&commands, &ctrl_s, Place::Terminal), None);
+        // The other key of the command stays.
+        let ctrl_shift_w = event(rune::Key::Command('w'), CTRL | rune::Mods::SHIFT);
+        assert_eq!(at(&commands, &ctrl_shift_w, Place::Editor), Some(close));
+
+        // Without the user's keys everything is as it was.
+        commands.set_user_keys(Vec::new());
+        assert_eq!(commands.keys_for(save), Some("mod+s"));
+        assert_eq!(at(&commands, &ctrl_s, Place::Editor), Some(save));
+    }
+
+    #[test]
+    fn a_user_key_hides_a_default_only_where_it_works_itself() {
+        let mut commands = Commands::default();
+        commands.register(Command {
+            title: "Rename",
+            ..noop("renameFile")
+        });
+        commands.register(noop(COPY));
+        commands.bind("f2", COPY);
+        commands.set_user_keys(vec![("F2".into(), "renameFile")]);
+        let f2 = event(rune::Key::Function(2), rune::Mods::NONE);
+        let at = |place| commands.for_event(&f2, &Tx::default(), place);
+        assert_eq!(at(Place::Explorer), Some("renameFile"));
+        assert_eq!(at(Place::Terminal), Some(COPY));
+        assert_eq!(at(Place::Editor), None);
+        assert_eq!(commands.keys_for(COPY), Some("f2"));
+
+        // In a terminal the default is still the only one.
+        let mut commands = Commands::default_set();
+        commands.set_user_keys(vec![("ctrl+`".into(), "workbench.action.files.save")]);
+        assert_eq!(commands.keys_for(TOGGLE_TERMINAL), Some("mod+`"));
+        let key = event(rune::Key::Command('`'), CTRL);
+        let at = |place| commands.for_event(&key, &Tx::default(), place);
+        assert_eq!(at(Place::Terminal), Some(TOGGLE_TERMINAL));
+        assert_eq!(at(Place::Editor), Some("workbench.action.files.save"));
+    }
+
+    /// Whatever the user binds, a terminal keeps each key but those of its few commands.
+    #[test]
+    fn a_user_key_changes_no_place() {
+        let defaults = Commands::default_set();
+        let titled = defaults.all().iter().filter(|c| !c.title.is_empty());
+        for id in titled.map(|c| c.id) {
+            let mut commands = Commands::default_set();
+            commands.set_user_keys(vec![("f9".into(), id)]);
+            let f9 = event(rune::Key::Function(9), rune::Mods::NONE);
+            for place in PLACES {
+                let got = commands.for_event(&f9, &Tx::default(), place);
+                assert_eq!(got, applies(id, place).then_some(id), "{id} {place:?}");
+            }
+            let few = [TOGGLE_TERMINAL, FOCUS_EDITOR].contains(&id);
+            assert_eq!(applies(id, Place::Terminal), few, "{id}");
+        }
+    }
+
+    /// AltGr is Ctrl+Alt to Windows: the "\u{20ac}" of a German keyboard is no key press for a command.
+    #[test]
+    fn a_character_typed_with_alt_gr_is_text() {
+        let mut commands = Commands::default_set();
+        let quick = "workbench.action.quickOpen";
+        let keys = ["ctrl+alt+\u{20ac}", "ctrl+alt+x"];
+        commands.set_user_keys(keys.map(|k| (k.to_owned(), quick)).to_vec());
+        let mods = CTRL | rune::Mods::ALT;
+        let at = |key| commands.for_event(&event(key, mods), &Tx::default(), Place::Editor);
+        assert_eq!(at(rune::Key::Text("\u{20ac}".into())), None);
+        assert_eq!(at(rune::Key::Command('x')), Some(quick));
     }
 }
