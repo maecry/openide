@@ -75,6 +75,7 @@ pub struct Change {
     pub after: String,
     /// The line ending of the file `before` is from.
     pub eol: Eol,
+    pub after_eol: Eol,
     pub origin: Origin,
     /// The file was deleted. `after` is empty.
     pub gone: bool,
@@ -137,6 +138,11 @@ impl Follow {
         let known = self.baselines.iter().find(|b| b.path == path);
         // Old news, or the user's own save coming back.
         if known.is_some_and(|b| b.text == after) {
+            // Or only the line endings changed. The list says what there is now, to compare with.
+            let listed = |c: &&mut Change| c.path == path && c.after == after;
+            if let Some(c) = self.session.iter_mut().find(listed) {
+                c.after_eol = after_eol;
+            }
             return false;
         }
         let unbroken = known.is_some_and(|b| !b.own);
@@ -161,6 +167,7 @@ impl Follow {
             before,
             after,
             eol,
+            after_eol,
             origin,
             gone: false,
         };
@@ -654,11 +661,13 @@ fn git_head(
         return Ok(None);
     }
     let (text, mut eol) = normalise(&text);
-    // The commit may hold LF for a file that has CRLF on disk.
-    // shortcut: does not read .gitattributes, only matters if the agent changed the ending too.
-    if eol == Eol::Lf && after != Some(Eol::Lf) {
-        let auto = git(root, &["config", "--get", "core.autocrlf"])?;
-        if auto.is_some_and(|a| a.trim() == "true") {
+    // The commit may hold LF for a file that has CRLF on disk. An agent rarely turns LF into CRLF,
+    // so CRLF now means CRLF before.
+    // shortcut: a file that has CRLF by .gitattributes only, and that the agent turned into LF, goes
+    // back with LF; ask `git check-attr eol` if that matters.
+    if eol == Eol::Lf {
+        let auto = || git(root, &["config", "--get", "core.autocrlf"]);
+        if after == Some(Eol::CrLf) || auto()?.is_some_and(|a| a.trim() == "true") {
             eol = Eol::CrLf;
         }
     }
@@ -1033,7 +1042,11 @@ impl Ide {
             return Err(again);
         }
         match Doc::open(path) {
-            Ok(Opened::Doc(doc)) if !change.gone && doc.saved == change.after => Ok(Some(doc)),
+            Ok(Opened::Doc(doc))
+                if !change.gone && (&doc.saved, doc.eol) == (&change.after, change.after_eol) =>
+            {
+                Ok(Some(doc))
+            }
             Err(e) if change.gone && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             _ => Err(again),
         }
@@ -1076,10 +1089,10 @@ impl Ide {
         self.follow.session().len()
     }
 
-    /// Why follow mode is on but brings nothing up.
+    /// Why follow mode brings nothing up, while it is on or still has something to bring up.
     fn follow_pause(&self) -> Option<String> {
         let why = match self.following.paused {
-            _ if !self.follow_active() => return None,
+            _ if !self.follow_active() && self.follow.queue.is_empty() => return None,
             (true, _) => "you type in the editor".to_owned(),
             (_, true) => format!("{} is unsaved", name(&self.active_doc()?.path)),
             _ => return None,
@@ -1814,6 +1827,11 @@ mod tests {
         );
         assert!(f.ide.following.stage.is_none());
         assert!(f.ide.follow_pause().unwrap().contains("a.txt is unsaved"));
+        // The agent ends, but its change still waits.
+        let forced = f.ide.follow.forced.take();
+        assert!(!f.ide.follow_active());
+        assert!(f.ide.follow_pause().unwrap().contains("a.txt is unsaved"));
+        f.ide.follow.forced = forced;
         f.run("workbench.action.files.save");
         f.until(false, showing("b.txt"));
     }
@@ -1961,6 +1979,16 @@ mod tests {
         f.confirm();
         f.refused("changed again");
         assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "later\n");
+        // Only the line endings.
+        f.revert("a.txt");
+        f.write("a.txt", "later\r\n");
+        f.confirm();
+        f.refused("changed again");
+        let crlf = |s: &Ide| s.follow.session()[0].after_eol == Eol::CrLf;
+        f.until(false, crlf);
+        f.revert("a.txt");
+        f.confirm();
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"one\ntwo\n");
         f.revert("../work/other.txt");
         f.refused("not in the list");
     }
@@ -2029,10 +2057,18 @@ mod tests {
         f.run("openide.follow.cancelRevert");
         assert!(matches!(f.ide.overlay, Overlay::Changes));
 
-        // Git keeps LF, the disk had CRLF, and the agent wrote LF.
+        // Git keeps LF. What the disk had shows in what is there now, or in the settings.
+        let eol = |after| {
+            let head = git_head(&f.root, &f.root.join("a.txt"), after);
+            head.unwrap().unwrap().1
+        };
+        git(&["config", "core.autocrlf", "false"]);
+        assert_eq!(eol(Some(Eol::CrLf)), Eol::CrLf);
+        assert_eq!(eol(Some(Eol::Lf)), Eol::Lf);
         git(&["config", "core.autocrlf", "true"]);
-        let head = git_head(&f.root, &f.root.join("a.txt"), Some(Eol::CrLf));
-        assert_eq!(head.unwrap().unwrap().1, Eol::CrLf);
+        // The agent wrote LF, or deleted the file.
+        assert_eq!(eol(Some(Eol::Lf)), Eol::CrLf);
+        assert_eq!(eol(None), Eol::CrLf);
         fs::write(
             work.join("big"),
             "version https://git-lfs.github.com/spec/v1\noid x\n",
