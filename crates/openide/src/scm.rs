@@ -325,21 +325,23 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
         Job::Unstage(paths) => git::unstage(repo, paths)?,
         Job::Discard(files) => {
             let now = git::status(repo)?.entries;
-            let mut go = Vec::new();
-            for Asked { path, state, stamp } in files {
-                let same = |e: &Entry| e.path == *path && e.unstaged == Some(*state);
-                if !now.iter().any(same)
-                    || !replaceable(&repo.root, path, *state)
-                    || stamp_at(&repo.root, path) != *stamp
-                {
-                    rest.left.push((path.clone(), CHANGED));
-                } else if *state == State::Untracked {
-                    rest.new.push(path.clone());
-                } else {
-                    go.push(path.clone());
+            git::discard(repo, || {
+                let mut go = Vec::new();
+                for Asked { path, state, stamp } in files {
+                    let same = |e: &Entry| e.path == *path && e.unstaged == Some(*state);
+                    if !now.iter().any(same)
+                        || !replaceable(&repo.root, path, *state)
+                        || stamp_at(&repo.root, path) != *stamp
+                    {
+                        rest.left.push((path.clone(), CHANGED));
+                    } else if *state == State::Untracked {
+                        rest.new.push(path.clone());
+                    } else {
+                        go.push(path.clone());
+                    }
                 }
-            }
-            git::discard(repo, &go)?;
+                go
+            })?;
         }
         Job::Commit(message) => git::commit(repo, message)?,
         Job::Head | Job::Status | Job::Diff { .. } => {}

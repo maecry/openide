@@ -850,17 +850,24 @@ pub fn head(repo: &Repo) -> Option<String> {
     Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned())
 }
 
+/// The id of what `name` leads to. `None` if there is nothing.
+fn object(repo: &Repo, name: &str, limit: Limit) -> Result<Option<String>, GitError> {
+    let id = ask(repo, &["rev-parse", "-q", "--verify", name], b"", limit)?;
+    // With `-q` that is for a name that leads to nothing. Other errors have 128.
+    if id.code == Some(1) {
+        return Ok(None);
+    }
+    text(id.answer()?).map(Some)
+}
+
 /// The text of a file in a commit (`HEAD`), or in the index (an empty `rev`). `None` if it is not
 /// there; a file that is not text is an error.
 pub fn blob(repo: &Repo, rev: &str, path: &str) -> Result<Option<String>, GitError> {
     // `./` is from the open folder.
     let name = format!("{rev}:./{path}");
-    let id = ask(repo, &["rev-parse", "-q", "--verify", &name], b"", BLOB)?;
-    // With `-q` that is for a name that leads to nothing. Other errors have 128.
-    if id.code == Some(1) {
+    let Some(id) = object(repo, &name, BLOB)? else {
         return Ok(None);
-    }
-    let id = text(id.answer()?)?;
+    };
     let bytes = run(repo, &["cat-file", "blob", id.trim_end()], b"", BLOB)?;
     text(bytes).map(Some)
 }
@@ -873,24 +880,27 @@ pub fn leads_out(root: &Path, path: &str) -> bool {
     !parts.all(|c| matches!(c, Component::Normal(_))) || path.ancestors().skip(1).any(link)
 }
 
-/// Refuses a repository whose settings have its files elsewhere, and paths that lead there.
-fn in_folder(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+const ELSEWHERE: &str = "This repository's files are not in the open folder.";
+
+/// Before all that changes something: refuses a repository that has its files elsewhere.
+fn in_folder(repo: &Repo) -> Result<(), GitError> {
     let top = text(run(repo, &["rev-parse", "--show-toplevel"], b"", BLOB)?)?;
     let top = Path::new(top.strip_suffix('\n').unwrap_or(&top));
     let real = |p: &Path| p.canonicalize().map_err(|e| failed(&e.to_string()));
-    let inside = real(&repo.root)?.starts_with(real(top)?);
-    if !inside || paths.iter().any(|p| leads_out(&repo.root, p)) {
-        return Err(failed(
-            "This repository's files are not in the open folder.",
-        ));
+    match real(&repo.root)?.starts_with(real(top)?) {
+        true => index_only_here(repo),
+        false => Err(failed(ELSEWHERE)),
     }
-    Ok(())
 }
 
-/// Runs `args` on just these files.
-fn change(repo: &Repo, args: &[&str], paths: &[String]) -> Result<(), GitError> {
-    in_folder(repo, paths)?;
-    index_only_here(repo)?;
+/// Runs `args` on just the files that `paths` gives, which is asked right before: what is checked
+/// here first can take seconds.
+fn change(repo: &Repo, args: &[&str], paths: impl FnOnce() -> Vec<String>) -> Result<(), GitError> {
+    in_folder(repo)?;
+    let paths = paths();
+    if paths.iter().any(|p| leads_out(&repo.root, p)) {
+        return Err(failed(ELSEWHERE));
+    }
     // Git would take no names for all files.
     if paths.is_empty() {
         return Ok(());
@@ -902,27 +912,27 @@ fn change(repo: &Repo, args: &[&str], paths: &[String]) -> Result<(), GitError> 
 
 /// A folder stands for all that is in it, also in the other two.
 pub fn stage(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
-    change(repo, &["add", "-A"], paths)
+    change(repo, &["add", "-A"], || paths.to_vec())
 }
 
 pub fn unstage(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
-    change(repo, &["reset", "-q"], paths)
+    change(repo, &["reset", "-q"], || paths.to_vec())
 }
 
 /// Gives the files the text that is staged. What is in the place of one or of its folder is deleted
-/// for that, whatever it is: look before.
-pub fn discard(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+/// for that, whatever it is: look in `paths`, after which nothing comes but git itself.
+pub fn discard(repo: &Repo, paths: impl FnOnce() -> Vec<String>) -> Result<(), GitError> {
     change(repo, &["restore", "--worktree"], paths)
 }
 
 /// Commits what is staged, in all of the repository.
 pub fn commit(repo: &Repo, message: &str) -> Result<(), GitError> {
-    commit_within(repo, message, COMMIT)
+    commit_within(repo, message, BLOB.time, COMMIT)
 }
 
-fn commit_within(repo: &Repo, message: &str, limit: Limit) -> Result<(), GitError> {
-    in_folder(repo, &[])?;
-    index_only_here(repo)?;
+/// `look`: how long git may take to say what the last commit is.
+fn commit_within(repo: &Repo, message: &str, look: Duration, limit: Limit) -> Result<(), GitError> {
+    in_folder(repo)?;
     let args = [
         // Else the hooks could name no files by a pattern.
         "--no-literal-pathspecs",
@@ -932,12 +942,15 @@ fn commit_within(repo: &Repo, message: &str, limit: Limit) -> Result<(), GitErro
         "-F",
         "-",
     ];
-    // `None` before the first one.
-    let newest = || run(repo, &["rev-parse", "-q", "--verify", "HEAD"], b"", BLOB).ok();
-    let before = newest();
+    let newest = || {
+        let limit = Limit { time: look, ..BLOB };
+        object(repo, "HEAD", limit)
+    };
+    // `None` before the first one. Without an answer the end could not be told either.
+    let before = newest()?;
     match ask(repo, &args, message.as_bytes(), limit) {
         Err(GitError::Timeout) => match newest() {
-            Some(now) if before.as_ref() != Some(&now) => Err(GitError::HookStopped),
+            Ok(now @ Some(_)) if now != before => Err(GitError::HookStopped),
             _ => Err(GitError::Timeout),
         },
         Ok(ended) if ended.code != Some(0) => match String::from_utf8_lossy(&ended.last) {
@@ -1485,7 +1498,7 @@ mod tests {
             refuses("status", &|| status(&repo).map(drop), n * 5);
             refuses("stage", &|| stage(&repo, &paths), n * 5 + 1);
             refuses("unstage", &|| unstage(&repo, &paths), n * 5 + 2);
-            refuses("discard", &|| discard(&repo, &paths), n * 5 + 3);
+            refuses("discard", &|| discard(&repo, || paths.to_vec()), n * 5 + 3);
             refuses("commit", &|| commit(&repo, "x"), n * 5 + 4);
         }
         write_index(dir.path(), 0o100644, "sub/b c:d.txt");
@@ -1892,7 +1905,7 @@ mod tests {
             fs::write(dir.path().join("a.txt"), text).unwrap();
             stage(&repo, &names(&["a.txt"])).unwrap();
             testing::hook(dir.path(), "post-commit", "sleep 30");
-            let got = commit_within(&repo, text, limit());
+            let got = commit_within(&repo, text, BLOB.time, limit());
             assert_eq!(got, Err(GitError::HookStopped));
             let said = testing::git(&repo, &["log", "-1", "--format=%s"]);
             assert_eq!(said.trim_end(), text);
@@ -1900,8 +1913,22 @@ mod tests {
         testing::hook(dir.path(), "pre-commit", "sleep 30");
         fs::write(dir.path().join("a.txt"), "3").unwrap();
         stage(&repo, &names(&["a.txt"])).unwrap();
-        let got = commit_within(&repo, "3", limit());
+        let got = commit_within(&repo, "3", BLOB.time, limit());
         assert_eq!(got, Err(GitError::Timeout));
+    }
+
+    /// Else a commit that did not happen could be taken for one, by the commit before it.
+    #[test]
+    fn without_the_last_commit_nothing_is_committed() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        fs::write(dir.path().join("a.txt"), "2").unwrap();
+        stage(&repo, &names(&["a.txt"])).unwrap();
+        testing::hook(dir.path(), "pre-commit", "echo x > .git/ran");
+        let got = commit_within(&repo, "two", Duration::ZERO, COMMIT);
+        assert_eq!(got, Err(GitError::Timeout));
+        assert!(!dir.path().join(".git/ran").exists());
     }
 
     #[test]
@@ -1927,7 +1954,7 @@ mod tests {
         fs::write(&file, "2").unwrap();
         stage(&repo, &names(&["a.txt"])).unwrap();
         fs::write(&file, "3").unwrap();
-        discard(&repo, &names(&["a.txt"])).unwrap();
+        discard(&repo, || names(&["a.txt"])).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"2");
         assert_eq!(staged(&repo), ["a.txt"]);
     }
@@ -2008,7 +2035,8 @@ mod tests {
         ));
         assert_eq!(stage(&repo, &paths), refused);
         assert_eq!(unstage(&repo, &paths), refused);
-        assert_eq!(discard(&repo, &paths), refused);
+        // First: what takes time must not come between the look at the files and git.
+        assert_eq!(discard(&repo, || panic!("looked too early")), refused);
         assert_eq!(commit(&repo, "two"), refused);
         assert!(index() == before);
         for name in ["work", "other"] {
@@ -2023,7 +2051,7 @@ mod tests {
         stage(&repo, &paths).unwrap();
         fs::remove_dir_all(repo.root.join("sub")).unwrap();
         if testing::link_dir(&dir.path().join("other"), &repo.root.join("sub")) {
-            assert_eq!(discard(&repo, &paths), refused);
+            assert_eq!(discard(&repo, || paths), refused);
             assert_eq!(fs::read(file("other")).unwrap(), b"2");
         }
     }
