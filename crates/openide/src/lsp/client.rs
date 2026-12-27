@@ -64,6 +64,7 @@ pub enum Ask {
     /// `docs` is the version and the text of every document that the server had at `asked`.
     Rename {
         path: PathBuf,
+        name: String,
         docs: Vec<(PathBuf, i32, String)>,
         asked: SystemTime,
     },

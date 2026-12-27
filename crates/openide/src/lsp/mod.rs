@@ -145,6 +145,8 @@ pub struct Lsp {
     more_places: usize,
     /// The document that a rename or format is awaited for.
     edits_for: Option<PathBuf>,
+    /// The document that the box for a new name is about, and the old name with its byte there.
+    renaming: Option<(PathBuf, usize, String)>,
 }
 
 impl Lsp {

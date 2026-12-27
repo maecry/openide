@@ -54,6 +54,8 @@ pub struct Bulk {
     pub asked: Option<(Vec<FileEdit>, usize)>,
     /// "Replace": what the last job was started for.
     what: &'static str,
+    /// The name that the user typed, for the question of a `RENAME`. A server may put in more.
+    pub new_name: String,
     /// A `RENAME` that the user has agreed to, while its files are looked at.
     checking: Option<Receiver<Checked>>,
     job: Option<Job>,
@@ -621,6 +623,14 @@ fn change_read(ws: &Workspace, edit: &FileEdit) -> Result<(PathBuf, (String, usi
     File::options().write(true).open(&path).map_err(failed)?;
     let bytes = fs::read(&path).map_err(failed)?;
     let text = String::from_utf8(bytes).map_err(|_| Left::Changed)?;
+    // A server that reads the file itself may take the mark off, and count that line without it.
+    let on_first = |c: &Change| c.start.line == 0;
+    let by_server = edit.matcher.is_none() && edit.buffer.is_none();
+    if by_server && text.starts_with('\u{feff}') && edit.changes.iter().any(on_first) {
+        let why =
+            "it begins with a byte order mark, so the places in its first line are not certain";
+        return Err(Left::Failed(why.to_owned()));
+    }
     Ok((path, change(&text, edit)?))
 }
 
@@ -744,16 +754,20 @@ impl Ide {
         if !ask {
             return self.start_bulk(edits);
         }
-        let mut new = visible(&first.new);
+        let mut new = visible(match what {
+            RENAME => &self.bulk.new_name,
+            _ => &first.new,
+        });
         if let Some((cut, _)) = new.char_indices().nth(60) {
             new.truncate(cut);
             new += "...";
         }
         let (mut places, mut files, mut unsaved) = (0, 0, 0);
-        let mut changed = Vec::new();
+        let (mut changed, mut named) = (Vec::new(), Vec::new());
         for edit in &edits {
             match self.find_target(edit) {
                 Ok(target) => {
+                    named.push(visible(&self.tab_id(&edit.path)));
                     places += edit.changes.len();
                     files += 1;
                     unsaved += usize::from(target.is_some());
@@ -771,6 +785,9 @@ impl Ide {
             _ => ("with", "search/replace"),
         };
         let mut message = format!("{what} {n} in {files} {with} \"{new}\"?");
+        if what == RENAME {
+            message += &format!(" Files: {}.", list(&named));
+        }
         if !changed.is_empty() {
             let are = if changed.len() == 1 { "is" } else { "are" };
             message += &format!(

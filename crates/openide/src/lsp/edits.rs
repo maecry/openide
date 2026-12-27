@@ -1,6 +1,6 @@
 //! Renaming a symbol and formatting a file. A server says what changes, and it reads the folder's
 //! files: what it says is refused whole if any of it lies outside the folder, fits no text exactly
-//! or is about texts that have changed since. Nothing is moved to the nearest place.
+//! or is about texts that have changed since. Only a format may name a place past the end.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use crate::lines::Part;
 use crate::problems::{MAX_URI, below};
 use crate::quick_open::Picker;
 use crate::save::{folded, same_file};
-use crate::text_pos::{Change, Lines, Spot, Unit, apply_exact};
+use crate::text_pos::{Change, Lines, Spot, Unit, apply, apply_exact};
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// Of one answer, the sizes in bytes.
@@ -47,12 +47,16 @@ const NO_FIT: &str = "The language server's changes do not fit the text. Nothing
 const COVERED: &str =
     "The language server's answer came while the text was covered. Nothing was changed.";
 const CHANGED: &str = "The files changed while the symbol was being renamed.";
+const RETYPED: &str = "The text changed while the new name was typed. Nothing was renamed.";
 const NOTHING: &str = "There is nothing to rename here.";
 const NO_ANSWER: &str = "The language server gave no answer. Nothing was changed.";
 const NO_SERVER: &str = "No language server has this file open.";
 
 /// Each file with the version that the server had of it, if it says so.
 type Edits = Vec<(PathBuf, Option<i32>, Vec<Change>)>;
+
+/// `apply` or `apply_exact`.
+type Make = fn(&str, &[Change], Unit) -> Result<String, &'static str>;
 
 fn is_rename(ask: &Ask) -> bool {
     matches!(ask, Ask::Rename { .. })
@@ -101,8 +105,8 @@ fn change_of(edit: TextEdit) -> Change {
 }
 
 /// The text with the changes of a server.
-fn changed(text: &str, changes: &[Change]) -> Result<String, String> {
-    let new = apply_exact(text, changes, Unit::Utf16).map_err(|_| NO_FIT)?;
+fn changed(text: &str, changes: &[Change], make: Make) -> Result<String, String> {
+    let new = make(text, changes, Unit::Utf16).map_err(|_| NO_FIT)?;
     match new.len() as u64 > MAX_LEN {
         true => Err(TOO_MUCH.to_owned()),
         false => Ok(new),
@@ -201,11 +205,13 @@ impl Ide {
         let Some(doc) = self.doc_to_rename() else {
             return;
         };
-        let Some((_, old)) = name_at_caret(doc) else {
+        let Some((at, old)) = name_at_caret(doc) else {
             return self.say(NOTHING.to_owned());
         };
-        let mut input = rune::TextEdit::new(old.to_owned());
+        let (path, old) = (doc.path.clone(), old.to_owned());
+        let mut input = rune::TextEdit::new(old.clone());
         input.set_selection(0, input.text.len());
+        self.lsp.renaming = Some((path, at, old));
         self.overlay = Overlay::RenameSymbol(Picker {
             input,
             ..Picker::default()
@@ -214,23 +220,30 @@ impl Ide {
         self.effects.push(Effect::Focus("quick-open/input"));
     }
 
-    /// Asks the server what changes if the symbol at the caret gets this name.
+    /// Asks the server what changes if the symbol that the box was opened for gets this name.
     pub fn rename_symbol(&mut self, name: &str) {
-        let Some(name) = new_name(name) else { return };
+        let (Some(name), Some((path, at, old))) = (new_name(name), self.lsp.renaming.take()) else {
+            return;
+        };
+        if name == old {
+            return;
+        }
         let Some(doc) = self.doc_to_rename() else {
             return;
         };
-        let Some((at, _)) = name_at_caret(doc) else {
-            return;
-        };
-        let (path, sent) = (doc.path.clone(), doc.text.text.clone());
+        let same = word_at(&doc.text.text, at) == Some(at..at + old.len())
+            && doc.text.text[at..].starts_with(&old);
+        if doc.path != path || !same {
+            return self.say(RETYPED.to_owned());
+        }
+        let sent = doc.text.text.clone();
         let at = Lines::new(&sent).spot(at, Unit::Utf16);
         let params = json!({
             "textDocument": {"uri": uri_of(&path)},
             "position": {"line": at.line, "character": at.col},
             "newName": name,
         });
-        self.ask_edit("textDocument/rename", params, path, sent, true);
+        self.ask_edit("textDocument/rename", params, path, sent, Some(name));
     }
 
     pub fn format_document(&mut self) {
@@ -249,20 +262,28 @@ impl Ide {
         let Some(doc) = doc else { return };
         let (path, sent) = (doc.path.clone(), doc.text.text.clone());
         let params = json!({"textDocument": {"uri": uri_of(&path)}, "options": options});
-        self.ask_edit("textDocument/formatting", params, path, sent, false);
+        self.ask_edit("textDocument/formatting", params, path, sent, None);
     }
 
-    fn ask_edit(&mut self, method: &str, params: Value, path: PathBuf, sent: String, rename: bool) {
+    fn ask_edit(
+        &mut self,
+        method: &str,
+        params: Value,
+        path: PathBuf,
+        sent: String,
+        rename: Option<&str>,
+    ) {
         self.forget_edits(is_edit);
         let now = Instant::now();
         let Some(client) = self.server_to_ask(&path, &sent, now) else {
             return self.say(NO_SERVER.to_owned());
         };
-        let ask = if rename {
+        let ask = if let Some(name) = rename {
             let docs = client.docs.iter();
             let docs = docs.map(|(path, doc)| (path.clone(), doc.version, doc.sent.clone()));
             Ask::Rename {
                 path: path.clone(),
+                name: name.to_owned(),
                 docs: docs.collect(),
                 asked: SystemTime::now(),
             }
@@ -319,7 +340,15 @@ impl Ide {
             Err(why) => Err(format!("The language server refused: {why}")),
             Ok(_) if !self.shown_doc().is_some_and(is_it) => Err(COVERED.to_owned()),
             Ok(reply) => match ask {
-                Ask::Rename { path, docs, asked } => self.take_rename(&path, &docs, asked, reply),
+                Ask::Rename {
+                    path,
+                    name,
+                    docs,
+                    asked,
+                } => {
+                    self.bulk.new_name = name;
+                    self.take_rename(&path, &docs, asked, reply)
+                }
                 Ask::Format { sent, .. } => self.take_format(&sent, reply),
                 _ => return,
             },
@@ -349,6 +378,8 @@ impl Ide {
         let own = own.map(|path| canonical_file(&path).unwrap_or(path));
         let open: HashMap<_, _> = self.docs.iter().map(|d| (folded(&d.path), d)).collect();
         let docs: HashMap<_, _> = docs.iter().map(|d| (folded(&d.0), d)).collect();
+        // The server that was asked.
+        let asked_of = (self.lsp.clients.iter()).find(|c| c.docs.contains_key(front));
         let mut edits = Vec::new();
         for (path, version, changes) in all {
             if own.iter().any(|own| same_file(own, &path)) {
@@ -359,7 +390,7 @@ impl Ide {
                 (Some(doc), Some((_, had, text)))
                     if doc.text.text == *text && version.is_none_or(|v| v == *had) =>
                 {
-                    changed(text, &changes)?;
+                    changed(text, &changes, apply_exact)?;
                     let stamp = (doc.disk_mtime, doc.disk_len);
                     (doc.path.clone(), stamp, Some(text.clone()))
                 }
@@ -372,6 +403,12 @@ impl Ide {
                         return Err(CHANGED.to_owned());
                     }
                     (path, stamp_in(&meta), None)
+                }
+                (Some(doc), None) if asked_of.is_none_or(|c| !c.docs.contains_key(&doc.path)) => {
+                    let file = visible(&self.tab_id(&doc.path));
+                    return Err(format!(
+                        "{file} is open but not known to the language server. Nothing was changed."
+                    ));
                 }
                 // Also for a tab closed since: the server had its text, and not that of the file.
                 _ => return Err(CHANGED.to_owned()),
@@ -386,7 +423,7 @@ impl Ide {
             });
         }
         match &edits[..] {
-            [one] if one.path == front => self.edit_front(&one.changes)?,
+            [one] if one.path == front => self.edit_front(&one.changes, apply_exact)?,
             _ => self.bulk_edit(RENAME, edits, true),
         }
         Ok(())
@@ -400,16 +437,20 @@ impl Ide {
         let edits = edits.unwrap_or_default();
         in_bounds(edits.iter())?;
         let changes: Vec<_> = edits.into_iter().map(change_of).collect();
-        self.edit_front(&changes)
+        // Past the end is the end, as the protocol has it. That could make these look right.
+        if changes.iter().any(|c| c.end < c.start) {
+            return Err(NO_FIT.to_owned());
+        }
+        self.edit_front(&changes, apply)
     }
 
     /// Changes the document in front as one step. The caret stays on its line and column as far as
     /// there are such.
-    fn edit_front(&mut self, changes: &[Change]) -> Result<(), String> {
+    fn edit_front(&mut self, changes: &[Change], make: Make) -> Result<(), String> {
         let Some(doc) = self.active_doc() else {
             return Ok(());
         };
-        let new = changed(&doc.text.text, changes)?;
+        let new = changed(&doc.text.text, changes, make)?;
         if new == doc.text.text {
             return Ok(());
         }
@@ -758,6 +799,7 @@ mod tests {
         let mut f = start();
         f.open("c.rs");
         f.ide.show_tab(0);
+        f.ide.sync_docs(Instant::now(), true);
         refused(&mut f, " x", "x");
         // Unless nothing changed.
         let mut f = start();
@@ -1057,5 +1099,113 @@ mod tests {
         assert!(!f.asks());
         assert_eq!((text(&f, 0), notice(&f)), ("abc", NO_FIT));
         assert_eq!(disk(&f, "b.rs"), "abc");
+    }
+
+    #[test]
+    fn a_closed_file_with_a_byte_order_mark_stops_the_rename() {
+        let marked = "\u{feff}use x;\r\nx\r\n";
+        // As a server counts that takes the mark off.
+        for (at, done) in [(total(0, 4, 5), false), (total(1, 0, 1), true)] {
+            let all = json!({"changes": {"$ROOT/a.rs": [total(0, 0, 1)],
+                "$ROOT/0.rs": [total(0, 0, 1)], "$ROOT/b.rs": [at]}});
+            let files = [("a.rs", "x"), ("0.rs", "x"), ("b.rs", marked)];
+            let (mut f, _) = open(&files, ASK, all);
+            rename(&mut f);
+            agree(&mut f);
+            if done {
+                assert_eq!(disk(&f, "b.rs"), "\u{feff}use x;\r\ntotal\r\n");
+                continue;
+            }
+            let now = ["a.rs", "0.rs", "b.rs"].map(|name| disk(&f, name));
+            assert_eq!(now, ["x", "x", marked]);
+            assert_eq!(text(&f, 0), "x");
+            let said = "because of b.rs: it begins with a byte order mark";
+            assert!(notice(&f).contains(said), "{}", notice(&f));
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_files_and_the_typed_name() {
+        let files = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+        let new = edit(0, 0, 1, "x: total");
+        let all: serde_json::Map<_, _> = (files.iter())
+            .map(|name| (format!("$ROOT/{name}"), json!([new])))
+            .collect();
+        let (mut f, _) = open(&files.map(|name| (name, "x")), ASK, json!({"changes": all}));
+        rename(&mut f);
+        let asked = "Rename 5 places in 5 files to \"total\"? Files: a.rs, b.rs, c.rs and 2 more.";
+        assert_eq!(message(&f), asked);
+    }
+
+    #[test]
+    fn a_format_past_the_end_goes_to_the_end_and_a_rename_does_not() {
+        for end in [
+            json!({"line": 3, "character": 0}),
+            json!({"line": 4_000_000_000u32, "character": 0}),
+            json!({"line": 1, "character": 99}),
+        ] {
+            let start = json!({"line": 0, "character": 0});
+            let whole = json!({"newText": "a\nb\n", "range": {"start": start, "end": end}});
+            let reply = json!([whole]);
+            let (mut f, _) = open(&[("a.rs", " a\n b")], TIDY, reply.clone());
+            format(&mut f);
+            wait(&mut f);
+            assert_eq!((text(&f, 0), notice(&f)), ("a\nb\n", ""), "{end}");
+            assert_eq!(disk(&f, "a.rs"), " a\n b");
+            f.ide.docs[0].text.undo();
+            assert_eq!(text(&f, 0), " a\n b");
+            let all = json!({"changes": {"$ROOT/a.rs": reply}});
+            let (mut f, _) = open(&[("a.rs", " a\n b")], ASK, all);
+            f.ide.docs[0].text.set_caret(1);
+            rename(&mut f);
+            assert_eq!((text(&f, 0), notice(&f)), (" a\n b", NO_FIT), "{end}");
+        }
+        // Backwards, although both ends would come to the same place.
+        let (from, to) = (
+            json!({"line": 0, "character": 9}),
+            json!({"line": 0, "character": 8}),
+        );
+        let back = json!([{"newText": "x", "range": {"start": from, "end": to}}]);
+        let (mut f, _) = open(&[("a.rs", "a")], TIDY, back);
+        format(&mut f);
+        wait(&mut f);
+        assert_eq!((text(&f, 0), notice(&f)), ("a", NO_FIT));
+    }
+
+    #[test]
+    fn the_same_name_is_not_sent() {
+        let (mut f, log) = across();
+        told(&mut f.ide, &log);
+        ask(&mut f, "x");
+        assert!(f.ide.lsp.edits_for.is_none() && f.ide.notice.is_none());
+        assert!(told(&mut f.ide, &log).iter().all(|(m, _)| m != ASK));
+    }
+
+    #[test]
+    fn a_text_that_changed_under_the_box_is_not_renamed() {
+        for new in ["let y = x;\n", "let xy = x;\n", ""] {
+            let (mut f, log) = across();
+            told(&mut f.ide, &log);
+            f.run(RENAME_SYMBOL);
+            f.ide.docs[0].replace_recorded(new.to_owned(), 4);
+            choose(&mut f.ide, "total");
+            assert!(!f.ide.has_overlay() && f.ide.lsp.edits_for.is_none());
+            let said = "The text changed while the new name was typed. Nothing was renamed.";
+            assert_eq!(notice(&f), said);
+            assert!(told(&mut f.ide, &log).iter().all(|(m, _)| m != ASK));
+        }
+    }
+
+    #[test]
+    fn an_open_file_that_the_server_does_not_know_is_named() {
+        let (mut f, _) = across();
+        f.open("b.rs");
+        f.ide.docs[1].text = rune::TextEdit::new("x".repeat(1024 * 1024 + 1));
+        f.ide.show_tab(0);
+        rename(&mut f);
+        assert!(!f.asks());
+        let said = "b.rs is open but not known to the language server. Nothing was changed.";
+        assert_eq!(notice(&f), said);
+        assert_eq!(text(&f, 0), "let x = x;\n");
     }
 }

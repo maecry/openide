@@ -386,7 +386,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   through `transport::short` or `fit`, Markdown and code through `fit_layout`, which keeps the lines.
 - `lsp/jump.rs` has the card about a word, definitions, references and Go Back. **A path from a server is not touched** (`exists`, `canonicalize`, reading a line for a list) before the user goes there: it may name a
   file of another computer, and a look at that sends Windows' credentials there. All go through `Ide::may_open`: inside by `problems::below`, a network path refused, any other local one only for a jump of the user.
-- `lsp/edits.rs` has rename and format. **A server's edit is refused whole or made whole**, never clamped and never without a file. As the answer comes: `file_edits` (bounds, no file operations, `below`, no `.git`), the
+- `lsp/edits.rs` has rename and format. **A server's edit is refused whole or made whole**, never without a file. The places of a rename are never clamped (`apply_exact`); those of a format past the end
+  of a line or the text count as that end, as the protocol says (`apply`). A closed file with a byte order mark is refused for a place in its first line: servers differ in whether they count the mark. As the answer comes: `file_edits` (bounds, no file operations, `below`, no `.git`), the
   settings files, links (`bulk::is_behind_link`, from the root down), texts and versions of open documents, times of closed ones, exact places in open ones. Closed files are read only after the user's answer:
   `bulk_edit(RENAME, ..)` runs `bulk::check` over all of them on a thread before the first is written. A `FileEdit` without a `matcher` must fit exactly.
 - `Lsp::edits_for` is the document that such an answer is awaited for. `Client` gives no event for a request that is lost, so `check_edits` (each `pump_lsp`) sees that none waits any more and says so.
