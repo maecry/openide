@@ -156,19 +156,20 @@ const MENUS: [Entry; 7] = [
 ];
 
 /// Whether there is what the command is for. One that is not named here says so itself.
-fn enabled(s: &Ide, id: &str) -> bool {
+pub fn enabled(s: &Ide, id: &str) -> bool {
     match id {
         "workbench.action.files.save"
         | "workbench.action.files.saveAs"
         | "workbench.action.files.revert"
-        | "workbench.action.files.saveAll"
-        | "workbench.action.closeAllEditors"
-        | "workbench.action.nextEditor"
-        | "workbench.action.previousEditor"
         | "actions.find"
         | "editor.action.startFindReplaceAction"
         | "openide.inlineEdit.start"
         | "workbench.action.gotoLine" => s.active.is_some(),
+        // Also from an empty group.
+        "workbench.action.files.saveAll"
+        | "workbench.action.closeAllEditors"
+        | "workbench.action.nextEditor"
+        | "workbench.action.previousEditor" => !s.docs.is_empty(),
         "explorer.newFile" | "workbench.action.quickOpen" | "workbench.action.closeFolder" => {
             s.folder.is_some()
         }

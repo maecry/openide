@@ -479,7 +479,9 @@ impl Ide {
         cfg.open_files = (self.docs.iter().filter(kept))
             .map(|d| d.path.clone())
             .collect();
-        cfg.active_file = self.active_doc().filter(kept).map(|d| d.path.clone());
+        // The group with the focus may be empty.
+        let front = (self.active_doc()).or_else(|| self.front_of(1 - self.groups.focused));
+        cfg.active_file = front.filter(kept).map(|d| d.path.clone());
         cfg.last_folder = Some(folder.clone());
         if let Err(e) = cfg.save(&self.cfg_path) {
             self.notice = Some(format!("Could not save the settings: {e}"));
@@ -834,8 +836,11 @@ impl Ide {
     }
 
     /// The tab beside the one in front. After the last of a group comes the other group, and after
-    /// the last of all the first.
+    /// the last of all the first. From an empty group it is the one in front of the other.
     pub fn step_tab(&mut self, by: isize) {
+        if self.active.is_none() && self.groups.split {
+            return self.go_to_group(1 - self.groups.focused);
+        }
         let all: Vec<_> = self.in_group(0).chain(self.in_group(1)).collect();
         if let Some(n) = all.iter().position(|i| Some(*i) == self.active) {
             self.go_to_tab(all[(n as isize + by).rem_euclid(all.len() as isize) as usize]);

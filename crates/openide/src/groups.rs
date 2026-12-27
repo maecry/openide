@@ -746,6 +746,37 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_group_does_not_hide_the_others_tabs() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.run(SPLIT);
+        f.run(FIRST);
+        f.open("b.txt");
+        f.open("a.txt");
+        for step in ["nextEditor", "previousEditor"] {
+            f.run(SECOND);
+            assert_eq!(shown(&f.ide), "*a b | []");
+            f.run(&format!("workbench.action.{step}"));
+            assert_eq!(shown(&f.ide), "[*a b] | ");
+        }
+        f.run(SECOND);
+        for (id, on) in [
+            ("workbench.action.files.saveAll", true),
+            ("workbench.action.closeAllEditors", true),
+            ("workbench.action.nextEditor", true),
+            ("workbench.action.previousEditor", true),
+            ("workbench.action.files.save", false),
+        ] {
+            assert_eq!(crate::menu_bar::enabled(&f.ide, id), on, "{id}");
+        }
+        // The next start shows the tab that was in front.
+        f.ide.remember_tabs();
+        let cfg = openide_agent::config::Config::load(&f.ide.cfg_path).unwrap();
+        let a = f.ide.docs[0].path.clone();
+        assert_eq!(cfg.active_file, Some(a));
+    }
+
+    #[test]
     fn a_moved_tab_shows_the_same_lines() {
         let mut f = two();
         f.ide.docs[1].text = rune::TextEdit::new("line\n".repeat(400));
