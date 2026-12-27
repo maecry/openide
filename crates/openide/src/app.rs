@@ -100,8 +100,9 @@ pub struct Ide {
     pub groups: Groups,
     /// The document a tab command or an open question is about, if not the active one.
     pub target: Option<PathBuf>,
-    /// The question about a file that changed on disk came from `save_all`, with this `close`.
-    pub saving_all: Option<bool>,
+    /// What goes on once the question about a file that changed on disk is answered: `Then::All` or
+    /// `Then::Quit`.
+    pub saving_all: Option<Then>,
     /// One message above the editor: a file that cannot be edited, or an error.
     pub notice: Option<String>,
     /// What in `keybindings.json` does not count, below the notice.
@@ -1020,10 +1021,7 @@ impl Ide {
             self.ask_save_as(i, then);
         } else if doc.changed_on_disk() {
             self.target = Some(doc.path.clone());
-            self.saving_all = match then {
-                Then::All { close } => Some(close),
-                _ => None,
-            };
+            self.saving_all = matches!(then, Then::All { .. } | Then::Quit).then_some(then);
             self.overlay = Overlay::Confirm(Confirm {
                 message: format!("{} changed on disk since you opened it.", name(&doc.path)),
                 buttons: vec![
@@ -1319,12 +1317,12 @@ impl Ide {
         }
     }
 
-    /// The rest of `save_all`, once the question about document `i` is answered.
-    fn go_on_saving(&mut self, i: usize, all: Option<bool>) {
-        if let Some(close) = all
-            && !self.docs[i].dirty()
-        {
-            self.save_all(close);
+    /// The rest of `saving_all`, once the question about document `i` is answered.
+    fn go_on_saving(&mut self, i: usize, all: Option<Then>) {
+        match all.filter(|_| !self.docs[i].dirty()) {
+            Some(Then::All { close }) => self.save_all(close),
+            Some(Then::Quit) => self.go_on_quitting(),
+            _ => {}
         }
     }
 
@@ -2704,9 +2702,23 @@ mod tests {
         fs::write(f.path("b.txt"), "outside").unwrap();
         f.answer("openide.quit.saveAll");
         assert!(f.asks() && f.ide.effects.is_empty());
+        // Then it goes on with the others.
+        let c = f.path("c.txt");
+        fs::write(&c, "text\n").unwrap();
+        f.open("c.txt");
+        f.edit();
+        fs::write(&c, "outside").unwrap();
+        f.ide.effects.clear();
         f.answer("openide.save.overwrite");
-        f.run("workbench.action.closeWindow");
+        assert_eq!(disk(&f, "b.txt"), "new text\n");
+        assert!(f.asks() && f.ide.effects.is_empty());
+        f.answer("workbench.action.files.revert");
+        assert_eq!((disk(&f, "c.txt"), f.asks()), ("outside".into(), false));
         assert_eq!(f.ide.effects, [Effect::CloseWindow]);
+    }
+
+    fn disk(f: &Fixture, file: &str) -> String {
+        fs::read_to_string(f.path(file)).unwrap()
     }
 
     #[test]
