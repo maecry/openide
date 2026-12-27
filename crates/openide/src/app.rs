@@ -1769,7 +1769,10 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
-    if s.unfinished() || s.docs.iter().any(Doc::dirty) {
+    if s.typed_in_settings() {
+        s.run_effects(tx);
+        CloseResponse::Defer
+    } else if s.unfinished() || s.docs.iter().any(Doc::dirty) {
         run_command(s, "workbench.action.closeWindow", tx);
         CloseResponse::Defer
     } else {

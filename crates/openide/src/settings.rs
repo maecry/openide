@@ -346,6 +346,25 @@ impl Ide {
         }
     }
 
+    /// The window is to close. If something that is not saved yet is typed for a provider, this closes
+    /// the page in place of the window, which saves it or says why not.
+    pub fn typed_in_settings(&mut self) -> bool {
+        let s = &self.settings;
+        let differs = |p: &Provider| {
+            let env = p.key_env.as_deref().unwrap_or_default();
+            clean_base_url(&s.url.text) != p.base_url || s.key_env.text.trim() != env
+        };
+        let typed = !s.key.is_empty() || !s.adding && self.selected().is_some_and(differs);
+        if !matches!(self.overlay, Overlay::Settings) || !typed {
+            return false;
+        }
+        self.notice = None;
+        self.close_settings();
+        let said = "What was typed in Settings is saved. Close the window again.";
+        self.notice.get_or_insert_with(|| said.into());
+        true
+    }
+
     fn field_error(&self) -> Option<String> {
         let s = &self.settings;
         s.error.clone().or_else(|| s.env_error.clone())
@@ -1355,6 +1374,38 @@ mod tests {
             poll(ide);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_window_that_closes_over_a_typed_key_saves_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "typed at close".into();
+        let mut ide = ide(dir.path(), &cfg);
+        let closes = |ide: &mut Ide| {
+            let answer = crate::app::on_close_request(ide, &mut Tx::default());
+            matches!(answer, rune::CloseResponse::Close)
+        };
+        ide.open_settings();
+        ide.settings.key.replace("sk-typed");
+        ide.settings.url.replace_text("https://new/v1");
+        assert!(!closes(&mut ide));
+        assert!(matches!(ide.overlay, Overlay::None));
+        assert!(ide.notice.as_ref().unwrap().contains("is saved"));
+        drain_keys(&mut ide);
+        let p = ide.cfg.providers[0].clone();
+        assert_eq!(p.base_url, "https://new/v1");
+        assert_eq!(keys::tests::get_key(&p).as_deref(), Some("sk-typed"));
+        let file = std::fs::read_to_string(dir.path().join("config.json"));
+        assert!(!file.unwrap().contains("sk-typed"));
+        // What cannot be saved is said, and nothing typed is no reason to stay.
+        ide.open_settings();
+        ide.settings.key.replace("sk-typed");
+        ide.settings.url.replace_text("new/v1");
+        assert!(!closes(&mut ide));
+        assert_eq!(ide.notice.as_deref(), Some(KEY_DROPPED));
+        ide.open_settings();
+        assert!(closes(&mut ide));
     }
 
     /// "What another program writes counts at the next start."
