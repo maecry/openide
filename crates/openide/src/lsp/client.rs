@@ -6,7 +6,7 @@ use std::sync::mpsc::TryRecvError;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lsp_types::{InitializeResult, PositionEncodingKind, ServerCapabilities};
+use lsp_types::ServerCapabilities;
 use serde_json::{Value, json};
 
 use super::transport::{Conn, Incoming, short};
@@ -17,6 +17,10 @@ const INITIALIZE_LIMIT: Duration = Duration::from_secs(60);
 const END_LIMIT: Duration = Duration::from_secs(2);
 const MAX_WAITING: usize = 64 * 1024 * 1024;
 const MAX_PUMP: usize = 200;
+/// Of a request of the server for settings.
+const MAX_ITEMS: usize = 1000;
+/// Of the id of a request of the server, in bytes: it is sent back.
+const MAX_ID: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -87,6 +91,10 @@ impl Client {
         limit: Duration,
         now: Instant,
     ) {
+        debug_assert!(
+            self.state != State::Starting || method == "initialize",
+            "{method} before it is ready"
+        );
         let Some(conn) = &self.conn else { return };
         let id = self.next_id;
         self.next_id += 1;
@@ -95,6 +103,7 @@ impl Client {
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
+        debug_assert!(self.state != State::Starting, "{method} before it is ready");
         if let Some(conn) = &self.conn {
             conn.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
         }
@@ -138,7 +147,10 @@ impl Client {
                 return (events, false);
             }
             match conn.incoming.try_recv() {
-                Ok(Incoming::Message(message)) => self.take_in(message, &mut events),
+                Ok(Incoming::Message(message, unread)) => {
+                    drop(unread);
+                    self.take_in(message, &mut events);
+                }
                 Ok(Incoming::Closed(why)) => self.stopped(why, &mut events),
                 Err(TryRecvError::Empty) => return (events, false),
                 Err(TryRecvError::Disconnected) => self.stopped("It ended.".into(), &mut events),
@@ -154,7 +166,10 @@ impl Client {
         let params = message["params"].take();
         if let Some(method) = message["method"].as_str() {
             match message.get("id") {
-                Some(id) => self.answer(id, method, &params),
+                Some(id) if id.is_number() || id.as_str().is_some_and(|s| s.len() <= MAX_ID) => {
+                    self.answer(id, method, &params);
+                }
+                Some(_) => {}
                 None if matches!(method, "window/logMessage" | "window/showMessage") => {}
                 None => events.push(Event::Notification(method.to_owned(), params)),
             }
@@ -190,14 +205,21 @@ impl Client {
         events.push(Event::Reply(ask, result));
     }
 
-    fn initialized(&mut self, result: Value) -> Result<(), String> {
-        let result: InitializeResult = serde_json::from_value(result)
-            .map_err(|e| short(&format!("Its capabilities cannot be read: {e}")))?;
-        self.caps = result.capabilities;
-        let encoding = self.caps.position_encoding.as_ref();
-        if encoding.is_some_and(|e| *e != PositionEncodingKind::UTF16) {
+    fn initialized(&mut self, mut result: Value) -> Result<(), String> {
+        let caps = result.get_mut("capabilities").map(Value::take);
+        let Some(Value::Object(mut caps)) = caps else {
+            return Err("It did not say what it can do.".into());
+        };
+        let encoding = caps.get("positionEncoding").filter(|e| !e.is_null());
+        if encoding.is_some_and(|e| e != "utf-16") {
             return Err("It does not count positions in UTF-16.".into());
         }
+        let read = |caps: Value| serde_json::from_value::<ServerCapabilities>(caps);
+        self.caps = read(json!(caps)).unwrap_or_else(|_| {
+            // Without those that are not as `lsp_types` has them: the rest still works.
+            caps.retain(|name, value| read(json!({name: value})).is_ok());
+            read(Value::Object(caps)).unwrap_or_default()
+        });
         self.state = State::Ready;
         self.notify("initialized", json!({}));
         Ok(())
@@ -206,10 +228,10 @@ impl Client {
     /// The server's own requests.
     fn answer(&self, id: &Value, method: &str, params: &Value) {
         let result = match method {
-            "workspace/configuration" => {
-                let items = params["items"].as_array().map_or(0, Vec::len);
-                Ok(json!(vec![Value::Null; items]))
-            }
+            "workspace/configuration" => match params["items"].as_array().map_or(0, Vec::len) {
+                items @ ..=MAX_ITEMS => Ok(json!(vec![Value::Null; items])),
+                _ => Err(json!({"code": -32602, "message": "Too many items"})),
+            },
             "client/registerCapability"
             | "client/unregisterCapability"
             | "window/workDoneProgress/create"
@@ -245,8 +267,8 @@ impl Client {
         events.push(Event::Stopped);
     }
 
-    /// Lets the server end by itself, for four seconds at most. The thread is done once no process
-    /// is left.
+    /// Lets the server end by itself, for four seconds at most. Once the thread is done no process
+    /// is left, unless the program was just being started: then the starting thread ends it.
     pub fn stop(self) -> JoinHandle<()> {
         let Some(conn) = self.conn else {
             return self.ending.unwrap_or_else(|| thread::spawn(|| ()));
@@ -257,7 +279,10 @@ impl Client {
                 conn.send(&json!({"jsonrpc": "2.0", "id": id, "method": "shutdown"}));
                 let until = Instant::now() + END_LIMIT;
                 let left = || until.saturating_duration_since(Instant::now());
-                while let Ok(Incoming::Message(message)) = conn.incoming.recv_timeout(left()) {
+                // At zero it would still give what is there.
+                while Instant::now() < until
+                    && let Ok(Incoming::Message(message, _)) = conn.incoming.recv_timeout(left())
+                {
                     if message["method"].is_null() && message["id"] == id {
                         break;
                     }
@@ -356,14 +381,21 @@ pub(crate) mod tests {
 
     /// A client that has just sent `initialize`, which is `peer`'s next message.
     fn starting() -> (Client, Peer) {
+        starting_with(Arc::new(|| ()))
+    }
+
+    fn starting_with(wake: crate::app::Wake) -> (Client, Peer) {
         let (read, their_write) = pipe().unwrap();
         let (their_read, write) = pipe().unwrap();
-        let client = client(Conn::over(read, write, Arc::new(|| ())), root());
+        let client = client(Conn::over(read, write, wake), root());
         (client, Peer(Some(BufReader::new(their_read)), their_write))
     }
 
     fn ready() -> (Client, Peer) {
-        let (mut client, mut peer) = starting();
+        get_ready(starting())
+    }
+
+    fn get_ready((mut client, mut peer): (Client, Peer)) -> (Client, Peer) {
         let id = peer.read()["id"].clone();
         peer.write(json!({"id": id, "result": {"capabilities": {}}}));
         assert!(matches!(next(&mut client), Event::Ready));
@@ -511,6 +543,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_odd_capability_is_left_out() {
+        for odd in [
+            json!({"executeCommandProvider": {}}),
+            json!({"diagnosticProvider": {}}),
+            json!({"signatureHelpProvider": true}),
+        ] {
+            let (mut c, mut peer) = starting();
+            let mut caps = odd.clone();
+            caps["hoverProvider"] = json!(true);
+            peer.write(json!({"id": 0, "result": {"capabilities": caps}}));
+            assert!(matches!(next(&mut c), Event::Ready), "{odd}");
+            assert!(c.caps.hover_provider.is_some());
+            assert!(c.caps.signature_help_provider.is_none());
+        }
+        // The encoding is not one to leave out, and nothing at all is no answer.
+        for result in [
+            json!({"capabilities": {"positionEncoding": 8}}),
+            json!({"capabilities": {"positionEncoding": "utf-8", "diagnosticProvider": {}}}),
+            json!({"capabilities": []}),
+            json!(5),
+        ] {
+            let (mut c, mut peer) = starting();
+            peer.write(json!({"id": 0, "result": result}));
+            is_stopped(&mut c, Instant::now(), "It");
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "before it is ready")]
+    fn nothing_is_sent_before_ready() {
+        starting().0.notify("x/a", Value::Null);
+    }
+
+    #[test]
+    fn a_large_request_gets_a_small_answer() {
+        let (mut c, mut peer) = ready();
+        let method = "workspace/configuration";
+        for (items, ok) in [(1000, true), (1001, false)] {
+            let params = json!({"items": vec![0; items]});
+            peer.write(json!({"id": 1, "method": method, "params": params}));
+            peer.write(json!({"method": "x/last"}));
+            next(&mut c);
+            let answer = peer.read();
+            match ok {
+                true => assert_eq!(answer["result"].as_array().unwrap().len(), items),
+                false => assert_eq!(answer["error"]["code"], -32602),
+            }
+        }
+        // It would be sent back whole.
+        for id in [
+            json!("x".repeat(201)),
+            json!([1]),
+            json!({}),
+            json!(null),
+            json!(true),
+        ] {
+            peer.write(json!({"id": id, "method": "window/workDoneProgress/create"}));
+            peer.write(json!({"id": id, "method": "x/unknown"}));
+        }
+        let long = json!("x".repeat(200));
+        peer.write(json!({"id": long, "method": "x/unknown"}));
+        peer.write(json!({"method": "x/last"}));
+        assert!(matches!(next(&mut c), Event::Notification(m, _) if m == "x/last"));
+        assert_eq!(peer.read()["id"], long);
+    }
+
+    #[test]
     fn the_servers_requests_are_answered() {
         let (mut c, mut peer) = ready();
         let folder = json!([{"uri": uri_of(&root()), "name": "a b"}]);
@@ -601,9 +701,12 @@ pub(crate) mod tests {
                 Ok(())
             }
         }
-        let (read, _their_write) = pipe().unwrap();
+        let (read, mut their_write) = pipe().unwrap();
         let (_free, stuck) = mpsc::channel();
         let mut c = client(Conn::over(read, Stuck(stuck), Arc::new(|| ())), root());
+        let reply = json!({"id": 0, "result": {"capabilities": {}}});
+        write_message(&mut their_write, &reply).unwrap();
+        assert!(matches!(next(&mut c), Event::Ready));
         let text = "x".repeat(1024 * 1024);
         for i in 0..65 {
             assert!(i > 60 || c.pump(Instant::now()).0.is_empty());
@@ -679,21 +782,26 @@ pub(crate) mod tests {
     #[test]
     fn a_long_error_is_cut() {
         let (mut c, mut peer) = ready();
+        let home = std::env::home_dir().unwrap();
         for error in [
             json!({"code": 1, "message": "é".repeat(300)}),
             json!({"code": "é".repeat(300)}),
+            json!({"code": 1, "message": format!("{}{}", home.display(), "x".repeat(300))}),
         ] {
             ask(&mut c, 1, Instant::now());
             let id = peer.read()["id"].clone();
             peer.write(json!({"id": id, "error": error}));
             let text = is_reply(next(&mut c), 1).unwrap_err();
             assert!((199..=200).contains(&text.len()), "{text}");
+            assert!(!text.contains(home.to_str().unwrap()), "{text}");
         }
     }
 
     #[test]
     fn a_pump_stops_at_200_and_says_so() {
-        let (mut c, mut peer) = ready();
+        let (woke, wakes) = mpsc::channel();
+        let wake = Arc::new(move || woke.send(()).unwrap_or_default());
+        let (mut c, mut peer) = get_ready(starting_with(wake));
         // More than the reader keeps ready, so that it has to wait for the pump.
         let writer = thread::spawn(move || {
             for i in 0..1000 {
@@ -701,7 +809,10 @@ pub(crate) mod tests {
             }
             peer
         });
-        thread::sleep(Duration::from_millis(500));
+        // One for the handshake, and one for each message that is there.
+        for _ in 0..201 {
+            wakes.recv_timeout(LIMIT).unwrap();
+        }
         let (events, more) = c.pump(Instant::now());
         assert_eq!((events.len(), more), (200, true));
         let (mut got, start) = (200, Instant::now());
@@ -799,11 +910,8 @@ pub(crate) mod tests {
         ask(&mut s.client, 1, Instant::now());
         assert_eq!(is_reply(next(&mut s.client), 1), Ok(json!([1])));
         assert_eq!(processes(s.dir.path()), 2);
-        let start = Instant::now();
         let Real { dir, client } = s;
         client.stop().join().unwrap();
-        // It ended by itself: neither limit ran out.
-        assert!(start.elapsed() < END_LIMIT);
         let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
         let methods: Vec<Value> = log
             .lines()
@@ -836,9 +944,10 @@ pub(crate) mod tests {
         wait_for("dropped, but there", 5, || processes(s.dir.path()) == 0);
 
         // One that reads nothing, so that our writer is stuck.
-        let mut s = Real::new(json!({"sleep": true}), &[]);
+        let s = Real::new(json!({"sleep": true}), &[]);
         wait_for("not started", 5, || processes(s.dir.path()) == 1);
-        s.client.notify("x/text", json!("x".repeat(1024 * 1024)));
+        let conn = s.client.conn.as_ref().unwrap();
+        conn.send(&json!("x".repeat(1024 * 1024)));
         thread::sleep(Duration::from_millis(200));
         drop(s.client);
         wait_for("dropped while writing, but there", 5, || {

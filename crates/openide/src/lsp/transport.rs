@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,16 @@ use serde_json::Value;
 
 use crate::agent_panel::visible;
 use crate::app::Wake;
+use crate::lsp::uri::encode;
 
 /// Of one message, in bytes.
+// shortcut: 64 MB of small values (`[0,0,..]`) take about 1.1 GB once parsed; read into types, or
+// lower this, if a server ever does that.
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const MAX_HEADER: usize = 8 * 1024;
-/// Messages read and not yet taken. Then the reader waits, and so the server.
-// shortcut: counts messages, not bytes, so 256 huge ones still fit; count bytes if that ever matters.
+/// Messages read and not yet taken, and their bytes. Then the reader waits, and so the server.
 const MAX_UNREAD: usize = 256;
+const MAX_UNREAD_BYTES: usize = 64 * 1024 * 1024;
 /// Of the end of what the server says on stderr.
 const MAX_STDERR: usize = 8 * 1024;
 /// Of a text from a server that is shown, in bytes.
@@ -91,9 +94,34 @@ fn length_in(header: &[u8]) -> Result<usize, String> {
 }
 
 pub enum Incoming {
-    Message(Value),
+    Message(Value, Unread),
     /// The last one: why there are no more. Fit to be shown.
     Closed(String),
+}
+
+/// How many bytes are read and not yet taken.
+#[derive(Default)]
+struct Count {
+    bytes: Mutex<usize>,
+    less: Condvar,
+}
+
+/// The share of one message in the count, until it is dropped. A `Conn` that is dropped drops its
+/// messages too, so that the reader does not wait for ever.
+pub struct Unread(Arc<Count>, usize);
+
+impl Unread {
+    fn new(count: &Arc<Count>, bytes: usize) -> Unread {
+        *lock(&count.bytes) += bytes;
+        Unread(count.clone(), bytes)
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        *lock(&self.0.bytes) -= self.1;
+        self.0.less.notify_all();
+    }
 }
 
 pub struct Launch {
@@ -342,6 +370,9 @@ fn rustup_has_it(rustup: &Path, l: &Launch, over: impl Fn() -> bool) -> bool {
 fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
     let mut frames = Frames::default();
     let mut chunk = vec![0; 64 * 1024];
+    let unread = Arc::new(Count::default());
+    // Read since the last message.
+    let mut bytes = 0;
     loop {
         let n = match read.read(&mut chunk) {
             Ok(0) => return None,
@@ -349,12 +380,20 @@ fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
+        bytes += n;
         match frames.feed(&chunk[..n]) {
             Ok(messages) => {
                 for message in messages {
-                    if !to_app.send(Incoming::Message(message)) {
+                    // The first of a chunk stands for all of it.
+                    let share = Unread::new(&unread, std::mem::take(&mut bytes));
+                    if !to_app.send(Incoming::Message(message, share)) {
                         return None;
                     }
+                }
+                let mut held = lock(&unread.bytes);
+                while *held > MAX_UNREAD_BYTES {
+                    let less = unread.less.wait(held);
+                    held = less.unwrap_or_else(PoisonError::into_inner);
                 }
             }
             Err(why) => return Some(why),
@@ -364,6 +403,8 @@ fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
 
 /// Ends once the `Conn` is dropped, which closes the server's input. Sees to it, too, that the
 /// pipes of a program that has ended close: what it started may hold them open.
+// shortcut: not while a write is stuck, as beside a dead server whose child holds its stdin: then
+// only the limits in `Client::pump` end it; look from a thread of its own if that ever happens.
 fn write_all(mut write: impl Write, ends: Ends) {
     loop {
         let frame = match ends.from_app.recv_timeout(LOOK) {
@@ -436,27 +477,39 @@ pub fn filter_stderr(text: &str) -> String {
         line.trim().to_owned()
     });
     let line = lines.into_iter().find(|line| !line.is_empty());
-    let line = line.unwrap_or_default();
-    match std::env::home_dir().and_then(|home| home_pattern(&home)) {
-        Some(home) => short(&home.replace_all(&line, "~")),
-        None => short(&line),
-    }
+    short(&line.unwrap_or_default())
 }
 
-/// The folder with either kind of separator, also doubled as in a text in quotes.
+/// The folder with either kind of separator, also doubled as in a text in quotes, as a URI spells
+/// it, and with a drive as MSYS writes it (`/c/Users`).
 fn home_pattern(home: &Path) -> Option<Regex> {
     let home = home.to_str()?.trim_end_matches(['/', '\\']);
-    let parts: Vec<_> = home.split(['/', '\\']).map(regex::escape).collect();
+    let parts = home.split(['/', '\\']).map(|part| {
+        if let Some(drive) = part.strip_suffix(':') {
+            return format!("(?:{drive}(?::|%3a)|/{drive})");
+        }
+        let mut uri = String::new();
+        encode(part, &mut uri);
+        format!("(?:{}|{})", regex::escape(part), regex::escape(&uri))
+    });
+    let parts: Vec<_> = parts.collect();
     let case = if cfg!(windows) { "(?i)" } else { "" };
     let pattern = format!("{case}{}", parts.join(r"[/\\]+"));
     (parts.len() > 1).then(|| Regex::new(&pattern).ok())?
 }
 
-/// A text from a server, fit to be shown.
+/// A text from a server, fit to be shown: one line without the home folder, at most 200 bytes.
 pub fn short(text: &str) -> String {
-    let cut = |text: &str| text[..text.floor_char_boundary(MAX_ERROR)].to_owned();
-    // First too, as it may be long.
-    cut(&visible(&cut(text)))
+    static HOME: LazyLock<Option<Regex>> =
+        LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
+    let cut = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
+    // It may be as long as a message.
+    let mut text = cut(text, MAX_STDERR);
+    if let Some(home) = &*HOME {
+        text = home.replace_all(&text, "~").into_owned();
+    }
+    let words: Vec<_> = text.split_whitespace().collect();
+    cut(&visible(&cut(&words.join(" "), MAX_ERROR)), MAX_ERROR)
 }
 
 #[cfg(test)]
@@ -569,6 +622,41 @@ mod tests {
     }
 
     #[test]
+    fn a_shown_text_does_not_name_the_home_folder() {
+        assert_eq!(short(" one\r\n\ttwo  three\n"), "one two three");
+        let home = std::env::home_dir().unwrap();
+        let home = home.to_str().unwrap();
+        let slashes = home.replace('\\', "/");
+        let mut forms = vec![home.to_owned(), slashes.clone()];
+        if let Some((drive, rest)) = slashes.split_once(':') {
+            let (small, big) = (drive.to_lowercase(), drive.to_uppercase());
+            for drive in [&small, &big] {
+                forms.push(format!("{drive}:{rest}"));
+                forms.push(format!("{drive}:{}", rest.replace('/', "\\")));
+                forms.push(format!("/{drive}{rest}"));
+                forms.push(format!("{drive}%3A{rest}"));
+                forms.push(format!("{drive}%3a{rest}"));
+            }
+        }
+        for form in forms {
+            let text = short(&format!("cannot read {form}/x"));
+            assert_eq!(text, "cannot read ~/x", "{form}");
+            let text = short(&format!("file:///{form}/x"));
+            assert_eq!(
+                text.trim_start_matches(['f', 'i', 'l', 'e', ':', '/']),
+                "~/x"
+            );
+            // Replaced before the text is cut.
+            assert!(short(&format!("{}{form}", "x".repeat(195))).ends_with("x~"));
+        }
+        // As a URI spells it.
+        let pattern = home_pattern(Path::new("/home/Jörg X")).unwrap();
+        for form in ["/home/Jörg X", "/home/J%C3%B6rg%20X"] {
+            assert_eq!(pattern.replace_all(form, "~"), "~");
+        }
+    }
+
+    #[test]
     fn only_the_end_of_stderr_is_kept() {
         let text = format!("{}end", "x".repeat(100_000));
         let tail = Mutex::new(Vec::new());
@@ -587,6 +675,55 @@ mod tests {
             wakes.recv_timeout(Duration::from_secs(10)).unwrap();
             let got = conn.incoming.try_recv().unwrap();
             assert_eq!(matches!(got, Incoming::Closed(_)), last);
+        }
+    }
+
+    /// Some large messages, how much of them is read, and a word once nobody will read more.
+    struct Large(std::io::Cursor<Vec<u8>>, Arc<AtomicUsize>, Sender<()>);
+
+    impl Read for Large {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(into)?;
+            self.1.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Drop for Large {
+        fn drop(&mut self) {
+            let _ = self.2.send(());
+        }
+    }
+
+    #[test]
+    fn the_reader_waits_while_much_is_unread() {
+        const MB: usize = 1024 * 1024;
+        let body = format!("\"{}\"", "x".repeat(40 * MB));
+        let three = frame(&format!("Content-Length: {}", body.len()), &body).repeat(3);
+        let all = three.len();
+        for pumped in [true, false] {
+            let read = Arc::new(AtomicUsize::new(0));
+            let (gone, ended) = channel();
+            let large = Large(std::io::Cursor::new(three.clone()), read.clone(), gone);
+            let conn = Conn::over(large, std::io::sink(), Arc::new(|| ()));
+            let limit = Duration::from_secs(60);
+            let start = Instant::now();
+            while read.load(Ordering::Relaxed) < 80 * MB {
+                assert!(start.elapsed() < limit);
+                thread::sleep(TURN);
+            }
+            thread::sleep(Duration::from_millis(500));
+            assert!(read.load(Ordering::Relaxed) < 81 * MB);
+            if pumped {
+                for _ in 0..3 {
+                    let got = conn.incoming.recv_timeout(limit);
+                    assert!(matches!(got, Ok(Incoming::Message(..))));
+                }
+                assert_eq!(read.load(Ordering::Relaxed), all);
+            } else {
+                drop(conn);
+            }
+            ended.recv_timeout(limit).expect("the reader is stuck");
         }
     }
 

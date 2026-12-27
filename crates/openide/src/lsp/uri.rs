@@ -3,6 +3,7 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use lsp_types::Uri;
+use openide_agent::workspace::valid_name;
 
 /// `None` for a path that is not absolute or not Unicode.
 pub fn uri_of(path: &Path) -> Option<Uri> {
@@ -37,7 +38,7 @@ pub fn uri_of(path: &Path) -> Option<Uri> {
     uri.parse().ok()
 }
 
-fn encode(part: &str, uri: &mut String) {
+pub(super) fn encode(part: &str, uri: &mut String) {
     for b in part.bytes() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
@@ -64,7 +65,8 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// The absolute path a `file` URI names. A server chose it: `None` for one with `..`, which would
-/// only look as if it were inside the folder, and for the names of devices.
+/// only look as if it were inside the folder, for the names of devices, and for a name that Windows
+/// reads as another file's.
 pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     let (scheme, rest) = uri.as_str().split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -91,6 +93,7 @@ pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     let path = PathBuf::from(path);
     let plain = path.components().all(|c| match c {
         Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+        Component::Normal(name) => valid_name(name),
         c => c != Component::ParentDir,
     });
     (plain && path.is_absolute()).then_some(path)
@@ -137,6 +140,11 @@ mod tests {
             "file:///%C3%BC:/a.rs",
             "file://./pipe/x",
             "file://%3F/G:/a.rs",
+            "file:///G:/work/NUL",
+            "file:///G:/a.rs::$DATA",
+            "file:///G:/a.rs:stream",
+            "file:///G:/work/a.",
+            "file:///G:/work./a",
         ] {
             assert_eq!(path(none), None, "{none}");
         }

@@ -349,7 +349,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 
 ## Language servers
 - `lsp/transport.rs` is the program and its pipes, `lsp/client.rs` one server. `Conn::start(Launch { .. }, ide.wake_handle())` returns at once, `Client::new(name, conn, root, now)`
-  sends `initialize`. Send nothing else until `Event::Ready`: the client does not hold it back.
+  sends `initialize`. Send nothing else until `Event::Ready`: the client does not hold it back, and a debug build stops there.
 - `lsp/mod.rs` decides when one runs. Only `Ide::want_server(path)` starts one, or asks (`Overlay::Confirm`, answered by the untitled `openide.lsp.allow` and `.deny`). It is called where the
   **user** brings a file up: `Ide::brought_up` (`open_for_user`, `go_to_tab`), a click in the file tree, `open_start`, `restore_tabs` (the tab in front only). Never call it from `open_file`, `show_tab`,
   follow mode or for an agent. After it, `Effect::Focus` only while `overlay` is `None`: the question has the keyboard.
@@ -364,7 +364,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `Launch::program` is absolute, from `find_program`. Never build a `cmd /c` line for a `.cmd` server: Rust quotes for it, and refuses what it cannot quote.
 - End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread, so use `Ide::stop_servers`.
   A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
-- Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
+- Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages or 64 MB read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
   through `transport::short`.
 - `lsp_types::Uri` has no paths: use `uri::uri_of` and `uri::path_of`. A `\\?\UNC\..` folder comes back as `\\server\share\..`.
 - The fake server: `lsp/fake.rs` (its script is described there) on a thread over `std::io::pipe()`, or the example `fake_lsp <script.json>`, whose script also takes
