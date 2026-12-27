@@ -52,8 +52,10 @@ impl Step {
             return false;
         }
         let code = tx.physical_key();
-        // Alt and digits there are the code of a character: Alt+0233.
-        if ev.mods.alt && code.is_some_and(|c| NUMPAD.contains(&c)) {
+        // Alt and digits there are the code of a character: Alt+0233. With NumLock off the same keys
+        // are arrows.
+        let digit = matches!(ev.key, Key::Text(_) | Key::Command(_));
+        if ev.mods.alt && digit && code.is_some_and(|c| NUMPAD.contains(&c)) {
             return false;
         }
         let pad = code == Some(PhysicalKeyCode::Numpad0);
@@ -441,6 +443,23 @@ mod tests {
         assert_eq!(takes('1', PhysicalKeyCode::Numpad1), (false, Some(1)));
         assert_eq!(takes('0', PhysicalKeyCode::Numpad0), (false, Some(1)));
         assert_eq!(takes('1', PhysicalKeyCode::Digit1), (true, Some(0)));
+    }
+
+    /// With NumLock off they are arrows, under the names of the digits all the same.
+    #[test]
+    fn the_number_pads_arrows_move_lines() {
+        let (_f, mut rt) = editing();
+        rt.state.docs[0].text = rune::TextEdit::new("one\ntwo");
+        for (key, code, after) in [
+            (Key::Up, PhysicalKeyCode::Numpad8, "two\none"),
+            (Key::Down, PhysicalKeyCode::Numpad2, "one\ntwo"),
+        ] {
+            let mods = Mods::ALT;
+            rt.update(|s, tx| {
+                tx.with_physical_key(Some(code), |tx| on_key(s, &KeyEvent { key, mods }, tx));
+            });
+            assert_eq!(text(&rt), after);
+        }
     }
 
     /// The second key does nothing of its own: this one would delete a file.

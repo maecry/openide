@@ -1047,7 +1047,9 @@ impl Ide {
         if dirty.is_empty() {
             return self.effects.push(Effect::CloseWindow);
         }
+        // This may take the place of a question that Save All asked.
         self.target = None;
+        self.saving_all = None;
         self.overlay = Overlay::Confirm(Confirm {
             message: format!("Save the changes to {} before closing?", dirty.join(", ")),
             buttons: vec![

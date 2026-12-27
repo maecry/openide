@@ -17,7 +17,6 @@ const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
 const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
-const CTRL_E: &str = "mod+e";
 
 /// What has the keyboard, as far as key bindings care.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -165,6 +164,8 @@ struct Bound {
     id: &'static str,
     /// The key is only shown: the field that has the keyboard sees to it.
     shown: bool,
+    /// A terminal keeps this key, although it lets the command have another.
+    shells: bool,
 }
 
 impl Bound {
@@ -176,13 +177,14 @@ impl Bound {
             keys,
             id,
             shown: false,
+            shells: false,
         })
     }
 
     /// Whether the keys count in this place. No chord starts in a terminal: its first key belongs to
-    /// the program there. So does Ctrl+E, which goes to the end of a shell's line.
+    /// the program there.
     fn works(&self, place: Place) -> bool {
-        let shells = self.keys.second.is_some() || self.text == CTRL_E;
+        let shells = self.keys.second.is_some() || self.shells;
         applies(self.id, place) && (!shells || place != Place::Terminal)
     }
 }
@@ -671,7 +673,6 @@ impl Commands {
             ("mod+shift+p", "workbench.action.showCommands"),
             ("f1", "workbench.action.showCommands"),
             ("mod+p", "workbench.action.quickOpen"),
-            (CTRL_E, "workbench.action.quickOpen"),
             ("mod+,", "workbench.action.openSettings"),
             ("mod+k mod+s", "workbench.action.openGlobalKeybindingsFile"),
             // Files and tabs. Alt+F4 is the window's own.
@@ -763,6 +764,9 @@ impl Commands {
         ] {
             c.bind(keys, id);
         }
+        // In a shell it goes to the end of the line.
+        c.bind("mod+e", "workbench.action.quickOpen");
+        c.keys.last_mut().expect("just bound").shells = true;
         for (keys, id) in [
             ("mod+z", "undo"),
             ("mod+y", "redo"),
@@ -1151,6 +1155,17 @@ mod tests {
         for place in PLACES {
             let want = (place != Place::Terminal).then_some("workbench.action.quickOpen");
             assert_eq!(commands.for_event(&e, &Tx::default(), place), want);
+        }
+    }
+
+    #[test]
+    fn a_users_ctrl_e_works_in_a_terminal() {
+        let mut commands = Commands::default_set();
+        let e = event(rune::Key::Command('e'), CTRL);
+        for keys in ["mod+e", "ctrl+e"] {
+            commands.set_user_keys(vec![(keys.into(), TOGGLE_TERMINAL)]);
+            let got = commands.for_event(&e, &Tx::default(), Place::Terminal);
+            assert_eq!(got, Some(TOGGLE_TERMINAL), "{keys}");
         }
     }
 

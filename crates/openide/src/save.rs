@@ -1567,6 +1567,30 @@ mod tests {
         assert_eq!(disk(&f, "n.txt"), "new ");
     }
     #[test]
+    fn save_all_is_over_once_closing_the_window_asks() {
+        for close in [false, true] {
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            untitled(&mut f);
+            f.open("a.txt");
+            f.edit();
+            fs::write(f.path("a.txt"), "outside").unwrap();
+            f.ide.save(1, Then::All { close });
+            assert!(f.asks());
+            // The question about the window takes the place of that one.
+            f.run("workbench.action.closeWindow");
+            f.answer("openide.quit.saveAll");
+            // And the dialog for the untitled document is cancelled.
+            assert_eq!(effects(&mut f), [asked("Untitled-1", Then::Quit)]);
+            f.open("b.txt");
+            f.edit();
+            f.open("a.txt");
+            f.run("workbench.action.files.revert");
+            assert_eq!(disk(&f, "b.txt"), "text\n");
+            assert_eq!(f.names(), ["Untitled-1", "a.txt", "b.txt"]);
+        }
+    }
+
+    #[test]
     fn save_all_goes_on_after_a_conflict() {
         const NAMES: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
         let open = |f: &mut Fixture| {
