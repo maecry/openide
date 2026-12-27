@@ -305,6 +305,9 @@ impl Ide {
     pub fn toggle_files(&mut self) {
         self.drop_typed_name();
         self.files_closed ^= true;
+        if self.files_closed && self.keyboard == "explorer/tree" {
+            self.focus_editor();
+        }
     }
 
     /// Adds a row for typing a name in the selected folder, or beside the selected file.
@@ -734,11 +737,20 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
         }
     })
     .build(s, k)
-    .grow(1.0)
-    .min_h(0.0);
-    let pane = pane
-        .child(section(s, &visible(&title), k))
-        .children((!s.files_closed).then_some(tree));
+    .grow(1.0);
+    // There also while the section is closed, for its place: see `app::view`.
+    let files = col().w_full();
+    let files = if s.files_closed {
+        files
+            .child(tree.min_h(100.0))
+            .h(0.0)
+            .clip_y()
+            .inert()
+            .a11y_hidden()
+    } else {
+        files.child(tree.min_h(0.0)).grow(1.0).min_h(0.0)
+    };
+    let pane = pane.child(section(s, &visible(&title), k)).child(files);
     let mut pane = drop_into(pane, String::new());
     if s.drop_on.as_deref() == Some("") {
         pane = pane.fill(lit);
@@ -827,6 +839,13 @@ mod tests {
             ("explorer/refresh", true),
             ("explorer/collapse", true),
             ("explorer/section-trigger", false),
+            ("menu/file", true),
+            // With the keyboard.
+            ("f10", true),
+            ("alt+f", true),
+            ("terminal/new", true),
+            ("terminal/kill", true),
+            ("panel/close", true),
         ] {
             let mut f = Fixture::new(&["src/a.rs", "b.txt"]);
             f.ide.load_folder("src");
@@ -834,20 +853,43 @@ mod tests {
             f.ide.files.select("src/a.rs");
             fs::write(f.path("late.txt"), "").unwrap();
             f.run("explorer.newFile");
+            let dir = f.dir.path();
+            if button.starts_with("terminal/") || button == "panel/close" {
+                // Killing it closes the panel.
+                terminal(&mut f.ide, dir);
+                f.ide.effects.clear();
+            }
             let mut rt = window(f.ide);
+            rt.hooks.on_key_capture = Some(crate::app::on_key);
             rt.frame(0.3);
             rt.key(rune::KeyEvent {
                 key: rune::Key::Text("half".into()),
                 mods: rune::Mods::NONE,
             });
             rt.frame(0.3);
-            click(&mut rt, button);
+            assert_eq!(rt.state.files.editing(), Some("src//new"));
+            let (key, mods) = match button {
+                "f10" => (rune::Key::Function(10), rune::Mods::NONE),
+                _ => (rune::Key::Text("f".into()), rune::Mods::ALT),
+            };
+            match button {
+                "f10" | "alt+f" => rt.key(rune::KeyEvent { key, mods }),
+                _ => click(&mut rt, button),
+            }
             rt.frame(0.3);
+            let menu = matches!(rt.state.overlay, crate::app::Overlay::Menu("menu/file"));
+            assert_eq!(menu, ["menu/file", "f10", "alt+f"].contains(&button));
             assert!(!f.dir.path().join("work/src/half").exists(), "{button}");
-            assert!(!rt.state.files.contains("src//new"), "{button}");
-            let naming = rt.state.files.editing().is_some();
-            assert_eq!(naming, button == "explorer/new-folder");
-            assert_eq!(rt.find("explorer/tree").is_some(), shown);
+            // The panel closes beside it, and the name is still being typed.
+            let naming = rt.state.files.editing();
+            let goes_on = match button {
+                "explorer/new-folder" => Some("src//newdir"),
+                "panel/close" => Some("src//new"),
+                _ => None,
+            };
+            assert_eq!(naming, goes_on, "{button}");
+            assert_eq!(rt.state.files.contains("src//new"), button == "panel/close");
+            assert_eq!(in_sight(&rt), shown);
             assert_eq!(
                 rt.state.files.is_expanded("src"),
                 button != "explorer/collapse"
@@ -857,8 +899,53 @@ mod tests {
             // Going there opens the section again.
             rt.update(|s, tx| run_command(s, "workbench.view.explorer", tx));
             rt.frame(0.3);
-            assert!(rt.find("explorer/tree").is_some());
+            assert!(in_sight(&rt));
         }
+    }
+
+    /// Whether the files show.
+    fn in_sight(rt: &rune::Runtime<Ide>) -> bool {
+        let all = rt.elements();
+        let tree = |e: &&rune::ElementInfo| e.key.as_deref() == Some("explorer/tree");
+        all.iter().find(tree).is_some_and(|e| !e.inert)
+    }
+
+    fn terminal(ide: &mut Ide, dir: &Path) {
+        let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let wake = ide.wake_handle();
+        let t = crate::terminal::Terminal::spawn_program(program.as_ref(), &[], dir, 80, 24, wake);
+        ide.add_terminal(t.unwrap());
+    }
+
+    #[test]
+    fn a_closed_section_keeps_its_place_and_not_the_keyboard() {
+        use crate::commands::Place;
+        use crate::testing::{click, place, window};
+        let files: Vec<_> = (0..200).map(|i| format!("f{i:03}.txt")).collect();
+        let names: Vec<_> = files.iter().map(String::as_str).collect();
+        let mut f = Fixture::new(&names);
+        f.open("f000.txt");
+        let mut rt = window(f.ide);
+        rt.update(|_, tx| tx.scroll_into_view_in("explorer/tree", "f150.txt"));
+        rt.frame(0.3);
+        rt.update(|_, tx| tx.focus("explorer/tree", false));
+        assert_eq!(place(&mut rt), Place::Explorer);
+        rt.update(|_, tx| tx.scroll_into_view_in("explorer/tree", "f150.txt"));
+        rt.frame(0.5);
+        let at = rt.find("f150.txt").unwrap();
+        click(&mut rt, "explorer/section-trigger");
+        rt.frame(0.5);
+        assert!(!in_sight(&rt));
+        assert_eq!(place(&mut rt), Place::Editor);
+        click(&mut rt, "explorer/section-trigger");
+        rt.frame(0.5);
+        assert_eq!(rt.find("f150.txt"), Some(at));
+        // The keyboard is not in the tree, so it stays where it is.
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.3);
+        click(&mut rt, "explorer/section-trigger");
+        rt.frame(0.3);
+        rt.update(|_, tx| assert!(tx.focus_within("agent/input")));
     }
 
     /// The opened folder is above the user's home and its rules are a link: a subfolder on its own

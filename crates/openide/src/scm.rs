@@ -1633,11 +1633,11 @@ mod tests {
         }];
         f.run("workbench.view.scm");
         let sent: Vec<_> = jobs.try_iter().collect();
-        assert_eq!(sent.len(), 2);
-        assert!(
-            sent.iter()
-                .all(|(_, repo)| repo.scrub_env == ["SECRET_KEY"])
-        );
+        // `Head` is not sent again while the one of opening the folder still waits.
+        assert!(sent.iter().any(|(job, _)| *job == Job::Status));
+        for (job, repo) in &sent {
+            assert_eq!(repo.scrub_env, ["SECRET_KEY"], "{job:?}");
+        }
     }
 
     fn press(rt: &mut rune::Runtime<Ide>, key: Key) {

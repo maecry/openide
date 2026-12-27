@@ -100,6 +100,8 @@ pub struct Ide {
     pub keyboard: &'static str,
     /// Where the keyboard was before a menu took it: `keyboard`, or one of `FIELDS`.
     pub back: &'static str,
+    /// The same if it was on something else that is not in the editor, such as a button.
+    pub back_at: Option<String>,
     pub chord: Chording,
     /// A key on its way to the field that `edit_field` means. No command may take it.
     sent: Option<KeyEvent>,
@@ -272,6 +274,7 @@ impl Ide {
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
             side: Side::default(),
             files_closed: false,
+            back_at: None,
             right: PaneState::new(320.0).range(240.0, 560.0),
             tab_drag: TabDragState::new(),
             menu: None,
@@ -332,13 +335,9 @@ impl Ide {
                         self.docs[i].text.focused = true;
                     }
                     let said: Vec<_> = [said, self.notice.take()].into_iter().flatten().collect();
-                    let mut said = said.join("\n");
-                    if let Some(why) = self.cfg_error.as_ref().filter(|why| !said.contains(*why)) {
-                        said = format!("{said}\n{why}").trim_start().to_owned();
-                    }
-                    self.notice = Some(said).filter(|said| !said.is_empty());
+                    self.start_notice(said.join("\n"));
                 }
-                Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
+                Err(e) => self.start_notice(format!("Could not open {}: {e}", path.display())),
             },
             None => {
                 // A last folder that is gone is no error: the empty window asks for one.
@@ -347,6 +346,14 @@ impl Ide {
                 }
             }
         }
+    }
+
+    /// Says this, and why the settings could not be read if it does not.
+    fn start_notice(&mut self, mut said: String) {
+        if let Some(why) = self.cfg_error.as_ref().filter(|why| !said.contains(*why)) {
+            said = format!("{said}\n{why}").trim_start().to_owned();
+        }
+        self.notice = Some(said).filter(|said| !said.is_empty());
     }
 
     fn open_start_folder(&mut self, path: PathBuf) {
@@ -1153,7 +1160,11 @@ impl Ide {
     pub fn note_back(&mut self, tx: &Tx) {
         if matches!(self.overlay, Overlay::None) && !tx.focus_within(menu_bar::BAR) {
             let mut all = KEEPS.into_iter().chain(FIELDS);
-            self.back = all.find(|key| tx.focus_within(key)).unwrap_or(EDITOR);
+            let known = all.find(|key| tx.focus_within(key));
+            self.back = known.unwrap_or(EDITOR);
+            // Not a field: every one of them has the same key.
+            let other = known.is_none() && !tx.text_focused() && !tx.focus_within("editor/pane");
+            self.back_at = tx.focused().filter(|_| other).map(str::to_owned);
         }
     }
 
@@ -1209,6 +1220,11 @@ impl Ide {
                     tx.focus(scm_view::CLOSE, false);
                 }
                 Effect::Focus(key) => {
+                    if key == terminal_view::VIEW {
+                        // The tree would take the name as it loses the keyboard.
+                        self.drop_typed_name();
+                        self.show_terminal_tab(tx);
+                    }
                     tx.focus(self.editor_key(key), false);
                 }
                 Effect::Blur => tx.blur(),
@@ -1216,7 +1232,8 @@ impl Ide {
                     let views = ["side/explorer", "side/Search", "side/Source Control"];
                     // A menu had it since.
                     let was = ["explorer/", "search/", "scm/"];
-                    let was = was.iter().any(|part| self.back.starts_with(part));
+                    let at = self.back_at.as_deref().unwrap_or(self.back);
+                    let was = was.iter().any(|part| at.starts_with(part));
                     if was || views.iter().any(|view| tx.focus_within(view)) {
                         self.focus_editor();
                         self.run_effects(tx);
@@ -1774,6 +1791,10 @@ mod tests {
         ide.open_start(Some(&f.path("a.txt")));
         let said = ide.notice.unwrap();
         assert!(said.contains("Still writing files"), "{said}");
+        assert_eq!(said.matches(unreadable).count(), 1, "{said}");
+        // Nor does a file that is not there.
+        let said = start_notice(&f, "gone.txt");
+        assert!(said.contains("Could not open"), "{said}");
         assert_eq!(said.matches(unreadable).count(), 1, "{said}");
     }
 

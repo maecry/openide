@@ -70,7 +70,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 **Window:** the parts are where VS Code has them.
 
-- The menu bar: File, Edit, Selection, View, Go, Terminal and Help, each row with its key, also one of your own. Alt or F10 goes to it, and Alt with the underlined letter opens a menu, except where the terminal takes that key. Beside it are the names of the file and the folder.
+- The menu bar: File, Edit, Selection, View, Go, Terminal and Help, each row with its key, also one of your own. F10 opens the first menu and closes an open one, and Alt with the underlined letter opens a menu. In the terminal these keys go to the program. Beside it are the names of the file and the folder.
 - The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.

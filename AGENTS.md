@@ -126,9 +126,11 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   it needs (a document, a folder) goes into `menu_bar::enabled`. Keys: a menu is `menu/file`, its row `menu/<command id>`.
 - An open menu is `Overlay::Menu(key)`. `run_command` closes it, and only then the command runs, so a command sees no overlay. `Ide::back` is where the keyboard was before the
   menu (`note_back`: `KEEPS`, `FIELDS`, else the editor): a new field that should get it back joins `app::FIELDS`. A command from a menu must not ask `tx.focus_within`: it is in the menu.
-- Alt and F10 put the keyboard into `menu/bar` with no overlay open. `timers` counts that as none of leaving the editor.
+- `Ide::back_at` is that place if it is a button or the like, which `back` calls the editor. Look at both.
+- F10 and Alt with a letter are `menu_bar::on_key`, and `Menubar::alt_activation` stays off: Rune remembers what had the keyboard by its own key, "input" for every field, and gives
+  it back to the first of them, so typing went into the file. For the same reason never use `tx.save_menu_return_focus`.
 - `side/title` is there once, for the view that shows: `app::side_title(name, k)`. The explorer behind another view has none.
-- `Ide::files_closed`: the section `explorer/section` has no tree then. `show_side(Side::Explorer)` opens it, so go through that before the focus goes to `explorer/tree`.
+- `Ide::files_closed`: the tree is hidden then, but still there. `show_side(Side::Explorer)` opens it, so go through that before the focus goes to `explorer/tree`.
 - Another view of the bottom panel is another entry of `views` in `terminal_view::header`, keyed `panel/tab-<name>`.
 - The editor's `TabStrip` gets a `Kit` of its own with `pressed` as the editor's background: it lays that over the active tab. `TabItem::decorate` gets the finished `t-<id>`, with `pill`
   and `close` in its `children`. The strip does not scroll to an active tab that a click did not choose; `timers` does (`tabs-scroll`).

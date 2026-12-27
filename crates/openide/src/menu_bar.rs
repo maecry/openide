@@ -1,6 +1,6 @@
 //! The menus at the top of the window, and what the window is about beside them.
 
-use rune::{El, Span, Tx, row, text};
+use rune::{Chord, El, Key, KeyEvent, Mods, Span, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Menubar, MenubarMenu};
 
 use crate::agent_panel::visible;
@@ -175,11 +175,53 @@ fn enabled(s: &Ide, id: &str) -> bool {
 fn on_open(s: &mut Ide, menu: Option<&str>, tx: &mut Tx) {
     let menu = menu.and_then(|key| MENUS.iter().find(|m| m.key == key));
     s.note_back(tx);
+    // The menu takes the keyboard next, and the tree would take the name.
+    s.drop_typed_name();
     match (menu, &s.overlay) {
         (Some(menu), Overlay::None | Overlay::Menu(_)) => s.overlay = Overlay::Menu(menu.key),
         (None, Overlay::Menu(_)) => s.overlay = Overlay::None,
         _ => {}
     }
+}
+
+/// What gets the keyboard when a menu closes.
+fn back(s: &Ide) -> &str {
+    match (&s.back_at, s.back) {
+        (Some(key), _) => key,
+        // As `Effect::Focus` has it.
+        (None, EDITOR) if s.scm.shown.is_some() => scm_view::CLOSE,
+        (None, back) => s.editor_key(back),
+    }
+}
+
+/// F10, and Alt with the letter of a menu. Rune asks here only for what neither `app::on_key` nor
+/// the element with the keyboard took, so a chord, a user's key and a terminal come first.
+///
+/// `Menubar` has keys of its own, but gives the keyboard back to the first element with the key of the
+/// one that had it: "input", which every field has.
+fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let menu = if ev.key == Key::Function(10) && ev.mods == Mods::NONE {
+        let open = matches!(s.overlay, Overlay::Menu(_));
+        (!open).then_some(&MENUS[0])
+    } else {
+        let alt = |m: &&Entry| {
+            let chord = Chord::parse(&format!("alt+{}", m.letter));
+            chord.is_ok_and(|c| c.matches_tx(ev, tx))
+        };
+        let Some(menu) = MENUS.iter().find(alt) else {
+            return false;
+        };
+        Some(menu)
+    };
+    if tx.key_repeat() {
+        return true;
+    }
+    on_open(s, menu.map(|m| m.key), tx);
+    match menu {
+        Some(menu) => tx.focus_when_shown(format!("{}-menu", menu.key), true),
+        None => tx.focus(back(s), false),
+    }
+    true
 }
 
 /// A menu's name, with a line below the letter that opens it while Alt shows these.
@@ -232,23 +274,18 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
         Overlay::Menu(key) => Some(key),
         _ => None,
     };
-    let back = match s.back {
-        // As `Effect::Focus` has it.
-        EDITOR if s.scm.shown.is_some() => scm_view::CLOSE,
-        back => s.editor_key(back),
-    };
-    let menus = MENUS.iter().map(|m| {
-        MenubarMenu::new(m.label, menu(s, m))
-            .access_key(m.letter)
-            .trigger(trigger(m, open == Some(m.key), k))
-    });
+    let menus = MENUS
+        .iter()
+        .map(|m| MenubarMenu::new(m.label, menu(s, m)).trigger(trigger(m, open == Some(m.key), k)));
     let bar = Menubar::new(BAR)
         .label("Menu bar")
         .menus(menus)
         .open(open)
         .on_open_change_tx(on_open)
-        .focus_return(back)
-        .build(k, layer);
+        .focus_return(back(s))
+        .alt_activation(false)
+        .build(k, layer)
+        .on_menu_bar_key(on_key);
     // Another overlay has the window for itself.
     let other = s.menu.is_some() || !matches!(s.overlay, Overlay::None | Overlay::Menu(_));
     let bar = row().child(if other { bar.inert() } else { bar });
@@ -274,7 +311,7 @@ mod tests {
     use super::*;
     use crate::commands::{Commands, Place, applies};
     use crate::testing::{Fixture, click, place, window};
-    use rune::{Key, KeyEvent, Mods, Runtime};
+    use rune::Runtime;
     use std::fs;
 
     fn press(rt: &mut Runtime<Ide>, key: Key, mods: Mods) {
@@ -288,6 +325,7 @@ mod tests {
         f.ide.open_for_user(&path);
         let ide = std::mem::replace(&mut f.ide, Ide::new(path.with_file_name("no.json")));
         let mut rt = window(ide);
+        rt.hooks.on_key_capture = Some(crate::app::on_key);
         rt.update(|s, tx| s.run_effects(tx));
         assert_eq!(place(&mut rt), Place::Editor);
         (f, rt)
@@ -419,23 +457,190 @@ mod tests {
         assert!(matches!(rt.state.overlay, Overlay::Menu("menu/file")));
         press(&mut rt, Key::Escape, Mods::NONE);
         assert_eq!(place(&mut rt), Place::Editor);
-        // F10 goes to the bar, whatever it opens there gives the keyboard back too.
-        press(&mut rt, Key::Function(10), Mods::NONE);
-        rt.update(|_, tx| assert!(tx.focus_within(BAR)));
-        press(&mut rt, Key::Down, Mods::NONE);
-        assert!(matches!(rt.state.overlay, Overlay::Menu("menu/file")));
-        press(&mut rt, Key::Escape, Mods::NONE);
-        assert_eq!(place(&mut rt), Place::Editor);
 
         press(&mut rt, Key::Text("x".into()), Mods::NONE);
         rt.update(|s, tx| run_command(s, "workbench.action.closeActiveEditor", tx));
         rt.frame(0.3);
         assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
         press(&mut rt, Key::Text("f".into()), alt);
+        press(&mut rt, F10, Mods::NONE);
         assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
         // A click beside the question ends it, and opens nothing.
         click(&mut rt, "menu/file");
         assert!(matches!(rt.state.overlay, Overlay::None));
+    }
+
+    const ALT: Mods = Mods {
+        alt: true,
+        ..Mods::NONE
+    };
+    const F10: Key = Key::Function(10);
+
+    fn within(rt: &mut Runtime<Ide>, key: &str) -> bool {
+        let is = std::cell::Cell::new(false);
+        rt.update(|_, tx| is.set(tx.focus_within(key)));
+        is.get()
+    }
+
+    /// A press and a release of Alt alone.
+    fn tap_alt(rt: &mut Runtime<Ide>) {
+        for pressed in [true, false] {
+            let modifier = rune::Modifier::AltLeft;
+            let mods = if pressed { ALT } else { Mods::NONE };
+            press(rt, Key::Modifier { modifier, pressed }, mods);
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_in_the_field_that_a_menu_was_opened_from() {
+        type Step = fn(&mut Runtime<Ide>);
+        let f10: Step = |rt| press(rt, F10, Mods::NONE);
+        let escape: Step = |rt| press(rt, Key::Escape, Mods::NONE);
+        let letter: Step = |rt| press(rt, Key::Text("v".into()), ALT);
+        let mouse: Step = |rt| open(rt, "menu/view");
+        for (i, steps) in [
+            [tap_alt as Step, tap_alt as Step],
+            [f10, f10],
+            [f10, escape],
+            [letter, escape],
+            [letter, f10],
+            [mouse, f10],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (_f, mut rt) = editing(&["a.txt"]);
+            rt.update(|s, tx| {
+                s.show_side(crate::app::Side::Search);
+                tx.focus("agent/input", false);
+            });
+            rt.frame(0.3);
+            assert!(within(&mut rt, "agent/input"));
+            for step in steps {
+                step(&mut rt);
+            }
+            assert!(!rt.state.has_overlay(), "{i}");
+            assert!(within(&mut rt, "agent/input"), "{i}");
+            press(&mut rt, Key::Text("hello".into()), Mods::NONE);
+            assert_eq!(rt.state.agent.input.text, "hello", "{i}");
+            assert!(!rt.state.docs[0].dirty(), "{i}");
+        }
+    }
+
+    #[test]
+    fn f10_and_alt_with_a_letter_open_menus() {
+        let (_f, mut rt) = editing(&["a.txt"]);
+        let shown = |rt: &Runtime<Ide>| match rt.state.overlay {
+            Overlay::Menu(key) => key,
+            _ => "",
+        };
+        press(&mut rt, F10, Mods::NONE);
+        assert_eq!(shown(&rt), "menu/file");
+        press(&mut rt, Key::Text("g".into()), ALT);
+        assert_eq!(shown(&rt), "menu/go");
+        press(&mut rt, F10, Mods::NONE);
+        assert_eq!(place(&mut rt), Place::Editor);
+        // Typed with AltGr, and no letter of a menu.
+        let alt_gr = Mods {
+            ctrl: true,
+            cmd: true,
+            ..ALT
+        };
+        press(&mut rt, Key::Text("f".into()), alt_gr);
+        press(&mut rt, Key::Text("j".into()), ALT);
+        press(&mut rt, F10, Mods::SHIFT);
+        assert_eq!(shown(&rt), "");
+        // The second key of a chord.
+        let ctrl = Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::NONE
+        };
+        for (key, mods) in [(F10, Mods::NONE), (Key::Text("f".into()), ALT)] {
+            press(&mut rt, Key::Command('k'), ctrl);
+            assert!(rt.state.chord.first().is_some());
+            press(&mut rt, key, mods);
+            assert_eq!(shown(&rt), "");
+        }
+        // The user's own key comes first.
+        let keys = r#"[{"key": "alt+f", "command": "workbench.action.files.newUntitledFile"}]"#;
+        fs::write(rt.state.keys_path(), keys).unwrap();
+        rt.update(|s, _| s.load_keys());
+        press(&mut rt, Key::Text("f".into()), ALT);
+        assert_eq!((shown(&rt), rt.state.docs.len()), ("", 2));
+    }
+
+    #[test]
+    fn a_terminal_keeps_the_keys_of_the_menus() {
+        let (f, mut rt) = editing(&["a.txt"]);
+        rt.update(|s, tx| {
+            let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+            let wake = s.wake_handle();
+            let t = crate::terminal::Terminal::spawn_program(
+                program.as_ref(),
+                &[],
+                f.dir.path(),
+                80,
+                24,
+                wake,
+            );
+            s.add_terminal(t.unwrap());
+            s.run_effects(tx);
+        });
+        assert_eq!(place(&mut rt), Place::Terminal);
+        press(&mut rt, F10, Mods::NONE);
+        press(&mut rt, Key::Text("f".into()), ALT);
+        tap_alt(&mut rt);
+        assert!(!rt.state.has_overlay());
+        assert_eq!(place(&mut rt), Place::Terminal);
+    }
+
+    #[test]
+    fn a_closed_menu_gives_the_keyboard_back_to_a_button() {
+        let (_f, mut rt) = editing(&["a.txt"]);
+        rt.update(|s, tx| {
+            s.scm.used = true;
+            s.show_side(crate::app::Side::Scm);
+            tx.focus("scm/refresh", false);
+        });
+        rt.frame(0.3);
+        rt.update(|_, tx| tx.focus("scm/refresh", false));
+        rt.frame(0.3);
+        for key in ["scm/refresh", "activity/agent"] {
+            rt.update(|_, tx| tx.focus(key, false));
+            rt.frame(0.3);
+            assert!(within(&mut rt, key));
+            open(&mut rt, "menu/view");
+            press(&mut rt, Key::Escape, Mods::NONE);
+            assert!(within(&mut rt, key), "{key}");
+            press(&mut rt, Key::Text("x".into()), Mods::NONE);
+            assert!(!rt.state.docs[0].dirty(), "{key}");
+        }
+        // Not to one that its row took away.
+        rt.update(|_, tx| tx.focus("scm/refresh", false));
+        rt.frame(0.3);
+        open(&mut rt, "menu/view");
+        click(&mut rt, "menu/workbench.action.toggleSidebarVisibility");
+        assert_eq!(place(&mut rt), Place::Editor);
+    }
+
+    #[test]
+    fn a_menu_opens_over_an_empty_folder() {
+        let mut f = Fixture::new(&[]);
+        f.ide.new_untitled();
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        for _ in 0..3 {
+            for menu in &MENUS {
+                open(&mut rt, menu.key);
+                for _ in 0..5 {
+                    rt.frame(0.02);
+                }
+                press(&mut rt, Key::Escape, Mods::NONE);
+                press(&mut rt, Key::Text("x".into()), Mods::NONE);
+            }
+        }
+        assert_eq!(rt.state.docs[0].text.text.len(), 21);
     }
 
     #[test]

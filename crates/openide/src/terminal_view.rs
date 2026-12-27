@@ -7,14 +7,14 @@ use rune::{
     Drag, El, GridRow, Ime, ImePurpose, Key, KeyEvent, Mods, Phase, Span, TextDecoration,
     TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
-use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
+use rune_kit::shell::{TabItem, TabOrientation, TabOverflow, TabStrip};
 use rune_kit::{
     AnsiColor, AnsiPalette, Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit,
 };
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Effect, Ide, run_command};
+use crate::app::{EDITOR, Effect, Ide, run_command};
 use crate::terminal::{
     Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
 };
@@ -37,7 +37,10 @@ impl Ide {
     pub fn toggle_terminal(&mut self) {
         if self.panel_open {
             self.panel_open = false;
-            self.focus_editor();
+            // Elsewhere it stays, with a name being typed in the tree.
+            if [VIEW, EDITOR].contains(&self.keyboard) {
+                self.focus_editor();
+            }
         } else if self.terminals.is_empty() {
             self.new_terminal();
         } else {
@@ -72,6 +75,13 @@ impl Ide {
         self.effects.push(Effect::Focus(VIEW));
     }
 
+    /// A strip that is too narrow for all does not do this for a tab that no click chose.
+    pub fn show_terminal_tab(&self, tx: &mut Tx) {
+        if let Some(t) = self.terminals.get(self.active_terminal) {
+            tx.scroll_into_view_in("terminal/tabs-scroll", format!("t-{}", tab_id(t)));
+        }
+    }
+
     pub fn kill_terminal(&mut self) {
         self.close_terminal(self.active_terminal);
     }
@@ -91,6 +101,7 @@ impl Ide {
         }
         if self.terminals.is_empty() {
             self.panel_open = false;
+            self.drop_typed_name();
             self.focus_editor();
         } else if self.panel_open {
             self.effects.push(Effect::Focus(VIEW));
@@ -491,19 +502,22 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
             .build(k)
             .key(key)
+            .keyboard_focus_only()
+            // Else a name being typed in the tree is taken before the command runs.
+            .preserve_focus_on_press(true)
     };
-    // No file is named like these ids: the editor's tabs have the same kind of key.
-    let id = |t: &Terminal| format!("terminal:{}", t.id);
-    let index = move |s: &Ide, tab: &str| s.terminals.iter().position(|t| id(t) == tab);
-    let active = s.terminals.get(s.active_terminal).map(id);
+    let index = move |s: &Ide, tab: &str| s.terminals.iter().position(|t| tab_id(t) == tab);
+    let active = s.terminals.get(s.active_terminal).map(tab_id);
     let tabs = s
         .terminals
         .iter()
-        .map(|t| TabItem::new(id(t), tab_name(&t.title())).icon(&icons::TERMINAL));
+        .map(|t| TabItem::new(tab_id(t), tab_name(&t.title())).icon(&icons::TERMINAL));
     let strip = TabStrip::new("terminal/tabs", TabOrientation::Horizontal)
         .tabs(tabs)
         .active(active.as_deref())
         .viewport_width(width)
+        // As wide as the name.
+        .overflow(TabOverflow::Scroll { fade_width: 16.0 })
         .fill(k.c.bg_base)
         .label("Terminals")
         .on_select(move |s: &mut Ide, tab, tx| {
@@ -561,6 +575,11 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             "workbench.action.terminal.toggleTerminal",
             "Close Panel",
         ))
+}
+
+/// No file is named like this: the editor's tabs have the same kind of key.
+fn tab_id(t: &Terminal) -> String {
+    format!("terminal:{}", t.id)
 }
 
 /// Shells put their own path or the current folder in the title: the last part says enough.
@@ -729,6 +748,67 @@ mod tests {
         let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
         let t = Terminal::spawn_program(OsStr::new(program), &[], dir, 80, 24, ide.wake_handle());
         ide.add_terminal(t.unwrap());
+    }
+
+    #[test]
+    fn a_terminals_tab_is_as_wide_as_its_name() {
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        for _ in 0..2 {
+            start(&mut f.ide, f.dir.path());
+        }
+        let mut rt = crate::testing::window(f.ide);
+        rt.frame(0.3);
+        let id = format!("t-terminal:{}", rt.state.terminals[0].id);
+        let all = rt.elements();
+        let tab = all.iter().find(|e| e.key.as_deref() == Some(&id)).unwrap();
+        assert!(tab.rect[2] < 150.0, "{:?}", tab.rect);
+        // The one in front is in sight, however many there are.
+        for _ in 0..8 {
+            rt.update(|s, tx| {
+                start(s, f.dir.path());
+                s.run_effects(tx);
+            });
+            rt.frame(0.3);
+        }
+        rt.frame(0.5);
+        let last = format!("t-terminal:{}", rt.state.terminals[9].id);
+        let all = rt.elements();
+        let rect = |key: &str| {
+            all.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let (tab, strip) = (rect(&last), rect("terminal/tabs"));
+        assert!(
+            tab[0] + tab[2] <= strip[0] + strip[2] + 1.0,
+            "{tab:?} {strip:?}"
+        );
+    }
+
+    #[test]
+    fn closing_the_panel_leaves_the_keyboard_unless_it_is_in_it() {
+        use crate::testing::{click, place, window};
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        start(&mut f.ide, f.dir.path());
+        f.ide.effects.clear();
+        let mut rt = window(f.ide);
+        for (from, to) in [
+            ("agent/input", "agent/input"),
+            ("explorer/tree", "explorer/tree"),
+            ("editor/code", "editor/code"),
+            (VIEW, "editor/code"),
+        ] {
+            rt.update(|s, _| s.panel_open = true);
+            rt.frame(0.3);
+            rt.update(|_, tx| tx.focus(from, false));
+            rt.frame(0.3);
+            click(&mut rt, "panel/close");
+            assert!(!rt.state.panel_open);
+            place(&mut rt);
+            rt.update(|_, tx| assert!(tx.focus_within(to), "{from}"));
+        }
     }
 
     #[test]

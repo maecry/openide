@@ -262,7 +262,13 @@ fn breadcrumbs(s: &Ide, doc: &Doc, k: &Kit) -> El {
         .center_y()
         .children(above)
         .child(mark)
-        .child(text(name).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text(name)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate_head()
+                .shrink(),
+        )
 }
 
 fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
@@ -418,5 +424,27 @@ mod tests {
         assert_eq!(shown(&mut rt, 1), "a.txt");
         assert_eq!(shown(&mut rt, 2), "out.txt");
         assert_eq!(shown(&mut rt, 3), "Untitled-1");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_in_the_breadcrumbs() {
+        let path = "src/a_very_long_name_that_has_no_room_beside_both_of_the_side_panels.rs";
+        let mut f = Fixture::new(&[path]);
+        f.open(path);
+        let env = rune::Env::new(true, 1.0);
+        let mut rt = Runtime::new(f.ide, crate::app::view, (800.0, 500.0), env);
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let all = below(&rt, "editor/breadcrumbs");
+        let bar = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("editor/breadcrumbs"));
+        let end = |r: [f32; 4]| r[0] + r[2];
+        let room = end(bar.unwrap().rect);
+        for e in all.iter().filter(|e| e.text.is_some()) {
+            assert!(end(e.rect) <= room, "{:?} {:?} {room}", e.text, e.rect);
+            // Room for the ellipsis at least.
+            assert!(e.rect[2] > 5.0, "{:?} {:?}", e.text, e.rect);
+        }
     }
 }
