@@ -60,7 +60,8 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
         let items = count(job.to.len(), "item");
         bar = bar.child(item("copying", format!("Copying {items}"), k));
     }
-    if let Some(doc) = s.active_doc() {
+    // Not of one that a change of Source Control covers.
+    if let Some(doc) = s.active_doc().filter(|_| s.scm.shown.is_none()) {
         let (line, column) = place(&doc.text);
         let go = "workbench.action.gotoLine";
         let at = Button::new(format!("Ln {line}, Col {column}"))

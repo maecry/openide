@@ -1470,6 +1470,22 @@ mod tests {
     }
 
     #[test]
+    fn a_covered_document_is_neither_told_to_the_agent_nor_described() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "changed\n");
+        f.ide.open_file(&f.dir.path().join("a.txt"));
+        f.show(&["changed:a.txt"]);
+        assert_eq!(f.ide.agent_context(), "Open file: a.txt\n\n");
+        f.open("changed:a.txt");
+        assert_eq!(f.ide.agent_context(), "");
+        let mut rt = window(f.ide);
+        assert!(rt.find("status/place").is_none() && rt.find("status/language").is_none());
+        rt.update(|s, _| s.close_change());
+        rt.frame(0.3);
+        assert!(rt.find("status/place").is_some());
+    }
+
+    #[test]
     fn a_worker_that_is_gone_is_said_and_replaced() {
         let Some(mut f) = fixture() else { return };
         f.write("a.txt", "changed\n");

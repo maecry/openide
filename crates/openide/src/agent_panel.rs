@@ -690,7 +690,8 @@ impl Ide {
 
     /// What the model is told before the message: the open file, and the selection if ticked.
     pub fn agent_context(&self) -> String {
-        let Some(doc) = self.active_doc() else {
+        // Nor of one that a change of Source Control covers: the user looks at something else.
+        let Some(doc) = self.active_doc().filter(|_| self.scm.shown.is_none()) else {
             return String::new();
         };
         // Where a file outside the folder is, is none of the agent's business.
