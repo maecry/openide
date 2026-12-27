@@ -650,7 +650,13 @@ impl KeyedLlm {
                     .ok();
             });
             self.jobs.send(job).ok();
-            let key = key.recv().unwrap_or(Ok(None))?;
+            // Without an answer nobody knows whether there is a key.
+            let none = |_| {
+                Err(LlmError::Other(
+                    "Could not ask for the key. Nothing sent.".into(),
+                ))
+            };
+            let key = key.recv().unwrap_or_else(none)?;
             Ok(HttpLlm::new(clean_base_url(&self.provider.base_url), key))
         });
         http.as_ref().map_err(LlmError::clone)
@@ -2095,6 +2101,13 @@ mod tests {
         run(&mut ide, "openide.provider.confirmAdd");
         drain_keys(&mut ide);
         assert!(ide.notice.unwrap().contains("Could not read the saved key"));
+    }
+
+    #[test]
+    fn a_client_without_the_key_thread_sends_nothing() {
+        // The receiver is gone.
+        let llm = KeyedLlm::new(provider("no thread", "https://a/v1", &[]), channel().0);
+        assert!(matches!(llm.http(), Err(LlmError::Other(why)) if why.ends_with("Nothing sent.")));
     }
 
     #[test]
