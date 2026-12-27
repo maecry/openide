@@ -16,7 +16,6 @@ use serde_json::Value;
 
 use crate::agent_panel::visible;
 use crate::app::Wake;
-use crate::lsp::uri::encode;
 
 /// Of one message, in bytes.
 // shortcut: 64 MB of small values (`[0,0,..]`) take about 1.1 GB once parsed; read into types, or
@@ -395,7 +394,9 @@ fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
                     }
                 }
                 let mut held = lock(&unread.bytes);
-                while *held > MAX_UNREAD_BYTES {
+                // With the message that comes next, but one alone always may.
+                let next = frames.length.unwrap_or(0);
+                while *held > 0 && *held + next > MAX_UNREAD_BYTES {
                     let less = unread.less.wait(held);
                     held = less.unwrap_or_else(PoisonError::into_inner);
                 }
@@ -485,20 +486,24 @@ pub fn filter_stderr(text: &str) -> String {
 }
 
 /// The folder with either kind of separator, also doubled as in a text in quotes, as a URI spells
-/// it, and with a drive as MSYS writes it (`/c/Users`).
+/// it, also with the separators encoded, and with a drive as MSYS writes it (`/c/Users`).
 fn home_pattern(home: &Path) -> Option<Regex> {
     let home = home.to_str()?.trim_end_matches(['/', '\\']);
     let parts = home.split(['/', '\\']).map(|part| {
         if let Some(drive) = part.strip_suffix(':') {
-            return format!("(?:{drive}(?::|%3a)|/{drive})");
+            return format!("(?:{drive}(?::|%3a)|(?:/|%2f){drive})");
         }
-        let mut uri = String::new();
-        encode(part, &mut uri);
-        format!("(?:{}|{})", regex::escape(part), regex::escape(&uri))
+        // Servers differ in which characters they encode.
+        let either = |c: char| {
+            let c = c.to_string();
+            let uri: String = c.bytes().map(|b| format!("%{b:02X}")).collect();
+            format!("(?:{}|{uri})", regex::escape(&c))
+        };
+        part.chars().map(either).collect()
     });
     let parts: Vec<_> = parts.collect();
     let case = if cfg!(windows) { "(?i)" } else { "" };
-    let pattern = format!("{case}{}", parts.join(r"[/\\]+"));
+    let pattern = format!("{case}{}", parts.join(r"(?:[/\\]|%2[Ff]|%5[Cc])+"));
     (parts.len() > 1).then(|| Regex::new(&pattern).ok())?
 }
 
@@ -717,7 +722,14 @@ mod tests {
         }
         // As a URI spells it.
         let pattern = home_pattern(Path::new("/home/Jörg X")).unwrap();
-        for form in ["/home/Jörg X", "/home/J%C3%B6rg%20X"] {
+        for form in [
+            "/home/Jörg X",
+            "/home/J%C3%B6rg%20X",
+            "/home/J%C3%B6rg X",
+            "/hom%65/Jörg%20X",
+            "%2Fhome%2FJ%C3%B6rg%20X",
+            "%2fhome%5CJ%C3%B6rg%20X",
+        ] {
             assert_eq!(hide(&pattern, form), "~");
         }
     }
@@ -769,6 +781,10 @@ mod tests {
             ("at C:/Users/a in", Some("at ~ in")),
             ("/c/Users/a/x", Some("~/x")),
             ("file:///c%3A/Users/a%2Fx", Some("file:///~%2Fx")),
+            (r"c%3A%5CUsers%5Ca%5Cx", Some("~%5Cx")),
+            ("%2Fc%3a%2fUsers%2Fa%2Fx", Some("%2F~%2Fx")),
+            ("%2Fc%2FUsers%2Fa", Some("~")),
+            ("c%3A%5CUsers%5Calice", None),
             (r"C:\Users\alice C:\Users\a", Some(r"C:\Users\alice ~")),
         ] {
             assert_eq!(hide(&pattern, text), shown.unwrap_or(text));
@@ -827,12 +843,13 @@ mod tests {
             let conn = Conn::over(large, std::io::sink(), Arc::new(|| ()));
             let limit = Duration::from_secs(60);
             let start = Instant::now();
-            while read.load(Ordering::Relaxed) < 80 * MB {
+            while read.load(Ordering::Relaxed) < 40 * MB {
                 assert!(start.elapsed() < limit);
                 thread::sleep(TURN);
             }
             thread::sleep(Duration::from_millis(500));
-            assert!(read.load(Ordering::Relaxed) < 81 * MB);
+            // The second would be too much beside the first.
+            assert!(read.load(Ordering::Relaxed) < 41 * MB);
             if pumped {
                 for _ in 0..3 {
                     let got = conn.incoming.recv_timeout(limit);

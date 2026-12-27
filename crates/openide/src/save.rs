@@ -326,6 +326,65 @@ mod tests {
         }
     }
 
+    /// `a.txt` is open, and saving it broke off. A file with two names is written in place, and
+    /// another program's lock stops that after the old text went.
+    #[cfg(windows)]
+    fn damaged(follow: bool) -> Fixture {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.path("a.txt");
+        fs::hard_link(&path, f.path("b.txt")).unwrap();
+        if follow {
+            f.ide.follow.forced = Some(true);
+            sync(&mut f.ide, false);
+        }
+        f.open("a.txt");
+        let other = fs::File::open(&path).unwrap();
+        other.lock().unwrap();
+        f.run(SAVE);
+        f
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_text_is_the_same_as_that_of_a_damaged_file() {
+        let mut f = damaged(false);
+        f.ide.docs[0].text.replace_text_recorded(String::new());
+        assert!(f.ide.docs[0].dirty());
+        f.run(SAVE);
+        f.answer("openide.save.overwrite");
+        assert!(!f.ide.docs[0].dirty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn follow_mode_knows_the_text_from_before_the_damage() {
+        let mut f = damaged(true);
+        let path = f.ide.docs[0].path.clone();
+        until(&mut f.ide, false, |s| {
+            let mut all = s.follow.session().iter();
+            all.any(|c| c.path == path && c.before == "text\n" && c.after.is_empty())
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_text_whose_file_was_damaged_is_kept_and_asked_about() {
+        let mut f = damaged(false);
+        let path = f.path("a.txt");
+        let said = f.ide.notice.clone().unwrap();
+        assert!(said.contains("may be damaged now"), "{said}");
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        // As after any news of a change on the disk.
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[0].text.text, "text\n");
+        assert!(f.ide.docs[0].dirty());
+        f.run(SAVE);
+        assert!(f.asks());
+        f.answer("openide.save.overwrite");
+        assert_eq!(fs::read(&path).unwrap(), b"text\n");
+        assert!(!f.ide.docs[0].dirty());
+    }
+
     #[test]
     fn save_all_on_quit_tidies() {
         let mut f = tidying(b"a ");

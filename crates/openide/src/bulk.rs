@@ -963,7 +963,14 @@ impl Ide {
                     job.tally.skipped += file.skipped;
                     job.tally.written.push((file.path, file.hash));
                 }
-                Ok((path, Err(why))) => job.tally.left(visible(&self.tab_id(&path)), why),
+                Ok((path, Err(why))) => {
+                    let doc = self.docs.iter_mut().find(|d| same_file(&d.path, &path));
+                    if let (Left::Damaged(_), Some(doc)) = (&why, doc) {
+                        // Else what is left of the file would be read in place of its text.
+                        doc.damaged = true;
+                    }
+                    job.tally.left(visible(&self.tab_id(&path)), why);
+                }
                 Err(TryRecvError::Empty) => {
                     self.bulk.job = Some(job);
                     return false;
@@ -1098,6 +1105,36 @@ mod tests {
             panic!("no question")
         };
         &c.message
+    }
+
+    /// Another program has the file open so that no other may take its place, and a lock on it: the
+    /// writing in place then breaks off after the old text went.
+    #[cfg(windows)]
+    #[test]
+    fn a_text_whose_file_a_replace_damaged_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut f = fixture(&[("a.txt", b"needle\n"), ("b.txt", b"needle\n")]);
+        f.open("a.txt");
+        search(&mut f, "needle", "pin");
+        // Reading and writing are shared, deleting is not.
+        let mut shared = File::options();
+        shared.read(true).share_mode(3);
+        let other = shared.open(f.path("a.txt")).unwrap();
+        other.lock_shared().unwrap();
+        replace_all(&mut f);
+        drop(other);
+        assert!(notice(&f).contains("1 file may be damaged now: a.txt"));
+        assert_eq!(
+            (bytes(&f, "a.txt"), bytes(&f, "b.txt")),
+            (vec![], b"pin\n".to_vec())
+        );
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[0].text.text, "needle\n");
+        assert!(f.ide.docs[0].dirty());
+        f.run("workbench.action.files.save");
+        f.answer("openide.save.overwrite");
+        assert_eq!(bytes(&f, "a.txt"), b"needle\n");
+        assert!(!f.ide.docs[0].dirty());
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub fn is_temp(name: &OsStr) -> bool {
 #[derive(Clone)]
 pub struct Workspace {
     root: PathBuf,
+    /// See `keep_from_agent`.
+    kept: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -25,7 +27,24 @@ impl Workspace {
         if !root.is_dir() {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
-        Ok(Workspace { root })
+        let kept = Vec::new();
+        Ok(Workspace { root, kept })
+    }
+
+    /// The agent's tools never write these files, whatever the user allows: the app's own settings,
+    /// which say where keys go and which programs start. They need not lie in the folder or exist.
+    pub fn keep_from_agent(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        self.kept.extend(files);
+    }
+
+    /// Whether `full`, from `confine`, is one of those files or would be below it.
+    // shortcut: goes by the path, so a hard link to one, or the same file through a network share of
+    // this computer, is not seen; compare volume and file index once std has them
+    // (`windows_by_handle`).
+    pub(crate) fn is_kept(&self, full: &Path) -> bool {
+        // Looked up each time: a link or a folder on the way may be new.
+        let full = folded(full);
+        self.kept.iter().any(|f| full.starts_with(folded(&real(f))))
     }
 
     pub fn root(&self) -> &Path {
@@ -116,6 +135,21 @@ fn is_device(name: &str) -> bool {
         || ["COM", "LPT"]
             .iter()
             .any(|p| stem.strip_prefix(p).is_some_and(port))
+}
+
+/// The real path, also of a file that is not there (yet).
+fn real(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let there = |above: &Path| Some(canonical(above).ok()?.join(path.strip_prefix(above).ok()?));
+    path.ancestors().find_map(there).unwrap_or(path.clone())
+}
+
+/// The same for all names of one file.
+fn folded(path: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => path.to_string_lossy().to_lowercase().into(),
+        false => path.to_owned(),
+    }
 }
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {

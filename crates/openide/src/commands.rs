@@ -651,6 +651,10 @@ impl Commands {
         add("openide.provider.add", "Add Model Provider", Ide::start_add);
         add("openide.provider.confirmAdd", "", Ide::confirm_add);
         add("openide.provider.cancelAdd", "", Ide::cancel_add);
+        add("openide.provider.askRemove", "", |s| {
+            s.settings.removing = true
+        });
+        add("openide.provider.keep", "", |s| s.settings.removing = false);
         add("openide.provider.remove", "", Ide::remove_provider);
         add("openide.provider.saveKey", "", Ide::save_key);
         add("openide.provider.confirmServer", "", Ide::confirm_server);

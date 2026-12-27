@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use rune::{Caret, TextEdit};
 
-use crate::bulk::{SYSTEM, stamp_in, write_doc};
+use crate::bulk::{SYSTEM, damage, stamp_in, write_doc};
 use crate::search::Stamp;
 
 /// Larger files are not opened for editing.
@@ -39,6 +39,8 @@ pub struct Doc {
     pub text: TextEdit,
     /// What the file holds, with `\n` line endings.
     pub saved: String,
+    /// Writing the file broke off, so it may hold less than `saved`: the text counts as unsaved.
+    pub damaged: bool,
     pub eol: Eol,
     pub disk_mtime: Option<SystemTime>,
     pub disk_len: u64,
@@ -60,6 +62,7 @@ impl Doc {
             untitled: true,
             text: TextEdit::default(),
             saved: String::new(),
+            damaged: false,
             eol: Eol::Lf,
             disk_mtime: None,
             disk_len: 0,
@@ -91,6 +94,7 @@ impl Doc {
             untitled: false,
             text,
             saved,
+            damaged: false,
             eol,
             disk_mtime: meta.modified().ok(),
             disk_len: meta.len(),
@@ -102,7 +106,7 @@ impl Doc {
     }
 
     pub fn dirty(&self) -> bool {
-        self.text.text != self.saved
+        self.damaged || self.text.text != self.saved
     }
 
     /// Whether the next file that is only looked at may take this one's tab. Never with an edit in
@@ -149,8 +153,9 @@ impl Doc {
         self.put(path, None, tidied)
     }
 
-    /// On an error nothing of the document changed. Makes the file's folder again if it is gone, so
-    /// that unsaved text always has a place.
+    /// On an error nothing of the document changed, but it counts as unsaved if its file was damaged:
+    /// else what is left of that would be read in its place, and the next save not ask. Makes the
+    /// file's folder again if it is gone, so that unsaved text always has a place.
     fn put(
         &mut self,
         path: PathBuf,
@@ -167,7 +172,10 @@ impl Doc {
             denormalise(text, self.eol).as_bytes(),
             stamp,
             &mut self.kept,
-        )?;
+        )
+        .inspect_err(|e| {
+            self.damaged |= damage(e).is_some() && path == self.path;
+        })?;
         let meta = fs::metadata(&path)?;
         if let Some((text, carets)) = tidied {
             self.text.replace_text_recorded(text);
@@ -178,6 +186,7 @@ impl Doc {
         self.path = path;
         self.untitled = false;
         self.saved = self.text.text.clone();
+        self.damaged = false;
         self.disk_mtime = meta.modified().ok();
         self.disk_len = meta.len();
         self.edited = None;

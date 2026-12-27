@@ -239,12 +239,17 @@ impl Config {
         self.editor != old
     }
 
+    /// Where `save` first writes what then becomes `path`.
+    pub fn temp(path: &Path) -> PathBuf {
+        path.with_extension("json.tmp")
+    }
+
     /// Writes pretty JSON to a temp file, then renames it over `path`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = Config::temp(path);
         let mut file = fs::File::create(&tmp)?;
         let json = if self.editor_kept.is_empty() {
             serde_json::to_vec_pretty(self)?

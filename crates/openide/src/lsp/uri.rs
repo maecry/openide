@@ -38,7 +38,7 @@ pub fn uri_of(path: &Path) -> Option<Uri> {
     uri.parse().ok()
 }
 
-pub(super) fn encode(part: &str, uri: &mut String) {
+fn encode(part: &str, uri: &mut String) {
     for b in part.bytes() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
@@ -65,8 +65,8 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// The absolute path a `file` URI names. A server chose it: `None` for one with `..`, which would
-/// only look as if it were inside the folder, for the names of devices, and for a name that Windows
-/// reads as another file's.
+/// only look as if it were inside the folder, for the names of devices, also those of another
+/// computer, and for a name that Windows reads as another file's.
 pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     let (scheme, rest) = uri.as_str().split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -92,7 +92,14 @@ pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     }
     let path = PathBuf::from(path);
     let plain = path.components().all(|c| match c {
-        Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(_) => true,
+            Prefix::UNC(_, share) => {
+                let pipes = ["pipe", "mailslot", "ipc$"];
+                valid_name(share) && !pipes.iter().any(|p| share.eq_ignore_ascii_case(p))
+            }
+            _ => false,
+        },
         Component::Normal(name) => valid_name(name),
         c => c != Component::ParentDir,
     });
@@ -116,6 +123,7 @@ mod tests {
                 "file:///G:/New%20folder/%C3%BC%23.rs",
             ),
             (r"\\server\share\a", "file://server/share/a"),
+            (r"\\server\pipes\a", "file://server/pipes/a"),
             (r"G:\", "file:///G:/"),
         ] {
             assert_eq!(uri_of(Path::new(p)).unwrap().as_str(), uri);
@@ -139,6 +147,12 @@ mod tests {
             "file:///a.rs",
             "file:///%C3%BC:/a.rs",
             "file://./pipe/x",
+            "file://server/pipe/x",
+            "file://server/PIPE/x",
+            "file://127.0.0.1/%70ipe/x",
+            "file://server/pipe./x",
+            "file://server/mailslot/x",
+            "file://server/IPC$/x",
             "file://%3F/G:/a.rs",
             "file:///G:/work/NUL",
             "file:///G:/a.rs::$DATA",

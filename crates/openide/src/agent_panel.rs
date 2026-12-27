@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use openide_agent::agent::{Agent, Approval, Decision, Event, Host};
+use openide_agent::config::Config;
 use openide_agent::llm::{Llm, LlmError, Role};
 use openide_agent::tools::Edit;
 use openide_agent::workspace::Workspace;
@@ -667,7 +668,11 @@ impl Ide {
             return false;
         };
         let ws = match Workspace::new(folder) {
-            Ok(ws) => ws,
+            Ok(mut ws) => {
+                let tmp = Config::temp(&self.cfg_path);
+                ws.keep_from_agent([self.cfg_path.clone(), tmp, self.keys_path()]);
+                ws
+            }
             Err(e) => {
                 self.notice = Some(format!("Could not open {}: {e}", folder.display()));
                 return false;
@@ -1941,6 +1946,43 @@ mod tests {
             !output.contains(&value(a)) && !output.contains(&value(b)),
             "{output}"
         );
+    }
+
+    /// Which programs start and where keys go is in there.
+    #[test]
+    fn the_agent_cannot_write_the_settings_of_an_app_kept_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["config.json", "config.json.tmp", "keybindings.json"] {
+            let arguments = serde_json::json!({ "path": file, "content": "[]" }).to_string();
+            let write = serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{
+                "index": 0, "id": "c",
+                "function": { "name": "write_file", "arguments": arguments },
+            }] } }] });
+            let end = serde_json::json!({ "choices": [{ "delta": { "content": "ok" } }] });
+            let mut ide = Ide::new(dir.path().join("config.json"));
+            ide.open_folder(dir.path().to_owned());
+            ide.cfg.providers = vec![Provider {
+                name: "own settings".into(),
+                base_url: serve(vec![write.to_string(), end.to_string()]),
+                key_env: None,
+                models: vec!["m".into()],
+            }];
+            ide.cfg.active = Some(ActiveModel {
+                provider: "own settings".into(),
+                model: "m".into(),
+            });
+            assert!(ide.run_agent(Some("go".into())));
+            until(|| {
+                poll(&mut ide);
+                assert!(!ide.agent.asking(), "{file}");
+                !ide.agent.running
+            });
+            let said = ide.agent.items.iter().any(|item| {
+                matches!(item, Item::Tool { output: Some(o), .. } if o.contains("own settings"))
+            });
+            assert!(said, "{file}");
+        }
+        assert!(!dir.path().join("keybindings.json").exists());
     }
 
     #[test]
