@@ -1755,7 +1755,9 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
                 tx.live_only();
                 s.forget_jump();
             })
-            .child(el().key("window/top").w_full().h(0.0))
+            // `screen_box` changes nothing here but has Rune look at each element before it draws one
+            // again as it was: its shortcut over them fails with two lists. See AGENTS.md.
+            .child(el().key("window/top").w_full().h(0.0).screen_box(true))
             .child(menus)
             .child(middle)
             .child(status_view(s, status, k)),

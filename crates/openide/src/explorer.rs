@@ -750,7 +750,8 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
     .build(s, k)
     .grow(1.0);
     // There also while the section is closed, for its place: see `app::view`.
-    let files = col().w_full();
+    // The key: without the title above it Rune would take it for another element.
+    let files = col().key("explorer/files").w_full();
     let files = if s.files_closed {
         files
             .child(tree.min_h(100.0))
@@ -959,6 +960,33 @@ mod tests {
         click(&mut rt, "explorer/section-trigger");
         rt.frame(0.3);
         rt.update(|_, tx| assert!(tx.focus_within("agent/input")));
+    }
+
+    /// Its elements are the same ones behind another view. As new ones they came after that view's
+    /// list in Rune's tables, and a debug build then stopped with `clean span own mismatch`.
+    #[test]
+    fn the_tree_keeps_its_place_behind_the_search_results() {
+        use crate::testing::{poll_until, rest, window};
+        let files: Vec<_> = (0..200).map(|i| format!("f{i:03}.txt")).collect();
+        let names: Vec<_> = files.iter().map(String::as_str).collect();
+        let f = Fixture::new(&names);
+        let mut rt = window(f.ide);
+        rt.update(|_, tx| tx.scroll_into_view_in("explorer/tree", "f150.txt"));
+        rt.frame(0.5);
+        let at = rt.find("f150.txt").unwrap();
+        rt.update(|s, _| s.show_side(Side::Search));
+        rt.frame(0.3);
+        rt.update(|s, _| {
+            s.search.query = rune::TextEdit::new("text");
+            s.run_search();
+            poll_until(s, |s| !s.search.running());
+        });
+        rest(&mut rt);
+        assert!(rt.find("search/tree").is_some());
+        rt.update(|s, _| s.show_side(Side::Explorer));
+        rt.frame(0.5);
+        let now = rt.find("f150.txt").unwrap();
+        assert!((now.1 - at.1).abs() < 1.0, "{now:?} {at:?}");
     }
 
     /// The opened folder is above the user's home and its rules are a link: a subfolder on its own
