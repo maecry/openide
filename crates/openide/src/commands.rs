@@ -201,6 +201,7 @@ impl Commands {
         add("git.stageAll", "Stage All Changes", Ide::stage_all);
         add("git.unstageAll", "Unstage All Changes", Ide::unstage_all);
         add("git.commit", "Commit", Ide::commit);
+        add("git.checkout", "Switch Branch", Ide::pick_branch);
         add(
             "workbench.action.toggleAuxiliaryBar",
             "Toggle Agent Panel",

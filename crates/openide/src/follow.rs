@@ -457,7 +457,7 @@ pub enum Kind {
 }
 
 /// The lines of `after`, from 0, that differ from `before`.
-fn marks(before: &str, after: &str) -> Vec<(Range<usize>, Kind)> {
+pub(crate) fn marks(before: &str, after: &str) -> Vec<(Range<usize>, Kind)> {
     let mut found: Vec<(Range<usize>, Kind)> = Vec::new();
     for hunk in FileDiff::from_texts("", before, after).hunks {
         // The lines of `after` before this one, and since the last unchanged one.
@@ -1379,32 +1379,37 @@ pub fn diff_view(s: &Ide, path: &Path, k: &Kit) -> Option<El> {
     Some(cover)
 }
 
-/// The bars beside the changed lines, and an invisible mark on the first line to scroll to.
-pub fn editor_marks(s: &Ide, doc: &Doc, k: &Kit) -> (Vec<GutterLineFill>, Option<TextHighlight>) {
+/// The bars for `marks`, which are about exactly this text.
+pub(crate) fn bars(marks: &[(Range<usize>, Kind)], text: &str, k: &Kit) -> Vec<GutterLineFill> {
+    let last = text.matches('\n').count();
+    let bar = |(lines, kind): &(Range<usize>, Kind)| {
+        let color = match kind {
+            Kind::Added => k.role_color(TextRole::Added),
+            Kind::Changed => k.c.info.icon,
+            Kind::Removed => k.role_color(TextRole::Removed),
+        };
+        GutterLineFill::new(lines.start.min(last), (lines.end - 1).min(last)).left_bar(3.0, color)
+    };
+    marks.iter().map(bar).collect()
+}
+
+/// The lines of the document that agents changed. None if its text is another by now.
+pub(crate) fn marks_of<'a>(s: &'a Ide, doc: &Doc) -> &'a [(Range<usize>, Kind)] {
     let marked = s.following.marked.as_ref();
-    let fits = marked.is_some_and(|c| c.path == doc.path && c.after == doc.text.text);
-    let last = doc.text.text.matches('\n').count();
-    let bars = s
-        .following
-        .marks
-        .iter()
-        .filter(|_| fits)
-        .map(|(lines, kind)| {
-            let color = match kind {
-                Kind::Added => k.role_color(TextRole::Added),
-                Kind::Changed => k.c.info.icon,
-                Kind::Removed => k.role_color(TextRole::Removed),
-            };
-            GutterLineFill::new(lines.start.min(last), (lines.end - 1).min(last))
-                .left_bar(3.0, color)
-        });
-    let first = s.following.stage_for(&doc.path).map(|stage| {
+    match marked.is_some_and(|c| c.path == doc.path && c.after == doc.text.text) {
+        true => &s.following.marks,
+        false => &[],
+    }
+}
+
+/// An invisible mark on the first line that changed, to scroll to.
+pub fn first_line(s: &Ide, doc: &Doc, k: &Kit) -> Option<TextHighlight> {
+    s.following.stage_for(&doc.path).map(|stage| {
         let mut lines = doc.text.text.split_inclusive('\n');
         let start = lines.by_ref().take(stage.line).map(str::len).sum();
         let len = lines.next().map_or(0, str::len);
         k.find_highlight(start..start + len, false).key(FIRST_LINE)
-    });
-    (bars.collect(), first)
+    })
 }
 
 /// Follow mode's part of the status bar.

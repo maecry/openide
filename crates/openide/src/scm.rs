@@ -2,27 +2,30 @@
 //!
 //! `Job::Status` can run programs that the folder's own git settings name, see `git.rs`. So nothing
 //! sends one before `used` is set, which only `Ide::show_scm` does: the user opened the view. The jobs
-//! that change something need a row or a staged file, so they come after that too.
+//! that change something need a row or a staged file, so they come after that too. But
+//! `Job::Switch`, which the user can also ask for from the status bar.
 
 use std::fs;
 use std::io::Read;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use openide_agent::workspace::Workspace;
 use rune::TextEdit;
-use rune_kit::TreeModel;
 use rune_kit::diff::{DiffState, FileDiff, PreparedDiff};
+use rune_kit::{GutterLineFill, Kit, TreeModel};
 
 use crate::agent_panel::{split_hint, visible, visible_texts, was_split};
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, Wake};
 use crate::bulk::{count, list, stamp_in};
 use crate::doc::{Doc, normalise};
-use crate::explorer::{deletable, entry};
+use crate::explorer::{self, deletable, entry};
+use crate::follow::{self, Kind};
 use crate::git::{self, Entry, GitError, Repo, State, Status, leads_out};
 use crate::save::same_file;
 use crate::search::Stamp;
@@ -36,11 +39,21 @@ pub const CHANGES: &str = "changes";
 pub enum Job {
     Head,
     Status,
-    Diff { path: String, staged: bool },
+    Diff {
+        path: String,
+        staged: bool,
+    },
     Stage(Vec<String>),
     Unstage(Vec<String>),
     Discard(Vec<Asked>),
     Commit(String),
+    Branches,
+    Switch(String),
+    /// Compares the text in the editor with the last commit.
+    Lines {
+        path: PathBuf,
+        text: String,
+    },
 }
 
 /// A file as it was when the user was asked whether to discard its changes.
@@ -64,6 +77,8 @@ enum Done {
         staged: bool,
         got: Compared,
     },
+    Branches(Result<Vec<String>, GitError>),
+    Lines(Vec<Mark>),
     /// A job that changes something.
     Changed {
         job: Job,
@@ -81,6 +96,27 @@ struct Rest {
 
 /// Files and why each was passed over.
 type Left = Vec<(String, &'static str)>;
+
+/// Lines of the text in the editor, from 0, and what happened to them.
+type Mark = (Range<usize>, Kind);
+
+/// After an edit the text waits this long before it is compared.
+const PAUSE: Duration = Duration::from_millis(300);
+
+/// What the bars beside the lines are made of.
+#[derive(Default)]
+struct Bars {
+    /// The document and its text that were compared last. `marks` are about exactly these.
+    // shortcut: the bars go while the user types, until the next answer; shift them with the edits
+    // if missed.
+    path: PathBuf,
+    text: String,
+    marks: Vec<Mark>,
+    /// The last commit may be another one since.
+    stale: bool,
+    /// An answer is to come. Until then no other text is sent, so no more than one is in the queue.
+    waits: bool,
+}
 
 const CHANGED: &str = "Changed since the question";
 const INNER: &str = "A repository inside this one is staged in the terminal";
@@ -137,8 +173,11 @@ pub struct Shown {
 pub struct Scm {
     pub status: Status,
     pub error: Option<String>,
-    #[allow(dead_code)] // Task 15 uses it
+    /// The branch or the short commit that is checked out.
     pub head: Option<String>,
+    /// For the list of branches, or why there are none. `None` until git has said.
+    pub branches: Option<Result<Vec<String>, String>>,
+    bars: Bars,
     pub tree: TreeModel<Row>,
     /// The user opened the view in this folder. Before that `git status` must not run.
     pub used: bool,
@@ -165,6 +204,8 @@ impl Default for Scm {
             status: Status::default(),
             error: None,
             head: None,
+            branches: None,
+            bars: Bars::default(),
             tree: rows(&Status::default(), None),
             used: false,
             seen: false,
@@ -253,6 +294,9 @@ impl Scm {
         self.worker = None;
         self.waits = Arc::default();
         (self.busy, self.began) = (None, None);
+        // The same text is not sent again: it may be what ended the worker.
+        self.bars.waits = false;
+        self.branches.get_or_insert(Err(error.into()));
         self.seen = true;
         self.error = Some(error.into());
         if let Some(shown) = &mut self.shown {
@@ -279,6 +323,10 @@ fn work(jobs: Receiver<(Job, Repo)>, done: Sender<Done>, waits: Arc<Waits>, wake
                 let entry = entry_of(&entries, &path, staged);
                 let got = compare(&repo, &path, staged, entry).unwrap_or_else(|e| (Some(e), None));
                 Done::Diff { path, staged, got }
+            }
+            Job::Branches => Done::Branches(git::branches(&repo)),
+            Job::Lines { path, text } => {
+                Done::Lines(changed_lines(&repo, &path, &text).unwrap_or_default())
             }
             job => {
                 let got = change(&repo, &job);
@@ -344,9 +392,18 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
             })?;
         }
         Job::Commit(message) => git::commit(repo, message)?,
-        Job::Head | Job::Status | Job::Diff { .. } => {}
+        Job::Switch(name) => git::switch(repo, name)?,
+        Job::Head | Job::Status | Job::Diff { .. } | Job::Branches | Job::Lines { .. } => {}
     }
     Ok(rest)
+}
+
+/// Where `text` differs from the file in the last commit. `None` if that has no such text.
+fn changed_lines(repo: &Repo, path: &Path, text: &str) -> Option<Vec<Mark>> {
+    let path = explorer::id_of(path.strip_prefix(&repo.root).ok()?);
+    let before = git::blob(repo, "HEAD", &path).ok()??;
+    // Of one with a NUL in it Rune makes no diff.
+    Some(follow::marks(&normalise(&before).0, text))
 }
 
 /// Only for a path that is `replaceable`: another may be a place on another computer.
@@ -415,6 +472,8 @@ fn said(e: GitError) -> String {
     }
 }
 
+const SWITCHED: &str =
+    "Switched, but the hook that ran after it (post-checkout) failed or took too long.";
 const TOO_LARGE: &str = "The file is larger than 512 kB, so its changes are not shown.";
 const BINARY: &str = "This is a binary file, so its changes are not shown.";
 
@@ -566,7 +625,20 @@ impl Ide {
             hit = true;
             let scm = &mut self.scm;
             match done {
-                Done::Head(head) => scm.head = head,
+                Done::Head(head) => {
+                    scm.head = head;
+                    scm.bars.stale = true;
+                }
+                Done::Branches(got) => {
+                    scm.branches = Some(got.map_err(said));
+                    if matches!(self.overlay, Overlay::Branches(_)) {
+                        self.fill_picker();
+                    }
+                }
+                Done::Lines(marks) => {
+                    scm.bars.marks = marks;
+                    scm.bars.waits = false;
+                }
                 Done::Status(got) => {
                     scm.seen = true;
                     let (status, error) = match got {
@@ -646,15 +718,27 @@ impl Ide {
                 }
                 "discard"
             }
+            Job::Switch(_) => {
+                if let Some(root) = &self.folder {
+                    self.follow.own(root);
+                }
+                self.stale_folders.extend(explorer::folders(&self.files));
+                self.list_files_again();
+                "switch"
+            }
             _ => "commit",
         };
         // A hook may have written too.
         self.reload_clean_docs();
-        self.refresh_status();
+        // The watcher does not see each `.git`.
+        self.refresh_scm();
         let mut rest = match got {
             Ok(rest) => rest,
             Err(GitError::HookStopped) => {
-                self.notice = Some(said(GitError::HookStopped));
+                self.notice = Some(match &job {
+                    Job::Switch(_) => SWITCHED.to_owned(),
+                    _ => said(GitError::HookStopped),
+                });
                 Rest::default()
             }
             Err(GitError::Timeout) => {
@@ -835,6 +919,66 @@ impl Ide {
         }
     }
 
+    /// Opens the list of branches, which git has yet to say.
+    pub fn pick_branch(&mut self) {
+        if self.folder.is_some() {
+            self.scm.branches = None;
+            self.show_picker(Overlay::Branches);
+            self.send_scm(Job::Branches);
+        }
+    }
+
+    /// `name` comes from the list. Unsaved documents stay as they are.
+    pub fn switch_branch(&mut self, name: &str) {
+        if !self.refuse_change() {
+            self.send_change("Switching", Job::Switch(name.to_owned()));
+        }
+    }
+
+    /// Has the document in front compared with the last commit, if that has yet to be done and its
+    /// text is not being typed in. When to call this again.
+    pub fn compare_lines(&mut self, now: Instant) -> Option<Instant> {
+        let doc = self.active_doc()?;
+        let (text, bars) = (&doc.text.text, &self.scm.bars);
+        let fits = text.len() <= git::BLOB.bytes && self.is_inside(&doc.path);
+        if !fits || bars.waits || self.scm.head.is_none() {
+            return None;
+        }
+        let same_doc = bars.path == doc.path;
+        let same = same_doc && bars.text == *text;
+        if same && !bars.stale {
+            return None;
+        }
+        let at = doc.edited.map(|at| at + PAUSE).filter(|at| *at > now);
+        if same_doc && at.is_some() {
+            return at;
+        }
+        let (path, text) = (doc.path.clone(), text.clone());
+        let bars = &mut self.scm.bars;
+        if !same {
+            bars.marks.clear();
+            (bars.path, bars.text) = (path.clone(), text.clone());
+        }
+        (bars.stale, bars.waits) = (false, true);
+        self.send_scm(Job::Lines { path, text });
+        None
+    }
+
+    /// What an agent changed, else what differs from the last commit. None if the answer is about
+    /// another text than the one there is.
+    fn marks_of(&self, doc: &Doc) -> &[Mark] {
+        let agents = follow::marks_of(self, doc);
+        if !agents.is_empty() {
+            return agents;
+        }
+        let bars = &self.scm.bars;
+        let fits = bars.path == doc.path && bars.text == doc.text.text;
+        match fits && self.scm.head.is_some() {
+            true => &bars.marks,
+            false => &[],
+        }
+    }
+
     /// The first of these files that has unsaved edits, as a notice.
     fn unsaved(&self, files: &[Asked]) -> Option<String> {
         let paths = self.disk_paths(files);
@@ -988,6 +1132,11 @@ impl Ide {
     }
 }
 
+/// The bars beside the changed lines.
+pub fn gutter(s: &Ide, doc: &Doc, k: &Kit) -> Vec<GutterLineFill> {
+    follow::bars(s.marks_of(doc), &doc.text.text, k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,7 +1146,6 @@ mod tests {
     use crate::testing::{self, click, git, place, poll_until, window};
     use openide_agent::config::Provider;
     use rune::{Key, KeyEvent, Mods};
-    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     struct Fix {
@@ -2301,6 +2449,390 @@ mod tests {
         git(&f.repo, &["checkout", "a.txt"]);
         poll_until(&mut rt.state, |s| ids(s).is_empty());
         assert!(rt.state.menu.is_none());
+    }
+
+    impl Fix {
+        fn open_a(&mut self) {
+            self.ide.open_file(&self.dir.path().join("a.txt"));
+            poll_until(&mut self.ide, |s| s.scm.head.is_some());
+        }
+
+        /// The document in front, as the editor changes it.
+        fn text(&mut self, change: impl Fn(&mut TextEdit)) {
+            let doc = &mut self.ide.docs[self.ide.active.unwrap()];
+            change(&mut doc.text);
+            doc.edited = Some(Instant::now());
+        }
+
+        /// The marks once nothing is left to compare.
+        fn marks(&mut self) -> Vec<Mark> {
+            let start = Instant::now();
+            loop {
+                poll(&mut self.ide);
+                let next = self.ide.tick(Instant::now()).1;
+                if next.is_none() && !self.ide.scm.bars.waits {
+                    let doc = self.ide.active_doc().unwrap();
+                    return self.ide.marks_of(doc).to_vec();
+                }
+                assert!(start.elapsed().as_secs() < 5, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// `other`, where `a.txt` has another text and `c.txt` is there too. `main` is checked out.
+        fn other_branch(&self) {
+            git(&self.repo, &["checkout", "-b", "other"]);
+            self.write("a.txt", "one\nother\n");
+            self.write("c.txt", "c\n");
+            git(&self.repo, &["add", "."]);
+            git(&self.repo, &["commit", "-m", "other"]);
+            git(&self.repo, &["checkout", "main"]);
+        }
+
+        /// Picks a branch from the list, as far as the state is concerned, and waits for the end.
+        fn switch(&mut self, to: &str) {
+            self.run("git.checkout");
+            poll_until(&mut self.ide, |s| s.scm.branches.is_some());
+            crate::quick_open::choose(&mut self.ide, to);
+            assert!(self.ide.writing() && self.ide.unfinished());
+            self.idle();
+        }
+    }
+
+    #[test]
+    fn bars_follow_typing() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "a\nb\n");
+        git(&f.repo, &["commit", "-am", "two"]);
+        f.open_a();
+        assert_eq!(f.marks(), []);
+        f.text(|t| {
+            t.set_caret(2);
+            t.insert("x\n");
+        });
+        // Not at once, but without another event.
+        let edited = f.ide.docs[0].edited.unwrap();
+        assert_eq!(f.ide.tick(edited), (false, Some(edited + PAUSE)));
+        assert!(!f.ide.scm.bars.waits);
+        assert_eq!(f.marks(), [(1..2, Kind::Added)]);
+        let bars = gutter(&f.ide, &f.ide.docs[0], &Kit::neutral(true));
+        assert_eq!(bars.len(), 1);
+        f.text(|t| {
+            t.undo();
+        });
+        assert_eq!(f.marks(), []);
+        f.text(|t| t.replace_text_recorded("B\nb\n"));
+        assert_eq!(f.marks(), [(0..1, Kind::Changed)]);
+        f.text(|t| t.replace_text_recorded("a\n"));
+        assert_eq!(f.marks(), [(1..2, Kind::Removed)]);
+        // Without the view, and so without its filters.
+        assert!(!f.ide.scm.used && !f.ide.scm.seen);
+
+        // A commit elsewhere, with this very text.
+        f.run("workbench.action.files.save");
+        assert_eq!(f.marks(), [(1..2, Kind::Removed)]);
+        git(&f.repo, &["commit", "-am", "three"]);
+        poll_until(&mut f.ide, |s| s.scm.bars.stale);
+        assert_eq!(f.marks(), []);
+    }
+
+    #[test]
+    fn an_old_answer_is_dropped() {
+        let Some(mut f) = fixture() else { return };
+        f.open_a();
+        assert_eq!(f.marks(), []);
+        f.text(|t| t.insert("x\n"));
+        let later = Instant::now() + PAUSE;
+        f.ide.tick(later);
+        assert!(f.ide.scm.bars.waits);
+        f.text(|t| t.insert("y\n"));
+        // The answer to come is the only one: no other text gets into the queue behind it.
+        f.ide.tick(later + PAUSE);
+        poll_until(&mut f.ide, |s| !s.scm.bars.waits);
+        assert_eq!(f.ide.scm.bars.marks, [(0..1, Kind::Added)]);
+        assert_eq!(f.ide.marks_of(&f.ide.docs[0]), []);
+        assert_eq!(f.marks(), [(0..2, Kind::Added)]);
+
+        // Nor does one count for another document.
+        f.text(|t| t.insert("z\n"));
+        f.ide.tick(later + 2 * PAUSE);
+        f.ide.open_file(&f.dir.path().join("b.txt"));
+        poll_until(&mut f.ide, |s| !s.scm.bars.waits);
+        assert_eq!(f.ide.scm.bars.marks.len(), 1);
+        assert_eq!(f.ide.marks_of(&f.ide.docs[1]), []);
+        assert_eq!(f.marks(), []);
+    }
+
+    #[test]
+    fn crlf_alone_gives_no_bars() {
+        let Some(mut f) = fixture() else { return };
+        git(&f.repo, &["config", "core.autocrlf", "true"]);
+        f.write("a.txt", "one\r\ntwo\r\n");
+        f.open_a();
+        assert_eq!(f.marks(), []);
+        assert_eq!(f.ide.scm.bars.path, f.ide.docs[0].path);
+        // And the other way round.
+        git(&f.repo, &["config", "core.autocrlf", "false"]);
+        git(&f.repo, &["commit", "-am", "two"]);
+        assert!(git(&f.repo, &["cat-file", "blob", "HEAD:a.txt"]).contains('\r'));
+        f.write("a.txt", "one\ntwo\nthree\n");
+        poll_until(&mut f.ide, |s| s.docs[0].text.text.contains("three"));
+        assert_eq!(f.marks(), [(2..3, Kind::Added)]);
+    }
+
+    #[test]
+    fn what_has_no_text_to_compare_with_gets_no_bars() {
+        let Some(mut f) = fixture() else { return };
+        f.write("odd", b"a\xff");
+        f.write("bin", b"a\0b");
+        f.write("big", "x\n".repeat(300_000));
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "two"]);
+        for name in ["odd", "bin", "big", "new"] {
+            f.write(name, "text\n");
+        }
+        f.open_a();
+        for name in ["odd", "bin", "big", "new"] {
+            f.ide.open_file(&f.dir.path().join(name));
+            assert_eq!(f.marks(), [], "{name}");
+            assert_eq!(f.ide.scm.bars.path, f.ide.active_doc().unwrap().path);
+        }
+        // These are not even asked about.
+        f.ide.open_file(&f.dir.path().join("a.txt"));
+        f.marks();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.txt"), "text\n").unwrap();
+        f.ide.open_file(&outside.path().join("a.txt"));
+        assert_eq!(f.marks(), []);
+        f.ide.new_untitled();
+        f.text(|t| t.insert("x"));
+        assert_eq!(f.marks(), []);
+        assert_eq!(f.ide.scm.bars.path, f.ide.docs[0].path);
+        f.ide.open_file(&f.dir.path().join("a.txt"));
+        f.text(|t| t.insert(&"x\n".repeat(300_000)));
+        assert_eq!(f.marks(), []);
+        assert_eq!(f.ide.scm.bars.text, "one\ntwo\n");
+    }
+
+    #[test]
+    fn the_bars_run_nothing_from_the_repository() {
+        let Some(mut f) = fixture() else { return };
+        poll_until(&mut f.ide, |s| s.scm.head.is_some());
+        let ran = spy(&f);
+        for (key, value) in [
+            ("filter.spy.smudge", "echo x > .git/ran; cat"),
+            ("diff.spy.textconv", "echo x > .git/ran; cat"),
+            ("diff.spy.command", "echo x > .git/ran; cat"),
+        ] {
+            git(&f.repo, &["config", key, value]);
+        }
+        f.write(".gitattributes", "a.txt filter=spy diff=spy\n");
+        f.open_a();
+        assert_eq!(f.marks(), [(1..2, Kind::Changed)]);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn follow_modes_marks_come_first() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "0\none\ntwo\n");
+        f.open_a();
+        assert_eq!(f.marks(), [(0..1, Kind::Added)]);
+        f.ide.follow.forced = Some(true);
+        testing::sync(&mut f.ide, false);
+        f.write("a.txt", "0\none\ntwo\nthree\n");
+        let agents = [(3..4, Kind::Added)];
+        testing::until(&mut f.ide, false, |s| {
+            let doc = s.docs.iter().find(|d| d.path.ends_with("a.txt"));
+            doc.is_some_and(|d| follow::marks_of(s, d) == agents)
+        });
+        assert_eq!(f.marks(), agents);
+        // Typing ends them, and the last commit is left.
+        f.text(|t| {
+            t.set_caret(2);
+            t.insert("x\n");
+        });
+        assert_eq!(f.marks(), [(0..2, Kind::Added), (4..5, Kind::Added)]);
+    }
+
+    #[test]
+    fn switching_updates_clean_tabs_and_keeps_unsaved_ones() {
+        let Some(mut f) = fixture() else { return };
+        f.other_branch();
+        git(&f.repo, &["checkout", "other"]);
+        f.write("b.txt", "other\n");
+        git(&f.repo, &["commit", "-am", "b"]);
+        git(&f.repo, &["checkout", "main"]);
+        f.ide.open_folder(f.dir.path().to_owned());
+        f.ide.open_file(&f.dir.path().join("b.txt"));
+        f.open_a();
+        assert_eq!(f.marks(), []);
+        f.ide.cfg.editor.auto_save = openide_agent::config::AutoSave::AfterDelay;
+        f.ide.docs[0].text.insert("mine ");
+        f.ide.docs[0].edited = Some(Instant::now());
+        f.switch("other");
+        assert_eq!(f.ide.notice, None);
+        assert_eq!(f.ide.docs[1].text.text, "one\nother\n");
+        assert_eq!(f.marks(), []);
+        // The tree and the list of files know the new one.
+        poll_until(&mut f.ide, |s| {
+            s.files.contains("c.txt") && s.file_list.has("c.txt") == Some(true)
+        });
+        poll_until(&mut f.ide, |s| s.scm.head.as_deref() == Some("other"));
+        // Unsaved text stays, and is written over nothing unasked.
+        assert_eq!(f.ide.docs[0].text.text, "mine one\ntwo\n");
+        f.ide.tick(Instant::now() + Duration::from_secs(60));
+        assert_eq!(f.read("b.txt"), "other\n");
+        assert!(f.ide.docs[0].dirty());
+        f.ide.show_tab(0);
+        f.run("workbench.action.files.save");
+        assert_eq!(question(&f), "b.txt changed on disk since you opened it.");
+        assert_eq!(f.read("b.txt"), "other\n");
+    }
+
+    #[test]
+    fn a_refused_switch_says_why_and_changes_nothing() {
+        let Some(mut f) = fixture() else { return };
+        f.other_branch();
+        f.write("a.txt", "mine\n");
+        f.open_a();
+        f.switch("other");
+        let said = f.ide.notice.take().unwrap();
+        assert!(said.starts_with("Could not switch: error: "), "{said}");
+        assert!(said.contains("a.txt"), "{said}");
+        poll_until(&mut f.ide, |s| s.scm.head.is_some());
+        assert_eq!(f.ide.scm.head.as_deref(), Some("main"));
+        assert_eq!(f.read("a.txt"), "mine\n");
+        assert!(!f.dir.path().join("c.txt").exists());
+        assert!(!f.ide.writing() && !f.ide.unfinished());
+        // One that git had to stop may have left something.
+        let job = Job::Switch("other".into());
+        f.ide.changed(job, Err(GitError::Timeout));
+        let said = f.ide.notice.take().unwrap();
+        assert!(said.starts_with("Could not switch: Git took too long"));
+        assert!(said.contains("index.lock"));
+    }
+
+    #[test]
+    fn follow_mode_leaves_a_switch_alone() {
+        let Some(mut f) = fixture() else { return };
+        f.other_branch();
+        f.ide.open_folder(f.dir.path().to_owned());
+        f.open_a();
+        f.ide.follow.forced = Some(true);
+        testing::sync(&mut f.ide, false);
+        testing::until(&mut f.ide, false, |s| s.docs.len() == 2);
+        f.switch("other");
+        assert_eq!(f.ide.docs[0].text.text, "one\nother\n");
+        // The news of it comes only now, and the next file is an agent's again after a while.
+        for _ in 0..100 {
+            poll(&mut f.ide);
+            f.ide.follow_step(Instant::now(), false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(f.ide.follow.session().is_empty());
+        std::thread::sleep(Duration::from_millis(1500));
+        testing::sync(&mut f.ide, false);
+        assert!(f.ide.follow.session().is_empty());
+    }
+
+    #[test]
+    fn a_switch_runs_no_status_before_the_view_was_opened() {
+        let Some(mut f) = fixture() else { return };
+        f.other_branch();
+        poll_until(&mut f.ide, |s| s.scm.head.is_some());
+        f.write("new.txt", "x");
+        f.switch("other");
+        poll_until(&mut f.ide, |s| s.scm.head.as_deref() == Some("other"));
+        poll_for(&mut f.ide, Duration::from_millis(500));
+        assert!(!f.ide.scm.used && !f.ide.scm.seen);
+        assert!(f.ide.scm.status.entries.is_empty());
+        // Once it was, a switch brings the changes up to date.
+        f.show(&["changed:new.txt"]);
+        f.switch("main");
+        assert!(f.ide.scm.waits.status.load(Ordering::Relaxed));
+        f.wait(&["changed:new.txt"]);
+    }
+
+    #[test]
+    fn the_hook_of_a_switch_sees_no_keys_and_its_failure_is_told() {
+        let Some(mut f) = fixture() else { return };
+        git(&f.repo, &["branch", "other"]);
+        testing::hook(f.dir.path(), "post-checkout", "env > .git/seen.txt");
+        // Set by cargo for every test.
+        for (key, to) in [(None, "other"), (Some("CARGO_PKG_NAME"), "main")] {
+            f.ide.cfg.providers = vec![Provider {
+                name: "p".into(),
+                base_url: "http://localhost".into(),
+                key_env: key.map(str::to_owned),
+                models: Vec::new(),
+            }];
+            f.switch(to);
+            assert_eq!(f.ide.notice, None);
+            let seen = f.read(".git/seen.txt");
+            assert_eq!(seen.contains("CARGO_PKG_NAME="), key.is_none());
+        }
+        testing::hook(f.dir.path(), "post-checkout", "exit 1");
+        f.switch("other");
+        assert_eq!(f.ide.notice.as_deref(), Some(SWITCHED));
+        assert_eq!(git::head(&f.repo).as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn the_branch_in_the_status_bar_opens_the_list() {
+        let Some(mut f) = fixture() else { return };
+        git(&f.repo, &["branch", "other"]);
+        git(&f.repo, &["branch", "side"]);
+        f.ide.open_for_user(&f.dir.path().join("b.txt"));
+        poll_until(&mut f.ide, |s| s.scm.head.is_some());
+        let mut rt = window(f.ide);
+        rt.update(|s, tx| s.run_effects(tx));
+        assert_eq!(place(&mut rt), Place::Editor);
+        let rows = |s: &Ide| match &s.overlay {
+            Overlay::Branches(p) => {
+                let all = p.rows.iter();
+                all.map(|r| (r.id.clone(), !r.detail.is_empty())).collect()
+            }
+            _ => Vec::new(),
+        };
+        let open = |rt: &mut rune::Runtime<Ide>| {
+            click(rt, "status/branch");
+            assert!(matches!(rt.state.overlay, Overlay::Branches(_)));
+            poll_until(&mut rt.state, |s| s.scm.branches.is_some());
+            rt.update(|_, _| ());
+            rt.frame(0.3);
+        };
+        open(&mut rt);
+        let all = [("main", true), ("other", false), ("side", false)];
+        assert_eq!(rows(&rt.state), all.map(|(n, on)| (n.to_owned(), on)));
+        // Typing is for the list, and Escape gives the keyboard back.
+        press(&mut rt, Key::Text("x".into()));
+        assert!(rows(&rt.state).is_empty() && !rt.state.docs[0].dirty());
+        press(&mut rt, Key::Escape);
+        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert_eq!(place(&mut rt), Place::Editor);
+
+        open(&mut rt);
+        press(&mut rt, Key::Text("sid".into()));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.writing());
+        assert_eq!(place(&mut rt), Place::Editor);
+        poll_until(&mut rt.state, |s| s.scm.head.as_deref() == Some("side"));
+        // Without a branch the short commit, and none in the list is marked.
+        git(&f.repo, &["checkout", "--detach"]);
+        let short = git(&f.repo, &["rev-parse", "--short", "HEAD"]);
+        poll_until(&mut rt.state, |s| {
+            s.scm.head.as_deref() == Some(short.trim_end())
+        });
+        rt.update(|_, _| ());
+        rt.frame(0.3);
+        open(&mut rt);
+        assert!(rows(&rt.state).iter().all(|(_, on)| !on));
+        assert_eq!(rows(&rt.state).len(), 3);
+        press(&mut rt, Key::Escape);
+        rt.update(|s, _| s.scm.head = None);
+        rt.frame(0.3);
+        assert!(rt.find("status/branch").is_none());
     }
 
     #[test]

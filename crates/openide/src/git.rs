@@ -10,8 +10,8 @@
 //! `.git` and the index of such a submodule are not checked, so they can name a network path. So call
 //! `status` only once the user has opened Source Control.
 //!
-//! `stage`, `unstage`, `discard` and `commit` run filters and hooks too, as the user's own git does:
-//! only for a button that the user pressed.
+//! `stage`, `unstage`, `discard`, `commit` and `switch` run filters and hooks too, as the user's own
+//! git does: only for a button that the user pressed.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -76,6 +76,13 @@ const COMMIT: Limit = Limit {
     time: Duration::from_secs(120),
     bytes: BLOB.bytes,
 };
+/// It may write every file of the project.
+const SWITCH: Limit = Limit {
+    time: Duration::from_secs(60),
+    bytes: BLOB.bytes,
+};
+/// How long another git may take to replace the settings.
+const AGAIN: Duration = Duration::from_millis(200);
 /// For one file, and for short answers.
 pub const BLOB: Limit = Limit {
     time: Duration::from_secs(2),
@@ -129,7 +136,8 @@ pub enum GitError {
     NotText,
     /// What git said, fit to be shown.
     Failed(String),
-    /// The commit is made, but a hook that ran after it had to be stopped.
+    /// The commit or the switch is made, but a hook that ran after it had to be stopped, or for a
+    /// switch failed.
     HookStopped,
 }
 
@@ -842,12 +850,43 @@ pub fn head(repo: &Repo) -> Option<String> {
     if !in_git_repo(&repo.root) {
         return None;
     }
-    let say = |args: &[&str]| text(run(repo, args, b"", BLOB).ok()?).ok();
-    // Not `--short`, which says `heads/x` if there is a tag `x` too.
-    let name =
-        say(&["symbolic-ref", "-q", "HEAD"]).or_else(|| say(&["rev-parse", "--short", "HEAD"]))?;
+    let ask = || match checked_out(repo)? {
+        Some(name) => Ok(name),
+        None => text(run(repo, &["rev-parse", "--short", "HEAD"], b"", BLOB)?),
+    };
+    // The settings cannot be read while another git replaces them.
+    let name = ask().or_else(|_| {
+        std::thread::sleep(AGAIN);
+        ask()
+    });
+    let name = name.ok()?;
     let name = name.trim_end();
-    Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned())
+    Some(name.strip_prefix(HEADS).unwrap_or(name).to_owned())
+}
+
+const HEADS: &str = "refs/heads/";
+
+/// The whole name of the branch, `refs/heads/x`. `None` if none is checked out.
+fn checked_out(repo: &Repo) -> Result<Option<String>, GitError> {
+    // Not `--short`, which says `heads/x` if there is a tag `x` too.
+    let name = ask(repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB)?;
+    // With `-q` that is for a commit. Other errors have 128.
+    if name.code == Some(1) {
+        return Ok(None);
+    }
+    let name = text(name.answer()?)?;
+    Ok(Some(name.trim_end().to_owned()))
+}
+
+/// The names of the branches here, without those of servers. Runs nothing from the repository.
+pub fn branches(repo: &Repo) -> Result<Vec<String>, GitError> {
+    // Not `:short`, for the same reason as above.
+    let args = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
+    let names = run(repo, &args, b"", STATUS)?;
+    let names = names.split(|b| *b == b'\n').filter(|n| !n.is_empty());
+    // One that is not UTF-8 could not be asked for.
+    let names = names.filter_map(|n| str::from_utf8(n).ok());
+    Ok(names.map(str::to_owned).collect())
 }
 
 /// The id of what `name` leads to. `None` if there is nothing.
@@ -959,6 +998,39 @@ fn commit_within(repo: &Repo, message: &str, look: Duration, limit: Limit) -> Re
         },
         got => got.map(drop),
     }
+}
+
+/// Checks out a branch that `branches` named. Git refuses if that would lose changes on the disk.
+pub fn switch(repo: &Repo, name: &str) -> Result<(), GitError> {
+    switch_within(repo, name, SWITCH)
+}
+
+fn switch_within(repo: &Repo, name: &str, limit: Limit) -> Result<(), GitError> {
+    in_folder(repo)?;
+    // For the branch before this one, and for HEAD.
+    if ["-", "@"].contains(&name) {
+        return Err(failed("Git takes the name of this branch for another."));
+    }
+    let args = [
+        // Else the hooks could name no files by a pattern.
+        "--no-literal-pathspecs",
+        "switch",
+        "-q",
+        "--no-guess",
+        // Else ignored files are replaced without a word.
+        "--no-overwrite-ignore",
+        // Nothing has looked at what those name.
+        "--no-recurse-submodules",
+        "--end-of-options",
+        name,
+    ];
+    let done = run(repo, &args, b"", limit).map(drop);
+    // The hook comes last, and git fails if it does.
+    let branch = format!("{HEADS}{name}");
+    if done.is_err() && checked_out(repo) == Ok(Some(branch)) {
+        return Err(GitError::HookStopped);
+    }
+    done
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, GitError> {
@@ -1500,6 +1572,7 @@ mod tests {
             refuses("unstage", &|| unstage(&repo, &paths), n * 5 + 2);
             refuses("discard", &|| discard(&repo, || paths.to_vec()), n * 5 + 3);
             refuses("commit", &|| commit(&repo, "x"), n * 5 + 4);
+            refuses("switch", &|| switch(&repo, "main"), n * 5 + 4);
         }
         write_index(dir.path(), 0o100644, "sub/b c:d.txt");
         assert_eq!(index_only_here(&repo), Ok(()));
@@ -1960,6 +2033,107 @@ mod tests {
     }
 
     #[test]
+    fn branches_are_listed_and_switched_by_their_own_names() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let read = || fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        // `git branch` refuses the last three, but a repository can come with them.
+        let odd = ["feature/x", "\u{fc}", "-f", "-", "@"];
+        for name in odd {
+            let name = format!("refs/heads/{name}");
+            testing::git(&repo, &["update-ref", &name, "HEAD"]);
+        }
+        testing::git(&repo, &["checkout", "-b", "other"]);
+        fs::write(dir.path().join("a.txt"), "other").unwrap();
+        testing::git(&repo, &["commit", "-am", "other"]);
+        // With a tag of the same name git calls the branch `heads/main`, and the tag `main`.
+        testing::git(&repo, &["tag", "main"]);
+        let names = ["-", "-f", "@", "feature/x", "main", "other", "\u{fc}"];
+        assert_eq!(branches(&repo).unwrap(), names);
+        for name in ["-f", "\u{fc}", "other", "feature/x", "other", "main"] {
+            switch(&repo, name).unwrap();
+            assert_eq!(head(&repo).as_deref(), Some(name));
+            assert_eq!(
+                read(),
+                if name == "other" { "other" } else { "x" },
+                "{name}"
+            );
+        }
+        // These would bring another branch, and what is no branch no detached commit.
+        for name in ["-", "@", "HEAD~0", "none", "--detach"] {
+            assert!(matches!(switch(&repo, name), Err(GitError::Failed(_))));
+            assert_eq!(head(&repo).as_deref(), Some("main"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_switch_does_not_replace_an_ignored_file() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let file = dir.path().join(".env");
+        testing::git(&repo, &["checkout", "-b", "other"]);
+        fs::write(&file, "theirs").unwrap();
+        testing::git(&repo, &["add", "."]);
+        testing::git(&repo, &["commit", "-m", "two"]);
+        testing::git(&repo, &["checkout", "main"]);
+        fs::write(dir.path().join(".git/info/exclude"), ".env\n").unwrap();
+        fs::write(&file, "mine").unwrap();
+        let Err(GitError::Failed(why)) = switch(&repo, "other") else {
+            panic!("not refused")
+        };
+        assert!(why.contains(".env"), "{why}");
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+        assert_eq!(head(&repo).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_switch_that_is_stopped_is_told_from_its_hook() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        testing::git(&repo, &["checkout", "-b", "other"]);
+        fs::write(dir.path().join("a.txt"), "2").unwrap();
+        testing::git(&repo, &["commit", "-am", "two"]);
+        let limit = || Limit {
+            time: Duration::from_secs(4),
+            bytes: 1000,
+        };
+        for (to, script) in [("main", "sleep 30"), ("other", "exit 1")] {
+            testing::hook(dir.path(), "post-checkout", script);
+            let got = switch_within(&repo, to, limit());
+            assert_eq!(got, Err(GitError::HookStopped));
+            assert_eq!(head(&repo).as_deref(), Some(to));
+        }
+        fs::write(dir.path().join(".git/info/attributes"), "a.txt filter=x\n").unwrap();
+        testing::git(&repo, &["config", "filter.x.smudge", "sleep 30"]);
+        testing::git(&repo, &["config", "filter.x.clean", "cat"]);
+        let got = switch_within(&repo, "main", limit());
+        assert_eq!(got, Err(GitError::Timeout));
+        assert_eq!(head(&repo).as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn the_branch_is_asked_for_again_while_the_settings_are_replaced() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let config = dir.path().join(".git/config");
+        let good = fs::read(&config).unwrap();
+        fs::write(&config, "[").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(AGAIN / 2);
+                fs::write(&config, good).unwrap();
+            });
+            assert_eq!(head(&repo).as_deref(), Some("main"));
+        });
+        fs::write(&config, "[").unwrap();
+        assert_eq!(head(&repo), None);
+    }
+
+    #[test]
     fn a_message_may_start_with_a_hash() {
         let Some((dir, repo)) = committed() else {
             return;
@@ -2038,6 +2212,7 @@ mod tests {
         // First: what takes time must not come between the look at the files and git.
         assert_eq!(discard(&repo, || panic!("looked too early")), refused);
         assert_eq!(commit(&repo, "two"), refused);
+        assert_eq!(switch(&repo, "main"), refused);
         assert!(index() == before);
         for name in ["work", "other"] {
             assert_eq!(fs::read(file(name)).unwrap(), b"2");

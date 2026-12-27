@@ -156,6 +156,7 @@ pub enum Overlay {
     Palette(Picker),
     GoToLine(Picker),
     Models(Picker),
+    Branches(Picker),
     /// Its state is in `Ide::settings`.
     Settings,
     InlineEdit(InlineEdit),
@@ -818,7 +819,9 @@ impl Ide {
 
     /// What is due at `now`. Whether the state changed, and when to call this again.
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
-        self.auto_save(now)
+        let (hit, save) = self.auto_save(now);
+        let bars = self.compare_lines(now);
+        (hit, [save, bars].into_iter().flatten().min())
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so

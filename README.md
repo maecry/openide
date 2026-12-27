@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -59,7 +59,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** language servers, extensions, autocomplete, a debugger, git branches, push, pull and merge (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** language servers, extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -71,6 +71,20 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Stage All, and Stage on the group, leave out files in conflict and name them: staging such a file tells Git that it is resolved, so use its own button for that.
 - Commit takes all that is staged in the repository. If the open folder is only a part of it, that includes staged files outside the folder. The view does not list those, but says how many there are.
 - If Git was stopped in the middle, for example at the end of its time, it can leave a file `.git/index.lock`, and says so the next time. Delete that file if no other Git is running.
+
+**Branches:** the status bar shows the branch that is checked out, or the short commit if there is none. A click there, or Switch Branch in the command palette, lists the branches in this repository, and picking one switches to it.
+
+- Git refuses to switch if that would lose changes on the disk, and OpenIDE shows what it says. It also refuses if an ignored file would be replaced, which `git switch` in a terminal does not.
+- Open files follow the new branch. One that the branch does not have stays open with its text. A file with unsaved edits keeps them in its tab; saving it asks first if the switch changed the file, and auto save leaves it alone.
+- Switching runs the repository's `post-checkout` hook, without the variables that hold the keys of your providers, and its filters. Checked-out submodules stay as they are.
+- A switch may take 60 seconds, and the window cannot be closed meanwhile. What an agent writes during a switch and for 3 seconds after it does not show in follow mode.
+- Branches named `-` or `@` cannot be picked, and branches of a server show only once there is one here.
+
+**Changed lines:** bars beside the line numbers show where the text in the editor, saved or not, differs from the last commit: added, changed, and lines missing just above. They go while you type and come back a moment after. Where follow mode marks what an agent changed, its marks show instead.
+
+- There are none in a new file, a file outside the folder or without a name, one over 512 kB, and one that is not text in the last commit. Differences in line endings alone do not count.
+- For a file that Git converts, such as one in Git LFS or with `working-tree-encoding`, they can show differences that Git does not see.
+- They wait until a commit or a switch that is running has ended.
 
 **Known limits:**
 

@@ -1,9 +1,11 @@
 //! The bar at the bottom of the window.
 
-use rune::{El, TextEdit, row, text};
-use rune_kit::Kit;
+use rune::{El, TextEdit, Tx, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_theme_opencode::icons;
 
-use crate::app::{Ide, name};
+use crate::agent_panel::visible;
+use crate::app::{Ide, name, run_command};
 use crate::bulk::count;
 
 pub fn item(key: &str, t: String, k: &Kit) -> El {
@@ -27,6 +29,7 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             s.folder.as_deref().map(name).unwrap_or_default(),
             k,
         ))
+        .children(branch(s, k))
         .child(row().grow(1.0));
     if let Some(job) = &s.copying {
         let items = count(job.to.len(), "item");
@@ -39,6 +42,26 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .child(item("language", doc.language().to_owned(), k));
     }
     bar.children(right)
+}
+
+/// What is checked out, if the folder is in a repository. Opens the list of branches.
+fn branch(s: &Ide, k: &Kit) -> Option<El> {
+    let name = visible(s.scm.head.as_deref()?);
+    let label = name.clone();
+    let button = Button::new(name)
+        .label_with(|font, color| text(label).font(font).color(color).truncate().shrink())
+        .icon(&icons::BRANCH)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .help(s.commands.title("git.checkout"))
+        .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "git.checkout", tx))
+        .build(k)
+        .key("status/branch")
+        // As for `status/changes`.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true);
+    // A long name is cut, first of all in a narrow window.
+    Some(button.shrink().min_w(48.0).max_w(240.0))
 }
 
 /// The caret's line and column, counted from 1.

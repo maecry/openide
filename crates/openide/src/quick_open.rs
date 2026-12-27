@@ -1,4 +1,5 @@
-//! The box at the top of the window: go to a file, run a command, go to a line, pick a model.
+//! The box at the top of the window: go to a file, run a command, go to a line, pick a model or a
+//! branch.
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use rune_kit::headless::score_combobox_match;
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{Kit, PopupItem, PopupList, TextInput, file_icon};
 
+use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
@@ -95,7 +97,7 @@ pub struct Picker {
 }
 
 pub struct Row {
-    /// What `choose` gets: a path, a command id, a place in the file, or a model's index.
+    /// What `choose` gets: a path, a command id, a place in the file, a model's index, or a branch.
     pub id: String,
     pub label: String,
     pub detail: String,
@@ -131,6 +133,7 @@ impl Ide {
     pub fn close_picker(&mut self) {
         let back = match self.overlay {
             Overlay::Models(_) => self.after_model_pick(),
+            Overlay::Branches(_) => self.keyboard,
             _ => "editor/code",
         };
         self.overlay = Overlay::None;
@@ -214,6 +217,26 @@ impl Ide {
                 });
                 rows
             }
+            Overlay::Branches(p) => {
+                let names = match &self.scm.branches {
+                    Some(Ok(names)) => &names[..],
+                    _ => &[],
+                };
+                let head = self.scm.head.as_deref();
+                fuzzy_rank(&p.input.text, names)
+                    .into_iter()
+                    .take(MAX_ROWS)
+                    .map(|i| Row {
+                        id: names[i].clone(),
+                        label: visible(&names[i]),
+                        detail: match head == Some(&names[i]) {
+                            true => "Current branch".to_owned(),
+                            false => String::new(),
+                        },
+                        keys: None,
+                    })
+                    .collect()
+            }
             _ => return,
         };
         if let Some(p) = self.picker_mut() {
@@ -227,7 +250,8 @@ impl Ide {
             Overlay::QuickOpen(p)
             | Overlay::Palette(p)
             | Overlay::GoToLine(p)
-            | Overlay::Models(p) => Some(p),
+            | Overlay::Models(p)
+            | Overlay::Branches(p) => Some(p),
             _ => None,
         }
     }
@@ -302,6 +326,10 @@ pub fn choose(s: &mut Ide, id: &str) {
                 }
             }
         }
+        Overlay::Branches(_) => {
+            s.effects.push(Effect::Focus(s.keyboard));
+            s.switch_branch(id);
+        }
         other => s.overlay = other,
     }
 }
@@ -341,6 +369,14 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
         Overlay::Palette(p) => (p, "Run a command", "No matching commands"),
         Overlay::GoToLine(p) => (p, "Go to line", "Type a line number, or line:column"),
         Overlay::Models(p) => (p, "Select a model", "No models"),
+        Overlay::Branches(p) => {
+            let empty = match &s.scm.branches {
+                None => "Listing branches",
+                Some(Ok(_)) => "No matching branches",
+                Some(Err(why)) => why,
+            };
+            (p, "Switch to a branch", empty)
+        }
         _ => return,
     };
     let files = matches!(s.overlay, Overlay::QuickOpen(_));
