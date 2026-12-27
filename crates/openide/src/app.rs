@@ -1661,7 +1661,9 @@ pub fn new_diff(
 }
 
 pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
-    let k = rune_theme_opencode::kit(s.cfg.dark.unwrap_or(cx.system_dark()));
+    let dark = s.cfg.dark.unwrap_or(cx.system_dark());
+    let k = rune_theme_opencode::kit(dark);
+    crate::icons::set_look(s.cfg.icon_theme.is_on().then_some(dark));
     let mut layer = Vec::new();
     let editor = editor::view(
         s,

@@ -7,6 +7,11 @@ Rune bundles further third-party assets and code. Their notices are in Rune's ow
 <https://github.com/anomalyco/rune/blob/fe9b5cfd5409a32d66958d3ecad4645197ae2c75/THIRD_PARTY_NOTICES.md>.
 The theme's fonts, Inter and IBM Plex Mono, carry their licenses in `themes/opencode/assets/fonts/` of the same repository.
 
+The file icons in `crates/openide/assets/material-icons/` are from **Material Icon Theme**, tag v5.41.0, commit
+`fc676cab6b20f7db908c22bebc518a51349bf8e0`, from <https://github.com/material-extensions/vscode-material-icon-theme>, under
+the MIT License in [LICENSE](crates/openide/assets/material-icons/LICENSE) beside them, © 2025 Material Extensions.
+The open folders and some icons in other colours are drawn from them as its own build does.
+
 ---
 
 MIT License

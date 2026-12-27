@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use rune::{Color, El, Icon, TextDecoration, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Tree, TreeItem, TreeModel, file_icon};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Tree, TreeItem, TreeModel};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -15,6 +15,7 @@ use crate::app::{EDITOR, Effect, Ide, Overlay, Panel, run_command};
 use crate::bulk::count;
 use crate::doc::Doc;
 use crate::explorer::id_of;
+use crate::icons::for_file;
 use crate::lsp::transport::fit;
 use crate::lsp::uri::path_of;
 use crate::save::{folded, same_file};
@@ -555,7 +556,7 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
         Row::File { shown, count } => {
             let (dir, name) = shown.rsplit_once('/').unwrap_or(("", shown));
             TreeItem::new(format!("{name}  {dir}").trim_end())
-                .icon(file_icon(name))
+                .icon(for_file(name))
                 .badge(count.to_string())
         }
         Row::Problem { severity, .. } => TreeItem::new("")
