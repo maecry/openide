@@ -322,8 +322,10 @@ impl Ide {
         }
         // What the last one said, that the key is held back, is no longer so.
         self.stop_request(&p.name);
+        let shown = self.settings.key_server.get(&p.name).cloned();
         self.key_job(p.name.clone(), move |name| {
-            keys::confirm(&p).map_err(|e| format!("The server for {name} was not confirmed: {e}"))
+            keys::confirm(&p, shown.as_deref())
+                .map_err(|e| format!("The server for {name} was not confirmed: {e}"))
         });
     }
 
@@ -1981,6 +1983,33 @@ mod tests {
         assert!(!ide.settings.has_key["stays"]);
         let agent = KeyedLlm::new(ide.cfg.providers[0].clone(), ide.settings.jobs.clone());
         assert_eq!(agent.http().unwrap().key, None);
+    }
+
+    #[test]
+    fn a_key_that_another_window_stored_since_is_not_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "two windows".into();
+        let mut other = cfg.providers[0].clone();
+        keys::set_key(&other, "for a").unwrap();
+        cfg.providers[0].base_url = "https://b/v1".into();
+        let mut ide = ide(dir.path(), &cfg);
+        run(&mut ide, "workbench.action.openSettings");
+        drain_keys(&mut ide);
+        other.base_url = "https://c/v1".into();
+        keys::set_key(&other, "for c").unwrap();
+        run(&mut ide, "openide.provider.confirmServer");
+        drain_keys(&mut ide);
+        assert!(ide.notice.take().unwrap().contains("not confirmed"));
+        let of = keys::key_server("two windows").unwrap();
+        assert_eq!(of.as_deref(), Some("https://c"));
+        // The page shows what it is for now, and then the button counts.
+        assert_eq!(ide.settings.key_server["two windows"], "https://c");
+        run(&mut ide, "openide.provider.confirmServer");
+        drain_keys(&mut ide);
+        let sent = keys::to_send(&ide.cfg.providers[0]);
+        assert_eq!(sent, Ok(Some("for c".into())));
+        keys::delete_key("two windows").unwrap();
     }
 
     #[test]

@@ -109,11 +109,12 @@ pub fn key_server(provider: &str) -> Result<Option<String>, String> {
     Ok(stored(provider)?.map(|s| s.parts().0.to_owned()))
 }
 
-/// Lets the stored key go to the server the provider has now. Only for a user who was shown it.
-/// Whether there is a key.
-pub fn confirm(p: &Provider) -> Result<bool, String> {
+/// Lets the stored key go to the server the provider has now. Only for a user who was shown it, and
+/// that it is for `shown`: another window may have stored another since. Whether there is a key.
+pub fn confirm(p: &Provider, shown: Option<&str>) -> Result<bool, String> {
     match stored(&p.name)? {
-        Some(s) => set_key(p, s.parts().1).map(|()| true),
+        Some(s) if Some(s.parts().0) == shown => set_key(p, s.parts().1).map(|()| true),
+        Some(_) => Err("the saved key is now for another server than the one shown".into()),
         None => Ok(false),
     }
 }
@@ -258,7 +259,7 @@ pub mod tests {
             );
             assert_eq!(get_key(p), None);
         }
-        assert!(confirm(&b).is_err());
+        assert!(confirm(&b, Some("https://a.example")).is_err());
         BROKEN.lock().unwrap().retain(|b| b.1 != "unreadable");
         assert_eq!(get_key(&p).as_deref(), Some("k"));
         delete_key(&p.name).unwrap();
@@ -348,11 +349,16 @@ pub mod tests {
         // It is still there for its own.
         assert_eq!(get_key(&a).as_deref(), Some("k"));
         let b = at("https://b.example/v1");
-        confirm(&b).unwrap();
+        // Not one for another server than the user was shown.
+        for shown in [None, Some(""), Some("https://b.example")] {
+            assert!(confirm(&b, shown).unwrap_err().contains("another server"));
+            assert_eq!(key_server(&a.name), Ok(Some("https://a.example".into())));
+        }
+        confirm(&b, Some("https://a.example")).unwrap();
         assert_eq!((get_key(&b).as_deref(), get_key(&a)), (Some("k"), None));
         delete_key(&a.name).unwrap();
         assert_eq!((refusal(&a), key_server(&a.name)), (None, Ok(None)));
-        assert_eq!(confirm(&b), Ok(false));
+        assert_eq!(confirm(&b, None), Ok(false));
         assert_eq!(key_server(&b.name), Ok(None));
     }
 
@@ -369,7 +375,7 @@ pub mod tests {
             let why = refusal(&p).unwrap();
             assert!(why.contains("earlier OpenIDE") && !why.contains("sk-early"));
             assert_eq!(key_server(&p.name), Ok(Some(String::new())));
-            confirm(&p).unwrap();
+            confirm(&p, Some("")).unwrap();
             assert_eq!(
                 (get_key(&p).as_deref(), refusal(&p)),
                 (Some("sk-early"), None)
