@@ -68,7 +68,7 @@ const INDEX: Limit = Limit {
 };
 /// For what changes the index or the files.
 const CHANGE: Limit = Limit {
-    time: Duration::from_secs(10),
+    time: Duration::from_secs(30),
     bytes: BLOB.bytes,
 };
 /// The repository's hooks take their time.
@@ -83,6 +83,8 @@ pub const BLOB: Limit = Limit {
 };
 const MAX_ENTRIES: usize = 5_000;
 const MAX_ERROR: usize = 500;
+/// Of what hooks say: many print a line for each check, and the reason comes last.
+const MAX_LAST: usize = 2_000;
 const TURN: Duration = Duration::from_millis(10);
 /// For so many turns the output of a git that has ended may be silent: a program that a hook left
 /// running can hold it open. Not a time, which also runs while the computer sleeps.
@@ -127,6 +129,8 @@ pub enum GitError {
     NotText,
     /// What git said, fit to be shown.
     Failed(String),
+    /// The commit is made, but a hook that ran after it had to be stopped.
+    HookStopped,
 }
 
 pub struct Limit {
@@ -145,6 +149,14 @@ pub struct Repo {
 fn failed(said: &str) -> GitError {
     let said = visible(said.trim());
     GitError::Failed(said[..said.floor_char_boundary(MAX_ERROR)].to_owned())
+}
+
+/// The end of what hooks said.
+fn failed_last(said: &str) -> GitError {
+    let said = visible(said.trim());
+    let from = said.ceil_char_boundary(said.len().saturating_sub(MAX_LAST));
+    let cut = if from > 0 { "\u{2026}" } else { "" };
+    GitError::Failed(format!("{cut}{}", &said[from..]))
 }
 
 /// What a path is, not what a link leads to, and for a file that was read its size and time.
@@ -536,7 +548,10 @@ struct Ended {
     /// `None` if something ended it.
     code: Option<i32>,
     out: Vec<u8>,
+    /// The start of what it said.
     said: Vec<u8>,
+    /// And the end of it, `MAX_LAST` at least.
+    last: Vec<u8>,
 }
 
 impl Ended {
@@ -607,7 +622,7 @@ fn start(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended
         send_all(err, tx, true);
     }
 
-    let (mut out, mut said) = (Vec::new(), Vec::new());
+    let (mut out, mut said, mut last) = (Vec::new(), Vec::new(), Vec::new());
     let mut quiet = 0;
     let mut ended = None;
     let wrong = loop {
@@ -617,8 +632,14 @@ fn start(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended
                 quiet = 0;
                 if !is_error {
                     out.extend(chunk);
-                } else if said.len() < 2 * MAX_ERROR {
-                    said.extend(chunk);
+                } else {
+                    last.extend(&chunk);
+                    if last.len() > 4 * MAX_LAST {
+                        last.drain(..last.len() - 2 * MAX_LAST);
+                    }
+                    if said.len() < 2 * MAX_ERROR {
+                        said.extend(chunk);
+                    }
                 }
             }
             Ok((_, Err(e))) => break failed(&e.to_string()),
@@ -640,7 +661,12 @@ fn start(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended
         {
             group.let_go();
             let code = status.code();
-            return Ok(Ended { code, out, said });
+            return Ok(Ended {
+                code,
+                out,
+                said,
+                last,
+            });
         }
         if start.elapsed() >= limit.time {
             break GitError::Timeout;
@@ -683,6 +709,8 @@ pub struct Status {
     pub entries: Vec<Entry>,
     /// Changed files that are not in `entries`: too many, or with a name that is not UTF-8.
     pub more: usize,
+    /// How many files are staged in the repository, but not in the open folder.
+    pub outside: usize,
 }
 
 fn state(letter: Option<&u8>) -> Option<State> {
@@ -761,7 +789,14 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
 /// believes the file, and what looks at the files would ask another computer for `//host/share/x`.
 fn index_only_here(repo: &Repo) -> Result<(), GitError> {
     // All of the repository, also if the open folder is below its root.
-    let args = ["--no-literal-pathspecs", "ls-files", "-z", "--", ":/"];
+    let args = [
+        "--no-literal-pathspecs",
+        "ls-files",
+        "--full-name",
+        "-z",
+        "--",
+        ":/",
+    ];
     let names = run(repo, &args, b"", INDEX)?;
     let elsewhere = |name: &[u8]| {
         let drive = str::from_utf8(name).is_ok_and(|n| n.chars().nth(1) == Some(':'));
@@ -781,7 +816,24 @@ pub fn status(repo: &Repo) -> Result<Status, GitError> {
     index_only_here(repo)?;
     let prefix = text(run(repo, &["rev-parse", "--show-prefix"], b"", BLOB)?)?;
     let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
-    Ok(parse_status(&run(repo, STATUS_ARGS, b"", STATUS)?, prefix))
+    let mut status = parse_status(&run(repo, STATUS_ARGS, b"", STATUS)?, prefix);
+    if !prefix.is_empty() {
+        // Both names of a file that was moved into the folder or out of it.
+        let args = [
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+        ];
+        let names = run(repo, &args, b"", STATUS)?;
+        let names = names.split(|b| *b == 0).filter(|n| !n.is_empty());
+        let outside = names.filter(|n| !n.starts_with(prefix.as_bytes()));
+        status.outside = outside.count();
+    }
+    Ok(status)
 }
 
 /// The branch, also before its first commit, or the short commit if none is checked out.
@@ -865,6 +917,10 @@ pub fn discard(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
 
 /// Commits what is staged, in all of the repository.
 pub fn commit(repo: &Repo, message: &str) -> Result<(), GitError> {
+    commit_within(repo, message, COMMIT)
+}
+
+fn commit_within(repo: &Repo, message: &str, limit: Limit) -> Result<(), GitError> {
     in_folder(repo, &[])?;
     index_only_here(repo)?;
     let args = [
@@ -876,7 +932,20 @@ pub fn commit(repo: &Repo, message: &str) -> Result<(), GitError> {
         "-F",
         "-",
     ];
-    run(repo, &args, message.as_bytes(), COMMIT).map(drop)
+    // `None` before the first one.
+    let newest = || run(repo, &["rev-parse", "-q", "--verify", "HEAD"], b"", BLOB).ok();
+    let before = newest();
+    match ask(repo, &args, message.as_bytes(), limit) {
+        Err(GitError::Timeout) => match newest() {
+            Some(now) if before.as_ref() != Some(&now) => Err(GitError::HookStopped),
+            _ => Err(GitError::Timeout),
+        },
+        Ok(ended) if ended.code != Some(0) => match String::from_utf8_lossy(&ended.last) {
+            said if said.trim().is_empty() => ended.answer().map(drop),
+            said => Err(failed_last(&said)),
+        },
+        got => got.map(drop),
+    }
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, GitError> {
@@ -948,6 +1017,7 @@ mod tests {
             branch: Some("feature/x".into()),
             entries,
             more: 0,
+            outside: 0,
         };
         assert_eq!(parse_status(out.as_bytes(), ""), whole);
 
@@ -1791,9 +1861,47 @@ mod tests {
         repo.root = dir.path().join("sub");
         stage(&repo, &names(&["x.txt"])).unwrap();
         assert_eq!(staged(&repo), ["sub/x.txt"]);
+        assert_eq!(status(&repo).unwrap().outside, 0);
         // Not even a file of the same repository, if it is above the open folder.
         assert!(stage(&repo, &names(&["../x.txt"])).is_err());
         assert_eq!(staged(&repo), ["sub/x.txt"]);
+        // A commit takes those too: here one that is moved into the folder, and another.
+        testing::git(&repo, &["commit", "-m", "one"]);
+        fs::write(dir.path().join("sub/x.txt"), "2").unwrap();
+        testing::git(&repo, &["add", "../x.txt"]);
+        testing::git(&repo, &["commit", "-m", "two"]);
+        testing::git(&repo, &["mv", "../x.txt", "to.txt"]);
+        fs::write(dir.path().join("sub2.txt"), "2").unwrap();
+        testing::git(&repo, &["add", "../sub2.txt"]);
+        assert_eq!(status(&repo).unwrap().outside, 2);
+        repo.root = dir.path().to_owned();
+        assert_eq!(status(&repo).unwrap().outside, 0);
+    }
+
+    #[test]
+    fn a_hook_that_is_stopped_after_the_commit() {
+        let Some((dir, repo)) = testing::repo() else {
+            return;
+        };
+        let limit = || Limit {
+            time: Duration::from_secs(4),
+            bytes: 1000,
+        };
+        // Also for the first commit.
+        for text in ["1", "2"] {
+            fs::write(dir.path().join("a.txt"), text).unwrap();
+            stage(&repo, &names(&["a.txt"])).unwrap();
+            testing::hook(dir.path(), "post-commit", "sleep 30");
+            let got = commit_within(&repo, text, limit());
+            assert_eq!(got, Err(GitError::HookStopped));
+            let said = testing::git(&repo, &["log", "-1", "--format=%s"]);
+            assert_eq!(said.trim_end(), text);
+        }
+        testing::hook(dir.path(), "pre-commit", "sleep 30");
+        fs::write(dir.path().join("a.txt"), "3").unwrap();
+        stage(&repo, &names(&["a.txt"])).unwrap();
+        let got = commit_within(&repo, "3", limit());
+        assert_eq!(got, Err(GitError::Timeout));
     }
 
     #[test]

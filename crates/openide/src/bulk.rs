@@ -27,6 +27,7 @@ use crate::text_pos::{Change, Unit, apply};
 
 const MAX_FILES: usize = 2_000;
 pub const BUSY: &str = "Still writing files. Try again in a moment.";
+pub const COMMITTING: &str = "Git is still committing. Try again in a moment.";
 
 pub struct FileEdit {
     pub path: PathBuf,
@@ -901,7 +902,8 @@ impl Ide {
     pub fn refuse_unfinished(&mut self) -> bool {
         let busy = self.unfinished();
         if busy {
-            self.notice = Some(BUSY.to_owned());
+            let what = if self.rewriting() { BUSY } else { COMMITTING };
+            self.notice = Some(what.to_owned());
         }
         busy
     }

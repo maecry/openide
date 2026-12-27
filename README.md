@@ -65,10 +65,12 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 
 **Staging, discarding and committing** in Source Control: the buttons in a row, or its right-click menu, act on that file; the same menu on a group acts on all files in it.
 
-- **Discard cannot be undone.** After a question it gives a file the text that is staged, or else that of the last commit, and what you changed since is gone. Only new files, which Git does not know yet, go to the recycle bin instead. A file with unsaved edits is refused, and one that got another state since the question is left alone. So is one with another file or folder in its place, a file announced with `git add -N`, a file with a conflict and a repository inside this one: use the terminal for these.
-- Commit runs the repository's hooks, like `git commit` in a terminal, but without the variables that hold the keys of your providers. If a hook refuses, OpenIDE shows what it said and keeps your message. A commit may take 120 seconds; then Git and the programs of its hooks are ended. Staging, unstaging and discarding may take 10 seconds. The window cannot be closed while one of these runs.
-- Commit takes all that is staged in the repository. If the open folder is only a part of it, that includes staged files outside the folder, which the view does not list.
-- If Git was ended in the middle, it can leave a file `.git/index.lock`, and says so the next time. Delete that file if no other Git is running.
+- **Discard cannot be undone.** After a question it gives a file the text that is staged, or else that of the last commit, and what you changed since is gone. Only new files, which Git does not know yet, go to the recycle bin instead. A file with unsaved edits is refused, and one that was written or got another state since the question is left alone. So is a link, one with another file or folder in its place, a file announced with `git add -N`, a file with a conflict and a repository inside this one: use the terminal for these.
+- Commit runs the repository's hooks, like `git commit` in a terminal, but without the variables that hold the keys of your providers. If a hook refuses, OpenIDE shows the last 2,000 bytes of what it said and keeps your message. A commit may take 120 seconds; then Git and the programs of its hooks are ended. If only a hook that runs after the commit took too long, the commit is made, and OpenIDE says so. Staging, unstaging and discarding may take 30 seconds. The window cannot be closed while one of these runs.
+- Staging and unstaging run the repository's `post-index-change` hook, and discarding runs that and `post-checkout`, if it has them.
+- Stage All, and Stage on the group, leave out files in conflict and name them: staging such a file tells Git that it is resolved, so use its own button for that.
+- Commit takes all that is staged in the repository. If the open folder is only a part of it, that includes staged files outside the folder. The view does not list those, but says how many there are.
+- If Git was stopped in the middle, for example at the end of its time, it can leave a file `.git/index.lock`, and says so the next time. Delete that file if no other Git is running.
 
 **Known limits:**
 

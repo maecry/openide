@@ -9,6 +9,7 @@ use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Ide, Side, new_diff, run_command};
+use crate::bulk::count;
 use crate::follow::diff_font;
 use crate::git::{Entry, State};
 use crate::scm::{CHANGES, Row, STAGED};
@@ -129,8 +130,20 @@ fn commit_form(s: &Ide, idle: bool, k: &Kit) -> El {
         .build(k)
         .preserve_focus_on_press(true)
         .key("scm/commit");
+    let outside = match s.scm.status.outside {
+        0 => None,
+        n => Some(count(n, "staged file")),
+    };
+    let outside = outside.map(|files| {
+        text(format!("Commit also takes {files} outside this folder."))
+            .key("scm/outside")
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+            .w_full()
+    });
     let form = col().w_full().px(10.0).pb(8.0).gap(6.0);
-    form.child(message).child(button)
+    form.child(message).children(outside).child(button)
 }
 
 pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {

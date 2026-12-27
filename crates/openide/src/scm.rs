@@ -20,11 +20,12 @@ use rune_kit::diff::{DiffState, FileDiff, PreparedDiff};
 
 use crate::agent_panel::{split_hint, visible, visible_texts, was_split};
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, Wake};
-use crate::bulk::{count, list};
+use crate::bulk::{count, list, stamp_in};
 use crate::doc::{Doc, normalise};
 use crate::explorer::{deletable, entry};
 use crate::git::{self, Entry, GitError, Repo, State, Status, leads_out};
 use crate::save::same_file;
+use crate::search::Stamp;
 use crate::watch::Changes;
 
 /// The ids of the two groups. A file's row has `staged:<path>` or `changed:<path>`.
@@ -35,15 +36,20 @@ pub const CHANGES: &str = "changes";
 pub enum Job {
     Head,
     Status,
-    Diff {
-        path: String,
-        staged: bool,
-    },
+    Diff { path: String, staged: bool },
     Stage(Vec<String>),
     Unstage(Vec<String>),
-    /// With what git said of each file as the user was asked.
-    Discard(Vec<(String, State)>),
+    Discard(Vec<Asked>),
     Commit(String),
+}
+
+/// A file as it was when the user was asked whether to discard its changes.
+#[derive(Debug, PartialEq)]
+pub struct Asked {
+    path: String,
+    state: State,
+    /// `None` if it is not on the disk.
+    stamp: Option<Stamp>,
 }
 
 /// What the view shows for one change: a note and no diff, or a diff, with a note on it at most.
@@ -68,9 +74,31 @@ enum Done {
 /// The files that a job passed over.
 #[derive(Default)]
 struct Rest {
-    left: Vec<String>,
+    left: Left,
     /// Git knows none of these. They go to the recycle bin.
     new: Vec<String>,
+}
+
+/// Files and why each was passed over.
+type Left = Vec<(String, &'static str)>;
+
+const CHANGED: &str = "Changed since the question";
+const INNER: &str = "A repository inside this one is staged in the terminal";
+const FOLDER: &str = "A folder is in its place: stage that in the terminal";
+const LINK: &str = "It is behind a link: use the terminal";
+const OLD_NAME: &str = "Its old name is not UTF-8: use the terminal";
+
+/// One sentence or two for each reason.
+fn left_alone(left: &Left) -> Option<String> {
+    let mut whys: Vec<_> = left.iter().map(|(_, why)| *why).collect();
+    whys.sort();
+    whys.dedup();
+    let said = whys.iter().map(|why| {
+        let these = left.iter().filter(|(_, w)| w == why);
+        let names: Vec<_> = these.map(|(path, _)| visible(path)).collect();
+        format!("Left alone: {}. {why}.", list(&names))
+    });
+    (!left.is_empty()).then(|| said.collect::<Vec<_>>().join(" "))
 }
 
 /// Whether there is such a job in the queue, which will see what changes until it is taken out.
@@ -125,8 +153,8 @@ pub struct Scm {
     pub busy: Option<&'static str>,
     /// Since when, if it is one that `Ide::writing` tells of.
     began: Option<Instant>,
-    /// What the user is asked about: files, and what git said of each then.
-    pub discarding: Vec<(String, State)>,
+    /// What the user is asked about.
+    pub discarding: Vec<Asked>,
     worker: Option<Worker>,
     waits: Arc<Waits>,
 }
@@ -274,31 +302,42 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
     let mut rest = Rest::default();
     match job {
         Job::Stage(paths) => {
-            // For a folder git takes all that is in it, or the commit of a submodule.
-            let folder = |p: &String| {
-                let meta = repo.root.join(p).symlink_metadata();
-                meta.is_ok_and(|m| m.is_dir())
-            };
-            // In this order, as a name may be a place on another computer.
-            let other = |p: &String| leads_out(&repo.root, p) || folder(p);
-            let (left, go): (_, Vec<_>) = paths.iter().cloned().partition(other);
-            rest.left = left;
+            let mut go = Vec::new();
+            for path in paths {
+                let at = repo.root.join(path);
+                let meta = |p: &Path| p.symlink_metadata();
+                // First, as a name may be a place on another computer.
+                let why = if leads_out(&repo.root, path) {
+                    LINK
+                // For a folder git takes all that is in it, or the commit of a submodule.
+                } else if !meta(&at).is_ok_and(|m| m.is_dir()) {
+                    go.push(path.clone());
+                    continue;
+                } else if meta(&at.join(".git")).is_ok() {
+                    INNER
+                } else {
+                    FOLDER
+                };
+                rest.left.push((path.clone(), why));
+            }
             git::stage(repo, &go)?;
         }
         Job::Unstage(paths) => git::unstage(repo, paths)?,
         Job::Discard(files) => {
             let now = git::status(repo)?.entries;
             let mut go = Vec::new();
-            for (path, state) in files {
+            for Asked { path, state, stamp } in files {
                 let same = |e: &Entry| e.path == *path && e.unstaged == Some(*state);
-                let to = match state {
-                    _ if !now.iter().any(same) || !replaceable(&repo.root, path, *state) => {
-                        &mut rest.left
-                    }
-                    State::Untracked => &mut rest.new,
-                    _ => &mut go,
-                };
-                to.push(path.clone());
+                if !now.iter().any(same)
+                    || !replaceable(&repo.root, path, *state)
+                    || stamp_at(&repo.root, path) != *stamp
+                {
+                    rest.left.push((path.clone(), CHANGED));
+                } else if *state == State::Untracked {
+                    rest.new.push(path.clone());
+                } else {
+                    go.push(path.clone());
+                }
             }
             git::discard(repo, &go)?;
         }
@@ -308,9 +347,15 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
     Ok(rest)
 }
 
+/// Only for a path that is `replaceable`: another may be a place on another computer.
+fn stamp_at(root: &Path, path: &str) -> Option<Stamp> {
+    let meta = root.join(path).symlink_metadata().ok()?;
+    Some(stamp_in(&meta))
+}
+
 /// Whether discarding this change loses that change and nothing else. Git deletes a file in the
 /// place of a folder and a folder with all that is in it, and empties a file that was only announced
-/// with `add -N`.
+/// with `add -N`. Links are left to the terminal.
 fn replaceable(root: &Path, path: &str, state: State) -> bool {
     let meta = |p: &Path| root.join(p).symlink_metadata().ok();
     let mut above = Path::new(path).ancestors().skip(1);
@@ -321,8 +366,9 @@ fn replaceable(root: &Path, path: &str, state: State) -> bool {
     match state {
         State::Added | State::Renamed | State::Conflict => false,
         State::Deleted => file.is_none(),
-        State::Untracked => file.is_some_and(|m| m.is_file()),
-        State::Modified | State::TypeChanged => file.is_some_and(|m| !m.is_dir()),
+        State::Untracked | State::Modified | State::TypeChanged => {
+            file.is_some_and(|m| m.is_file())
+        }
     }
 }
 
@@ -363,6 +409,7 @@ fn said(e: GitError) -> String {
         GitError::NotText => "Git did not answer with UTF-8 text.".into(),
         GitError::Failed(said) if said.trim().is_empty() => "Git failed without saying why.".into(),
         GitError::Failed(said) => said,
+        GitError::HookStopped => "Committed, but a hook took too long and was stopped.".into(),
     }
 }
 
@@ -604,34 +651,49 @@ impl Ide {
         self.refresh_status();
         let mut rest = match got {
             Ok(rest) => rest,
-            Err(e) => return self.notice = Some(format!("Could not {what}: {}", said(e))),
+            Err(GitError::HookStopped) => {
+                self.notice = Some(said(GitError::HookStopped));
+                Rest::default()
+            }
+            Err(GitError::Timeout) => {
+                let lock = "If git now says index.lock exists, delete .git/index.lock.";
+                self.notice = Some(format!(
+                    "Could not {what}: Git took too long and was stopped. {lock}"
+                ));
+                return;
+            }
+            Err(e) => {
+                self.notice = Some(format!("Could not {what}: {}", said(e)));
+                // Where a hook says why.
+                return self.effects.push(Effect::ShowNoticeEnd);
+            }
         };
         for path in rest.new {
             match self.trashable(&path) {
                 Some(real) => self.effects.push(Effect::Trash(real)),
-                None => rest.left.push(path),
+                None => rest.left.push((path, CHANGED)),
             }
         }
-        let left: Vec<_> = rest.left.iter().map(|p| visible(p)).collect();
-        let why = match &job {
-            Job::Commit(message) => {
-                // Not what was typed since.
-                if self.scm.message.text == *message {
-                    self.scm.message = TextEdit::default();
-                }
-                return;
-            }
-            Job::Stage(_) => "A repository inside this one is staged in the terminal",
-            _ => "Changed since the question",
-        };
-        if !left.is_empty() {
-            self.notice = Some(format!("Left alone: {}. {why}.", list(&left)));
+        // Not what was typed since.
+        if let Job::Commit(message) = &job
+            && self.scm.message.text == *message
+        {
+            self.scm.message = TextEdit::default();
+        }
+        self.also_say(left_alone(&rest.left));
+    }
+
+    /// Adds to the notice, which may tell what was left out as the job was sent.
+    fn also_say(&mut self, more: Option<String>) {
+        if let Some(more) = more {
+            let before = self.notice.take().map_or(String::new(), |n| n + " ");
+            self.notice = Some(before + &more);
         }
     }
 
-    fn disk_paths(&self, files: &[(String, State)]) -> Vec<PathBuf> {
+    fn disk_paths(&self, files: &[Asked]) -> Vec<PathBuf> {
         let root = self.folder.iter();
-        root.flat_map(|root| files.iter().map(|(p, _)| root.join(p)))
+        root.flat_map(|root| files.iter().map(|f| root.join(&f.path)))
             .collect()
     }
 
@@ -644,10 +706,16 @@ impl Ide {
     }
 
     /// Stages files, a renamed one with its old name: else its deletion stays out of the commit.
-    fn stage(&mut self, files: Vec<Entry>) {
+    /// `all`: the user did not name each, so conflicts stay: staging one says that it is resolved.
+    fn stage(&mut self, files: Vec<Entry>, all: bool) {
         let mut paths = Vec::new();
         let mut other = None;
+        let mut conflicts = Vec::new();
         for e in files {
+            if all && e.unstaged == Some(State::Conflict) {
+                conflicts.push(visible(&e.path));
+                continue;
+            }
             if e.path.ends_with('/') {
                 other = Some(visible(&e.path));
                 continue;
@@ -664,30 +732,49 @@ impl Ide {
             _ if paths.is_empty() => {}
             _ => self.send_change("Staging", Job::Stage(paths)),
         }
+        if !conflicts.is_empty() {
+            let (which, is) = match conflicts.len() {
+                1 => ("it", "it is"),
+                _ => ("each", "they are"),
+            };
+            self.notice = Some(format!(
+                "Left alone, in conflict: {}. Stage {which} by its own button once {is} resolved.",
+                list(&conflicts)
+            ));
+        }
     }
 
     /// Unstages files, a renamed one with its old name: else the next commit deletes that.
     fn unstage(&mut self, files: Vec<Entry>) {
-        let mut paths = Vec::new();
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        let (mut paths, mut left) = (Vec::new(), Left::new());
         for e in files {
-            if e.staged == Some(State::Renamed) && e.from.is_none() {
-                self.notice = Some(format!(
-                    "The old name of {} is not UTF-8. Unstage it in the terminal.",
-                    visible(&e.path)
-                ));
-                return;
+            let renamed = e.staged == Some(State::Renamed);
+            let from = e.from.filter(|_| renamed);
+            if renamed && from.is_none() {
+                left.push((e.path, OLD_NAME));
+            } else if from.iter().chain([&e.path]).any(|p| leads_out(&root, p)) {
+                left.push((e.path, LINK));
+            } else {
+                paths.extend(from);
+                paths.push(e.path);
             }
-            paths.extend(e.from.filter(|_| e.staged == Some(State::Renamed)));
-            paths.push(e.path);
         }
         if !paths.is_empty() {
             self.send_change("Unstaging", Job::Unstage(paths));
+        }
+        if !left.is_empty() {
+            self.notice = left_alone(&left);
         }
     }
 
     pub fn stage_row(&mut self) {
         if !self.refuse_change() {
-            self.stage(self.scm.picked(false).into_iter().cloned().collect());
+            let tree = &self.scm.tree;
+            let all = tree.selected().any(|id| tree.is_branch(id));
+            self.stage(self.scm.picked(false).into_iter().cloned().collect(), all);
         }
     }
 
@@ -713,7 +800,7 @@ impl Ide {
         if files.is_empty() {
             self.notice = Some("There is nothing to stage.".to_owned());
         }
-        self.stage(files);
+        self.stage(files, true);
     }
 
     pub fn unstage_all(&mut self) {
@@ -722,7 +809,7 @@ impl Ide {
         }
         let files: Vec<_> = self.scm.group(true).into_iter().cloned().collect();
         if files.is_empty() {
-            self.notice = Some("Nothing is staged.".to_owned());
+            self.notice = Some("Nothing in this folder is staged.".to_owned());
         }
         self.unstage(files);
     }
@@ -737,7 +824,8 @@ impl Ide {
         let staged = status.more > 0 || status.entries.iter().any(|e| e.staged.is_some());
         let message = &self.scm.message.text;
         if !staged {
-            self.notice = Some("Nothing is staged. Stage a change first.".to_owned());
+            let why = "Nothing in this folder is staged. Stage a change first.";
+            self.notice = Some(why.to_owned());
         } else if message.trim().is_empty() {
             self.notice = Some("Write a message for the commit first.".to_owned());
         } else {
@@ -746,12 +834,12 @@ impl Ide {
     }
 
     /// The first of these files that has unsaved edits, as a notice.
-    fn unsaved(&self, files: &[(String, State)]) -> Option<String> {
+    fn unsaved(&self, files: &[Asked]) -> Option<String> {
         let paths = self.disk_paths(files);
         let dirty: Vec<_> = self.docs.iter().filter(|d| d.dirty()).collect();
         let is_open = |p: &PathBuf| dirty.iter().any(|d| same_file(&d.path, p));
         let i = paths.iter().position(is_open)?;
-        Some(format!("Save or close {} first.", visible(&files[i].0)))
+        Some(format!("Save or close {} first.", visible(&files[i].path)))
     }
 
     /// Asks whether to discard the changes that are not staged.
@@ -764,23 +852,31 @@ impl Ide {
         };
         let picked = self.scm.picked(false);
         let one = picked.len() == 1;
-        let files = picked.iter().filter_map(|e| Some((&e.path, e.unstaged?)));
-        let files: Vec<_> = files.map(|(path, state)| (path.clone(), state)).collect();
-        if let Some((path, _)) = files.iter().find(|(_, s)| *s == State::Conflict) {
+        if let Some(e) = picked.iter().find(|e| e.unstaged == Some(State::Conflict)) {
             let which = match one {
                 true => String::new(),
-                false => format!("{} has a conflict. ", visible(path)),
+                false => format!("{} has a conflict. ", visible(&e.path)),
             };
             self.notice = Some(format!("{which}Resolve it in the terminal."));
             return;
+        }
+        let (mut files, mut left) = (Vec::new(), Vec::new());
+        for e in picked {
+            let Some(state) = e.unstaged else { continue };
+            if !replaceable(&root, &e.path, state) {
+                left.push(visible(&e.path));
+                continue;
+            }
+            files.push(Asked {
+                stamp: stamp_at(&root, &e.path),
+                path: e.path.clone(),
+                state,
+            });
         }
         if let Some(why) = self.unsaved(&files) {
             self.notice = Some(why);
             return;
         }
-        let may = |(path, state): &(String, State)| replaceable(&root, path, *state);
-        let (files, left): (Vec<_>, Vec<_>) = files.into_iter().partition(may);
-        let left: Vec<_> = left.iter().map(|(p, _)| visible(p)).collect();
         if files.is_empty() {
             if !left.is_empty() {
                 let left = list(&left);
@@ -788,10 +884,10 @@ impl Ide {
             }
             return;
         }
-        let new = files.iter().filter(|(_, s)| *s == State::Untracked).count();
+        let new = files.iter().filter(|f| f.state == State::Untracked).count();
         let tracked = files.len() - new;
         let what = |n| match one {
-            true => visible(&files[0].0),
+            true => visible(&files[0].path),
             false => count(n, "file"),
         };
         let mut message = match tracked {
@@ -894,7 +990,7 @@ impl Ide {
 mod tests {
     use super::*;
     use crate::app::{on_key, poll};
-    use crate::bulk::BUSY;
+    use crate::bulk::{BUSY, COMMITTING};
     use crate::commands::{Commands, Place};
     use crate::testing::{self, click, git, place, poll_until, window};
     use openide_agent::config::Provider;
@@ -1646,7 +1742,8 @@ mod tests {
         f.run("openide.confirm.cancel");
         f.on(CHANGES, "git.stage");
         f.wait(&["staged:a.txt", "changed:sub"]);
-        assert!(f.ide.notice.take().unwrap().contains("sub"));
+        let said = format!("Left alone: sub. {INNER}.");
+        assert_eq!(f.ide.notice.take(), Some(said));
         assert_eq!(f.read("sub/x"), "2");
     }
 
@@ -1680,13 +1777,26 @@ mod tests {
         }
         // Nor if it got there after the question.
         let state = State::Deleted;
-        let job = |f: &str| Job::Discard(vec![(f.to_owned(), state)]);
+        let job = |path: &str| {
+            Job::Discard(vec![Asked {
+                path: path.to_owned(),
+                state,
+                stamp: None,
+            }])
+        };
         for file in ["a.txt", "d/x"] {
             let rest = change(&f.repo, &job(file)).unwrap();
-            assert_eq!(rest.left, [file]);
+            assert_eq!(rest.left, [(file.to_owned(), CHANGED)]);
         }
         for file in ["a.txt/y", "d", "new.txt"] {
             assert_eq!(f.read(file), "precious");
+        }
+        // Nor a link, which is how git sees it in the place of a file, or if it leads elsewhere.
+        let link = f.dir.path().join("link");
+        if testing::link_dir(&f.dir.path().join("a.txt"), &link) {
+            for state in [State::Modified, State::TypeChanged, State::Untracked] {
+                assert!(!replaceable(f.dir.path(), "link", state), "{state:?}");
+            }
         }
     }
 
@@ -1730,8 +1840,123 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_is_not_discarded() {
+    fn what_is_written_after_the_question_stays() {
         let Some(mut f) = fixture() else { return };
+        for name in ["a.txt", "b.txt", "new.txt", "other.txt"] {
+            f.write(name, "2\n");
+        }
+        f.show(&[
+            "changed:a.txt",
+            "changed:b.txt",
+            "changed:new.txt",
+            "changed:other.txt",
+        ]);
+        f.on(CHANGES, "git.clean");
+        f.ide.effects.clear();
+        // Of the same length.
+        f.write("a.txt", "3\n");
+        f.write("new.txt", "3\n");
+        f.answer();
+        f.idle();
+        let said = "Left alone: a.txt, new.txt. Changed since the question.";
+        assert_eq!(f.ide.notice.take().as_deref(), Some(said));
+        assert_eq!(
+            (f.read("a.txt"), f.read("new.txt")),
+            ("3\n".into(), "3\n".into())
+        );
+        assert_eq!(f.read("b.txt"), "one\ntwo\n");
+        assert!(matches!(&f.ide.effects[..], [Effect::Trash(p)] if p.ends_with("other.txt")));
+    }
+
+    #[test]
+    fn each_file_is_left_alone_for_its_own_reason() {
+        let Some(mut f) = fixture() else { return };
+        fs::create_dir(f.dir.path().join("d")).unwrap();
+        f.write("d/x", "1");
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "two"]);
+        f.write("d/x", "2");
+        f.write("b.txt", "2\n");
+        git(&f.repo, &["add", "."]);
+        fs::remove_file(f.dir.path().join("a.txt")).unwrap();
+        fs::create_dir(f.dir.path().join("a.txt")).unwrap();
+        f.write("a.txt/y", "2");
+        let rest = change(&f.repo, &Job::Stage(vec!["a.txt".into()])).unwrap();
+        assert_eq!(rest.left, [("a.txt".to_owned(), FOLDER)]);
+        // One below a link does not keep the others from being unstaged.
+        fs::remove_dir_all(f.dir.path().join("d")).unwrap();
+        if !testing::link_dir(&f.dir.path().join("a.txt"), &f.dir.path().join("d")) {
+            return;
+        }
+        f.run("workbench.view.scm");
+        poll_until(&mut f.ide, |s| ids(s).contains(&"staged:d/x".into()));
+        f.run("git.unstageAll");
+        poll_until(&mut f.ide, |s| !ids(s).contains(&"staged:b.txt".into()));
+        assert!(ids(&f.ide).contains(&"staged:d/x".into()));
+        let said = format!("Left alone: d/x. {LINK}.");
+        assert_eq!(f.ide.notice.take(), Some(said));
+    }
+
+    #[test]
+    fn a_commit_whose_hook_was_stopped_is_a_commit() {
+        let Some(mut f) = fixture() else { return };
+        f.ide.scm.message = TextEdit::new("two");
+        let job = Job::Commit("two".into());
+        f.ide.changed(job, Err(GitError::HookStopped));
+        assert!(f.ide.scm.message.text.is_empty());
+        let said = "Committed, but a hook took too long and was stopped.";
+        assert_eq!(f.ide.notice.as_deref(), Some(said));
+    }
+
+    #[test]
+    fn staged_files_outside_the_folder_are_told() {
+        let Some(mut f) = fixture() else { return };
+        fs::create_dir(f.dir.path().join("sub")).unwrap();
+        f.write("sub/x", "1");
+        f.write("a.txt", "2\n");
+        git(&f.repo, &["add", "a.txt"]);
+        f.ide.open_folder(f.dir.path().join("sub"));
+        f.show(&["changed:x"]);
+        let mut rt = window(f.ide);
+        assert!(rt.find("scm/outside").is_some());
+        rt.update(|s, _| s.scm.status.outside = 0);
+        rt.frame(0.3);
+        assert!(rt.find("scm/outside").is_none());
+    }
+
+    #[test]
+    fn a_git_that_was_stopped_may_have_left_a_lock() {
+        let Some(mut f) = fixture() else { return };
+        f.ide
+            .changed(Job::Stage(vec!["a.txt".into()]), Err(GitError::Timeout));
+        assert_eq!(
+            f.ide.notice.unwrap(),
+            "Could not stage: Git took too long and was stopped. \
+             If git now says index.lock exists, delete .git/index.lock."
+        );
+    }
+
+    #[test]
+    fn the_reason_of_a_hook_that_says_much_is_shown() {
+        let Some(mut f) = fixture() else { return };
+        let script = "i=0; while [ $i -lt 300 ]; do echo \"check $i ..... Passed \u{fc}\"; \
+            i=$((i+1)); done; echo no; exit 1";
+        testing::hook(f.dir.path(), "pre-commit", script);
+        f.write("a.txt", "2\n");
+        git(&f.repo, &["add", "."]);
+        f.show(&["staged:a.txt"]);
+        f.commit("two");
+        f.idle();
+        let said = f.ide.notice.take().unwrap();
+        assert!(said.starts_with("Could not commit: \u{2026}"), "{said}");
+        assert!(said.ends_with("Passed \u{fc}\nno"), "{said}");
+        assert_eq!(f.ide.effects.last(), Some(&Effect::ShowNoticeEnd));
+        assert!((1_900..2_100).contains(&said.len()), "{}", said.len());
+    }
+
+    /// The main branch and another changed `a.txt`, and the merge stopped there.
+    fn conflict() -> Option<Fix> {
+        let f = fixture()?;
         git(&f.repo, &["checkout", "-b", "other"]);
         f.write("a.txt", "other\n");
         git(&f.repo, &["commit", "-am", "other"]);
@@ -1744,6 +1969,34 @@ mod tests {
         };
         assert!(git::run(&f.repo, &["merge", "other"], b"", limit).is_err());
         f.write("b.txt", "2\n");
+        Some(f)
+    }
+
+    #[test]
+    fn a_conflict_is_staged_by_its_own_button_only() {
+        let Some(mut f) = conflict() else { return };
+        f.show(&["changed:b.txt", "changed:a.txt"]);
+        let said = "Left alone, in conflict: a.txt. \
+            Stage it by its own button once it is resolved.";
+        for (row, id) in [(CHANGES, "git.stage"), (CHANGES, "git.stageAll")] {
+            f.on(row, id);
+            f.wait(&["staged:b.txt", "changed:a.txt"]);
+            assert_eq!(f.ide.notice.take().as_deref(), Some(said));
+            // Nothing else is left now.
+            f.on(row, id);
+            assert!(f.ide.scm.busy.is_none());
+            assert_eq!(f.ide.notice.take().as_deref(), Some(said));
+            f.on("staged:b.txt", "git.unstage");
+            f.wait(&["changed:b.txt", "changed:a.txt"]);
+        }
+        f.on("changed:a.txt", "git.stage");
+        f.wait(&["staged:a.txt", "changed:b.txt"]);
+        assert_eq!(f.ide.notice, None);
+    }
+
+    #[test]
+    fn a_conflict_is_not_discarded() {
+        let Some(mut f) = conflict() else { return };
         f.show(&["changed:b.txt", "changed:a.txt"]);
         f.on("changed:a.txt", "git.clean");
         let want = "Resolve it in the terminal.";
@@ -1859,7 +2112,7 @@ mod tests {
         f.ide.open_folder(f.dir.path().join(".git"));
         assert_eq!(f.ide.folder, folder);
         f.run("workbench.action.closeWindow");
-        assert_eq!(f.ide.notice.take().as_deref(), Some(BUSY));
+        assert_eq!(f.ide.notice.take().as_deref(), Some(COMMITTING));
         assert_eq!(f.ide.effects, []);
         f.idle();
         f.run("workbench.action.closeWindow");
@@ -1963,7 +2216,13 @@ mod tests {
         f.ide.scm.worker = Some((tx, channel().1));
         f.on("changed:a.txt", "git.stage");
         assert!(f.ide.writing());
+        // What the app did before it waited as long as the news of it did.
+        let path = f.dir.path().join("b.txt");
+        f.ide.follow.own(&path);
+        let until = f.ide.follow.owned_until(&path);
+        std::thread::sleep(Duration::from_millis(20));
         f.ide.pump_scm();
+        assert!(f.ide.follow.owned_until(&path) > until);
         assert!(!f.ide.writing() && !f.ide.unfinished());
         f.ide.scm.worker = Some((channel().0, channel().1));
         f.on("changed:a.txt", "git.stage");

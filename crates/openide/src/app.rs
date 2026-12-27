@@ -195,6 +195,8 @@ pub enum Effect {
     ShowFollowed,
     /// Scroll the agent panel to the newest message.
     ShowChatEnd,
+    /// Scroll the notice to its end.
+    ShowNoticeEnd,
     /// Move a file or folder to the recycle bin.
     Trash(PathBuf),
     Copy(String),
@@ -1058,6 +1060,7 @@ impl Ide {
                     self.editor_key(follow::FIRST_LINE),
                 ),
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
+                Effect::ShowNoticeEnd => tx.scroll_to_bottom("editor/notice-text"),
                 Effect::Copy(text) => tx.copy(text),
                 Effect::CopyFile(path) => {
                     let text = path.to_string_lossy().into_owned();

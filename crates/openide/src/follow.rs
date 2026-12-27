@@ -1607,6 +1607,11 @@ mod tests {
             own.clock -= ago;
         }
 
+        /// Until when news of this file is the app's own work.
+        pub(crate) fn owned_until(&self, path: &Path) -> Option<Instant> {
+            self.own.get(path).map(|own| own.until)
+        }
+
         pub(crate) fn unlist(&mut self, path: &Path) {
             self.session.retain(|c| c.path != path);
         }
