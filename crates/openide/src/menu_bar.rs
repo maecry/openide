@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Menubar,
 
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Ide, Overlay, name, run_command};
-use crate::commands::chord_label;
+use crate::commands::{chord_label, edits, is_field};
 use crate::scm_view;
 use crate::terminal_view::KILL;
 
@@ -37,6 +37,7 @@ const MENUS: [Entry; 7] = [
             LINE,
             "workbench.action.files.save",
             "workbench.action.files.saveAs",
+            "workbench.action.files.saveAll",
             LINE,
             "workbench.action.openSettings",
             "workbench.action.openSettingsJson",
@@ -44,6 +45,8 @@ const MENUS: [Entry; 7] = [
             LINE,
             "workbench.action.files.revert",
             "workbench.action.closeActiveEditor",
+            "workbench.action.closeAllEditors",
+            "workbench.action.closeFolder",
             "workbench.action.closeWindow",
         ],
     },
@@ -52,18 +55,38 @@ const MENUS: [Entry; 7] = [
         label: "Edit",
         letter: 'e',
         rows: &[
+            "undo",
+            "redo",
+            LINE,
+            "editor.action.clipboardCutAction",
+            "editor.action.clipboardCopyAction",
+            "editor.action.clipboardPasteAction",
+            LINE,
             "actions.find",
             "editor.action.startFindReplaceAction",
             LINE,
             "workbench.action.findInFiles",
             "workbench.action.replaceInFiles",
+            LINE,
+            "editor.action.commentLine",
+            "editor.action.blockComment",
         ],
     },
     Entry {
         key: "menu/selection",
         label: "Selection",
         letter: 's',
-        rows: &["openide.inlineEdit.start"],
+        rows: &[
+            "editor.action.selectAll",
+            "expandLineSelection",
+            LINE,
+            "editor.action.copyLinesUpAction",
+            "editor.action.copyLinesDownAction",
+            "editor.action.moveLinesUpAction",
+            "editor.action.moveLinesDownAction",
+            LINE,
+            "openide.inlineEdit.start",
+        ],
     },
     Entry {
         key: "menu/view",
@@ -72,14 +95,23 @@ const MENUS: [Entry; 7] = [
         rows: &[
             "workbench.action.showCommands",
             LINE,
+            "workbench.action.toggleFullScreen",
             "workbench.action.toggleSidebarVisibility",
             "workbench.action.toggleAuxiliaryBar",
+            "workbench.action.togglePanel",
+            LINE,
+            "editor.action.fontZoomIn",
+            "editor.action.fontZoomOut",
+            "editor.action.fontZoomReset",
             LINE,
             "workbench.view.explorer",
             "workbench.action.findInFiles",
             "workbench.view.scm",
+            "workbench.action.chat.open",
             LINE,
             "workbench.action.terminal.toggleTerminal",
+            LINE,
+            "editor.action.toggleWordWrap",
             LINE,
             "openide.follow.toggle",
             "openide.follow.showChanges",
@@ -89,7 +121,15 @@ const MENUS: [Entry; 7] = [
         key: "menu/go",
         label: "Go",
         letter: 'g',
-        rows: &["workbench.action.quickOpen", "workbench.action.gotoLine"],
+        rows: &[
+            "workbench.action.nextEditor",
+            "workbench.action.previousEditor",
+            LINE,
+            "workbench.action.quickOpen",
+            LINE,
+            "workbench.action.gotoLine",
+            "editor.action.jumpToBracket",
+        ],
     },
     Entry {
         key: "menu/terminal",
@@ -111,13 +151,22 @@ fn enabled(s: &Ide, id: &str) -> bool {
         "workbench.action.files.save"
         | "workbench.action.files.saveAs"
         | "workbench.action.files.revert"
+        | "workbench.action.files.saveAll"
         | "workbench.action.closeActiveEditor"
+        | "workbench.action.closeAllEditors"
+        | "workbench.action.nextEditor"
+        | "workbench.action.previousEditor"
         | "actions.find"
         | "editor.action.startFindReplaceAction"
         | "openide.inlineEdit.start"
         | "workbench.action.gotoLine" => s.active.is_some(),
-        "explorer.newFile" | "workbench.action.quickOpen" => s.folder.is_some(),
+        "explorer.newFile" | "workbench.action.quickOpen" | "workbench.action.closeFolder" => {
+            s.folder.is_some()
+        }
         KILL => !s.terminals.is_empty(),
+        _ if edits(id) => s.active.is_some(),
+        // For the field that had the keyboard.
+        _ if is_field(id) => s.active.is_some() || s.back != EDITOR,
         _ => true,
     }
 }
@@ -259,8 +308,9 @@ mod tests {
                 assert_eq!(commands.bindable(id), Some(id), "{id}");
                 assert!(!id.starts_with("openide.agent.allow"), "{id}");
                 assert!(!id.to_lowercase().contains("confirm"), "{id}");
-                // A menu works from everywhere.
-                assert!(applies(id, Place::Elsewhere), "{id}");
+                // Not one of the file tree or a terminal only: a menu is for all of the window.
+                let places = [Place::Elsewhere, Place::Editor];
+                assert!(places.iter().any(|p| applies(id, *p)), "{id}");
             }
         }
         // As the window has them.

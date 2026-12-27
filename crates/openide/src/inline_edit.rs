@@ -1,4 +1,4 @@
-//! Edit the selection with an instruction (Ctrl+K). The whole edit lives in `Overlay::InlineEdit`,
+//! Edit the selection with an instruction (Ctrl+I). The whole edit lives in `Overlay::InlineEdit`,
 //! so closing the box in any way cancels the request and loses a late reply.
 
 use std::cell::Cell;
@@ -829,7 +829,7 @@ mod tests {
         let mut f = Fixture::new("one two", "two");
         let (tx, answered) = channel();
         f.ask(Late(tx));
-        // Neither a second Ctrl+K nor a second Enter disturbs it.
+        // Neither a second Ctrl+I nor a second Enter disturbs it.
         let sent = f.pending();
         f.run("openide.inlineEdit.start");
         let second = ScriptedLlm::new(vec![Ok(Message::assistant("second"))]);
@@ -1023,7 +1023,7 @@ mod tests {
         f.run("openide.inlineEdit.start");
         assert!(!f.open());
         assert_eq!(
-            f.ide.commands.for_keys("mod+k"),
+            f.ide.commands.for_keys("mod+i"),
             Some("openide.inlineEdit.start")
         );
     }

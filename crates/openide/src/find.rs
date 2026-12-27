@@ -754,4 +754,32 @@ mod tests {
         assert_eq!(text(&f), "x x x");
         assert!(f.ide.notice.as_ref().unwrap().contains("5 MB"));
     }
+    #[test]
+    fn alt_and_a_letter_change_the_search_in_the_bar_only() {
+        use crate::testing::window;
+        let mut f = fixture("ab AB", "ab", "x");
+        f.run("editor.action.startFindReplaceAction");
+        let mut rt = window(f.ide);
+        rt.hooks.on_key_capture = Some(crate::app::on_key);
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        let mut press = |at: &'static str, key: &str| {
+            rt.update(move |_, tx| tx.focus(at, false));
+            rt.frame(0.1);
+            rt.key(KeyEvent {
+                key: Key::Text(key.into()),
+                mods: alt,
+            });
+            rt.frame(0.1);
+            let o = &rt.state.find.as_ref().unwrap().options;
+            (o.case, o.word, o.regex)
+        };
+        assert_eq!(press("editor/code", "c"), (false, false, false));
+        assert_eq!(press(QUERY, "c"), (true, false, false));
+        assert_eq!(press("find/replace", "w"), (true, true, false));
+        assert_eq!(press(QUERY, "r"), (true, true, true));
+        assert_eq!(press(QUERY, "c"), (false, true, true));
+    }
 }

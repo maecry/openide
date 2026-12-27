@@ -38,7 +38,7 @@ fn number<T: FromStr + PartialOrd>(typed: &TextEdit, range: &RangeInclusive<T>) 
 }
 
 impl Ide {
-    fn set_editor(&mut self, set: impl FnOnce(&mut EditorConfig)) {
+    pub fn set_editor(&mut self, set: impl FnOnce(&mut EditorConfig)) {
         if self.cfg.change_editor(set) {
             self.following.set_wrap(self.cfg.editor.word_wrap);
             self.scm.diff.set_wrap(self.cfg.editor.word_wrap);

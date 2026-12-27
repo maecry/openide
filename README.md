@@ -4,26 +4,69 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
+The keys are those of VS Code on Windows. Two keys with a space between are pressed one after the other: Ctrl+K, let go, then the second.
+
 | Keys | Action |
 | --- | --- |
-| Ctrl+K | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
-| Ctrl+P, Ctrl+Shift+P, Ctrl+G | Go to file, show all commands, go to line |
-| Ctrl+F, F3, Shift+F3 | Find, next, previous. The buttons in the bar: match case, whole word, regular expression |
+| **General** | |
+| Ctrl+Shift+P, F1 | Show all commands |
+| Ctrl+P | Go to file |
+| Ctrl+, | Settings |
+| Ctrl+K Ctrl+S | Your own keys (`keybindings.json`) |
+| Ctrl+Shift+W, Alt+F4 | Close window |
+| **Editing** | |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+A | Cut, copy, paste, select all |
+| Alt+Up, Alt+Down | Move the line, or the selected lines, up or down |
+| Shift+Alt+Up, Shift+Alt+Down | Copy the line up or down |
+| Ctrl+Shift+K | Delete the line |
+| Ctrl+Enter, Ctrl+Shift+Enter | Insert a line below, above |
+| Ctrl+], Ctrl+[ | Indent, outdent the line |
+| Ctrl+L | Select the line, and then the next |
+| Ctrl+Shift+\ | Go to the other bracket |
+| Ctrl+/, Shift+Alt+A | Line comment, block comment on or off |
+| Alt+Z | Word wrap |
+| Ctrl+I | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
+| **Search** | |
+| Ctrl+F, F3, Shift+F3 | Find, next, previous |
 | Ctrl+H | Find with the Replace field: Enter replaces the match and goes to the next, Replace All changes the whole file as one undo step and does not save it |
+| Alt+C, Alt+W, Alt+R in the find bar | Match case, whole word, regular expression |
 | Ctrl+Shift+F | Search in all files of the folder: Enter searches, a click on a result opens it |
 | Ctrl+Shift+H | The same with the Replace field: replace one result, all in a file, or all that was found |
-| Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
-| Ctrl+N, Ctrl+Shift+S | New untitled file, save under another name |
-| Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
-| Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
+| **Editors** | |
+| Ctrl+G | Go to line |
+| Ctrl+W, Ctrl+F4 | Close the tab |
+| Ctrl+K Ctrl+W, Ctrl+K U | Close all tabs, close those without unsaved changes |
+| Ctrl+K F | Close the folder |
+| Ctrl+Shift+T | Open the tab again that was closed last |
+| Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
+| Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
+| Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
+| **Files** | |
+| Ctrl+N | New untitled file |
+| Ctrl+O, Ctrl+K Ctrl+O | Open a file, open a folder |
+| Ctrl+S, Ctrl+Shift+S, Ctrl+K S | Save, save under another name, save all |
+| Ctrl+K P, Ctrl+K R | Copy the path of the file in front, show it in the File Explorer |
+| **View** | |
+| F11 | Full screen |
+| Ctrl+=, Ctrl+-, Ctrl+NumPad0 | Larger, smaller, usual size of the text in the editor |
+| Ctrl+B, Ctrl+Alt+B, Ctrl+J | Side bar, agent panel, the panel with the terminals |
 | Ctrl+Shift+E | Go to the file tree |
-| F2, Delete, Ctrl+C, Ctrl+V in the file tree | Rename, move to the recycle bin (asks first), copy, paste into the selected folder |
-| Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
+| Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
+| Ctrl+Alt+I | Go to the agent |
+| **File tree** | |
+| F2, Delete, Ctrl+C, Ctrl+V | Rename, move to the recycle bin (asks first), copy, paste into the selected folder |
+| Shift+Alt+C | Copy the path |
+| **Terminal** | |
+| Ctrl+` | Show or hide the terminal |
+| Ctrl+Shift+` | New terminal |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
+
+**In the terminal** the program gets every key, also Ctrl+K, but for these, which stay OpenIDE's as in VS Code: Ctrl+P, F1, Ctrl+Shift+P, Ctrl+B, Ctrl+J, Ctrl+1, Ctrl+Shift+E, F and G, Ctrl+Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+` and Ctrl+Shift+`. So Ctrl+P and Ctrl+B no longer reach a shell; Up and Left do the same there.
 
 **Window:** the parts are where VS Code has them.
 
@@ -45,26 +88,26 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 - Only Delete Key and Remove Provider and Key, both in Settings, delete a key. Saving another key replaces it.
 - A provider removed only in `config.json` leaves its key in the store. To delete that, add a provider of the same name again and press Delete Key.
 
-**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open Settings File in the command palette opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start.
+**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start.
 
-**Your own keys:** Open Key Bindings File in the command palette opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
+**Your own keys:** Open Keyboard Shortcuts (JSON) in the File menu, or Ctrl+K Ctrl+S, opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
 
 ```json
 [
   { "key": "f9", "command": "workbench.action.showCommands" },
-  { "key": "ctrl+alt+n", "command": "explorer.newFile" }
+  { "key": "ctrl+k n", "command": "explorer.newFile" }
 ]
 ```
 
 - The commands have VS Code's names where it has the same one; the others start with `openide.`. Every command in the palette can have a key. The answers to a question cannot, and nothing can be bound that approves what the agent wants to do.
-- A key is one key with its modifiers. It needs Ctrl or Alt, except F1 to F24. Two steps such as `ctrl+k ctrl+o`, and VS Code's `when` and `args`, are not supported.
-- Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else.
-- A key does not change where a command works. The terminal gets every key but those for Toggle Terminal and Focus Editor.
+- A key is one key with its modifiers. It needs Ctrl or Alt, except F1 to F24. Two of them with a space between, such as `ctrl+k ctrl+o`, are pressed one after the other; the second can be any key but Escape. The 0 of the number pad is `numpad0`. VS Code's `when` and `args`, and a command with `-` before it, are not supported.
+- Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else. If you bind `ctrl+k` alone, the default keys that begin with Ctrl+K are gone.
+- A key does not change where a command works. In the terminal only the commands listed above for it have keys, and none in two steps.
 - An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. Comments and a comma after the last entry are allowed. The first 1,000 entries count, and a file over 1 MB is not read.
 
 **Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one. For anything there that OpenIDE cannot use, such as text for a number, the default counts. The file keeps what you wrote until you change that setting in OpenIDE.
 
-**What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. Another model or server counts from your next message, not during a reply that is running. The agent's file tools cannot leave the open folder. A file from outside it that you have open, or an untitled one, is named to the agent by its file name only; its text is sent only if you select some and tick the selection, or use Ctrl+K on it. A command you allow can: it runs with your rights, like one you type yourself.
+**What the agent may do:** it reads, lists and searches files in the open folder without asking. It asks before each change to a file and before each command. "Allow for session" stops the questions, for changes or for commands, until you start a new chat, open another folder, or choose another model or server. Another model or server counts from your next message, not during a reply that is running. The agent's file tools cannot leave the open folder. A file from outside it that you have open, or an untitled one, is named to the agent by its file name only; its text is sent only if you select some and tick the selection, or use Ctrl+I on it. A command you allow can: it runs with your rights, like one you type yourself.
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
@@ -114,9 +157,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - In a folder on a network drive the agent cannot run commands, and a terminal with `cmd.exe` starts in the Windows folder.
 - A tab character always shows four columns wide.
 - Auto save, of either kind, leaves out OpenIDE's own `config.json` and `keybindings.json`, as half a line there would count at once. Save them yourself.
-- With auto save on, a file that Replace All or Ctrl+K changed in the editor is saved soon after like any other edit.
+- With auto save on, a file that Replace All or Ctrl+I changed in the editor is saved soon after like any other edit.
 - Tidying on save also removes the two spaces that make a line break in Markdown. It is off unless you turn it on.
-- Font size and line wrapping count for the editor and for the diffs of follow mode. The agent's questions, the review of a Ctrl+K edit, the chat and the terminal keep their own size.
+- Font size and line wrapping count for the editor and for the diffs of follow mode. The agent's questions, the review of a Ctrl+I edit, the chat and the terminal keep their own size.
 - With two OpenIDE windows open, a setting changed in one replaces what the other saved since the first one started.
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
@@ -135,9 +178,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - With git's `core.autocrlf=true`, a file with LF line endings that is reverted to the last commit can come back with CRLF.
 - Saving writes a new file and puts it in the old one's place, so a file with half of its text is not left under its name. If OpenIDE or the computer stops in between, the file can be missing under its name, with its old and its new text beside it under names that start with `.openide-tmp-`; see above. If Windows breaks off halfway, OpenIDE puts the old file back, or keeps both and tells you where they are, in a message that stays until you dismiss it. The same message names a copy that could not be deleted. On Windows the file keeps its access rights, creation time and alternate data streams, but its owner may become you. These files are written in place instead, and can be damaged if that breaks off halfway: hard links, files with an attribute such as hidden, system or compressed, files that a cloud drive manages, files that you may not delete, files that Windows does not let be replaced or whose access rights cannot be copied, for example because another program holds them open, and files in a folder where you may not make new ones.
 - The agent must have read all of a file before it may replace it as a whole, and again if the file changed since. Of files over 100 kB it reads only the start, so those it can only edit in parts.
-- In a very narrow window the review of a Ctrl+K edit is too narrow to read.
+- In a very narrow window the review of a Ctrl+I edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
 - If the key store cannot be read, OpenIDE says so and sends nothing, also to a server that needs no key. A key from an environment variable still works.
-- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open Settings File and save it there, or until OpenIDE is started again with a file it can read.
+- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open User Settings (JSON) and save it there, or until OpenIDE is started again with a file it can read.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.

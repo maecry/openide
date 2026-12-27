@@ -52,6 +52,7 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
         .gap(16.0)
         .center_y()
         .children(branch(s, k))
+        .children(chord(s, k))
         .child(row().grow(1.0));
     if let Some(job) = &s.copying {
         let items = count(job.to.len(), "item");
@@ -87,6 +88,12 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .child(item("language", language(doc.language()), k));
     }
     bar.children(right)
+}
+
+/// The wait for the second step of a chord. A press anywhere ends it.
+fn chord(s: &Ide, k: &Kit) -> Option<El> {
+    let said = item("chord", s.chord.said()?.to_owned(), k);
+    Some(said.on_any_press(|s: &mut Ide, _, _, _| s.chord.end()))
 }
 
 /// What is checked out, if the folder is in a repository. Opens the list of branches.

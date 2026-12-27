@@ -95,7 +95,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 }
 ```
 - Capture runs before the focused field and before a dialog's Escape. `mod` is Ctrl on Windows.
-- The user's keys: `keymap::read` takes `keybindings.json` apart, `Commands::set_user_keys` keeps them, `for_event` asks them before the defaults. All three
+- The user's keys: `keymap::read` takes `keybindings.json` apart, `Commands::set_user_keys` keeps them, `Commands::press` asks them before the defaults. All three
   go through `Commands::bindable`: only a command with a title, never `openide.agent.allow*`. So a title makes a command bindable: give none to an answer.
 - `Ide::saved(path)` runs after each save by the user and reads `config.json` or `keybindings.json` again (`load_cfg`, `load_keys`). Whatever follows a
   setting at run time must be brought up to date in `Ide::take_cfg`. No change of an address may delete a stored key: only the
@@ -103,9 +103,15 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - A stored key holds the server it is for, in the same entry of the credential store (`keys.rs`), so no edit of `config.json` can send it elsewhere.
   `keys::to_send(&provider)` is the one way to a key: the key, none, or why nothing may be sent. `keys::confirm` releases one held back. On the key thread.
 - `Chord::same_keys(&other, KeyPlatform::current())` finds `mod+s` and `ctrl+s` alike; `==` does not. `Chord::mods_on` gives `Primary` for Ctrl on Windows.
-- A character typed with AltGr comes as `Key::Text` with `ctrl` and `alt`, and `Chord::matches_tx` finds "ctrl+alt+q" in it: `for_event` leaves it to the field.
-- `App::keymap(Keymap::new().bind("mod+k mod+o", id))` with `El::on_action_id(id, |s, tx| true)` also handles two-step chords, but
-  **does nothing while no element has focus** (also with `ActionScope::WindowFallback`). Do not use it alone.
+- A character typed with AltGr comes as `Key::Text` with `ctrl` and `alt`, and `Chord::matches_tx` finds "ctrl+alt+q" in it: `chord::Step::matches` leaves it to the field.
+- A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
+  `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
+  Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
+- Kept free for commands to come, as in VS Code: F12, Alt+F12, Shift+F12, Ctrl+Space, Ctrl+Shift+Space, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
+  Ctrl+K Ctrl+Left and Right, F5, F9, F8, Shift+F8, Ctrl+Shift+M, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
+- Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
+  (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
+- A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited` and scrolls to the caret. Add its id to `commands::edits`.
 - When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.
 - `tx.focus` on an element without room (or not shown) does nothing: the keyboard stays where it was, so typing can go into the file. To notice, look at
   `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost:
@@ -116,7 +122,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
 
 ## Menu bar and window parts
-- A menu row is a command's id in `menu_bar::MENUS`, nothing else: title and key come from `Commands`. Only a command with a title, that works in `Place::Elsewhere`. What
+- A menu row is a command's id in `menu_bar::MENUS`, nothing else: title and key come from `Commands`. Only a command with a title, that works in `Place::Elsewhere` or `Place::Editor`. What
   it needs (a document, a folder) goes into `menu_bar::enabled`. Keys: a menu is `menu/file`, its row `menu/<command id>`.
 - An open menu is `Overlay::Menu(key)`. `run_command` closes it, and only then the command runs, so a command sees no overlay. `Ide::back` is where the keyboard was before the
   menu (`note_back`: `KEEPS`, `FIELDS`, else the editor): a new field that should get it back joins `app::FIELDS`. A command from a menu must not ask `tx.focus_within`: it is in the menu.
@@ -249,7 +255,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 ## Terminal
 - `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user
   runs in it is a descendant. `terminal.rs` is the model without Rune types, `terminal_view.rs` the panel, its commands and input.
-- A focused terminal gets every key except those `commands::applies` allows in `Place::Terminal` (Ctrl+`, Ctrl+1, Ctrl+Shift+C, Ctrl+Shift+V). Add to that list with care.
+- A focused terminal gets every key except those `commands::applies` allows in `Place::Terminal`: VS Code's `commandsToSkipShell`, as far as we have
+  them, and copy and paste. No chord starts there. Add to that list with care.
 - The whole screen is one element: `grid(cols, cell_w, cell_h, rows: Vec<Rc<GridRow>>)`, made by Rune for terminals. A `GridRow` is a line with spans,
   `.fill(from, to, color)` behind it, and `.cell_rich(col, width, ..)` for glyphs that must keep their column (wide ones, those from a fallback font).
   `.grid_caret_color` draws over the character, so the cursor is a fill. Colours: `rune_kit::AnsiPalette::from_kit(k)`.

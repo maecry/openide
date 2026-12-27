@@ -6,6 +6,7 @@
 mod agent_panel;
 mod app;
 mod bulk;
+mod chord;
 mod commands;
 mod doc;
 mod editor;
@@ -18,6 +19,7 @@ mod git;
 mod inline_edit;
 mod keymap;
 mod keys;
+mod lines;
 mod menu_bar;
 mod procs;
 mod quick_open;

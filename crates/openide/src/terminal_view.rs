@@ -238,6 +238,9 @@ fn cell(x: f32, y: f32) -> (u16, u16) {
 
 /// Text from an input method. Plain typing arrives as keys.
 pub fn on_ime(s: &mut Ide, ime: &Ime, tx: &mut Tx) -> bool {
+    if s.chord_ime(ime) {
+        return true;
+    }
     if !tx.focus_within(VIEW) || s.terminal().is_none_or(|t| t.asked_paste.is_some()) {
         return false;
     }
@@ -673,12 +676,27 @@ mod tests {
             )
         };
         for keys in [
-            "mod+w", "mod+b", "mod+o", "mod+s", "mod+p", "mod+k", "mod+f", "mod+g", "f3",
+            "mod+w", "mod+o", "mod+s", "mod+n", "mod+f", "mod+g", "mod+i", "f3", "alt+z",
         ] {
             assert!(!app(keys, true), "{keys}");
             assert!(app(keys, false), "{keys}");
         }
-        for keys in ["mod+`", "mod+1"] {
+        for keys in [
+            "mod+`",
+            "mod+1",
+            "mod+b",
+            "mod+p",
+            "mod+j",
+            "f1",
+            "mod+shift+p",
+            "mod+shift+`",
+            "mod+shift+e",
+            "mod+shift+f",
+            "mod+shift+g",
+            "mod+tab",
+            "mod+pageup",
+            "mod+pagedown",
+        ] {
             assert!(app(keys, true) && app(keys, false), "{keys}");
         }
         // Elsewhere these belong to whatever has the keyboard.

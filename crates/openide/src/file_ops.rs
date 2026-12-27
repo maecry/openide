@@ -371,6 +371,15 @@ impl Ide {
         }
     }
 
+    /// The path as a text.
+    pub fn copy_entry_path(&mut self) {
+        if let (Some(root), Some(id)) = (&self.folder, self.selected_id()) {
+            let path: PathBuf = root.join(&id).components().collect();
+            let path = path.to_string_lossy().into_owned();
+            self.effects.push(Effect::Copy(path));
+        }
+    }
+
     /// Copies files and folders, which may be from anywhere, into the selected folder or beside
     /// the selected file. Never over what is there.
     pub fn paste_entries(&mut self, from: Vec<PathBuf>) {

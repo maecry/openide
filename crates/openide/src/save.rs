@@ -14,6 +14,10 @@ use crate::doc::{Doc, Tidied};
 pub enum Then {
     Stay,
     CloseTab,
+    /// Go on with the other unsaved documents, and close them.
+    All {
+        close: bool,
+    },
     Quit,
 }
 
@@ -138,6 +142,33 @@ impl Ide {
         }
     }
 
+    /// Saves every document, and closes them with `close`. Asks about the first that needs it: for an
+    /// untitled one its answer goes on with the rest.
+    pub fn save_all(&mut self, close: bool) {
+        if self.refuse_saving() {
+            return;
+        }
+        let dirty = |i: &usize| self.docs[*i].dirty();
+        let dirty: Vec<_> = (0..self.docs.len()).filter(dirty).collect();
+        let asks = |i: &usize| self.docs[*i].untitled || self.docs[*i].changed_on_disk();
+        let (ask, ready): (Vec<_>, Vec<_>) = dirty.into_iter().partition(asks);
+        let next = ask.first().map(|i| self.docs[*i].path.clone());
+        self.notice = None;
+        self.write_docs(&ready, true, false);
+        if close {
+            self.close_tabs(|d| !d.dirty());
+        }
+        let next = next.and_then(|path| self.docs.iter().position(|d| d.path == path));
+        if let Some(i) = next {
+            self.active = Some(i);
+            self.scm.shown = None;
+            if self.docs[i].untitled && self.keyboard == EDITOR {
+                self.effects.push(Effect::Focus(EDITOR));
+            }
+            self.save(i, Then::All { close });
+        }
+    }
+
     pub fn new_untitled(&mut self) {
         let taken = |n: &usize| {
             let doc = Doc::new_untitled(*n);
@@ -208,6 +239,7 @@ impl Ide {
         match then {
             Then::Stay => {}
             Then::CloseTab => self.remove_tab(i),
+            Then::All { close } => self.save_all(close),
             Then::Quit => self.save_all_and_quit(),
         }
         // The editor is keyed by the path, so this is another one, and the keyboard would go to
@@ -1453,5 +1485,85 @@ mod tests {
         on_focus(&mut f.ide, true, &mut Tx::default());
         let doc = &f.ide.docs[0];
         assert!(doc.dirty() && doc.text.text.contains("new "));
+    }
+    #[test]
+    fn save_all_saves_and_asks_for_the_rest() {
+        const ALL: &str = "workbench.action.files.saveAll";
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let first = untitled(&mut f);
+        let second = untitled(&mut f);
+        f.open("b.txt");
+        f.edit();
+        effects(&mut f);
+        f.run(ALL);
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(disk(&f, name), "new text\n");
+        }
+        let all = Then::All { close: false };
+        let focus = || Effect::Focus(EDITOR);
+        assert_eq!(effects(&mut f), [focus(), asked("Untitled-1", all)]);
+        f.ide.save_as(&first, &f.path("m.txt"), all);
+        assert_eq!(effects(&mut f).last(), Some(&asked("Untitled-2", all)));
+        f.ide.save_as(&second, &f.path("n.txt"), all);
+        assert_eq!(effects(&mut f), [focus()]);
+        assert_eq!(f.names(), ["a.txt", "m.txt", "n.txt", "b.txt"]);
+        // One that changed on disk is asked about and not written over.
+        f.open("b.txt");
+        f.edit();
+        fs::write(f.path("b.txt"), "outside").unwrap();
+        f.run(ALL);
+        assert!(f.asks());
+        assert_eq!(disk(&f, "b.txt"), "outside");
+        assert!(f.ide.docs[3].dirty());
+    }
+
+    #[test]
+    fn close_all_asks_once_and_loses_nothing() {
+        const ALL: &str = "workbench.action.closeAllEditors";
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            f.open(name);
+        }
+        f.run(ALL);
+        assert!(!f.asks() && f.ide.docs.is_empty() && f.ide.active.is_none());
+
+        let mut open = || {
+            f.open("a.txt");
+            f.edit();
+            f.open("b.txt");
+            f.run(ALL);
+            assert!(f.asks() && f.ide.docs.len() == 2);
+        };
+        open();
+        f.answer("openide.confirm.cancel");
+        assert!(f.ide.docs[0].dirty() && f.ide.docs.len() == 2);
+        // Only the saved ones go.
+        f.run("workbench.action.closeUnmodifiedEditors");
+        assert_eq!(f.names(), ["a.txt"]);
+        f.run(ALL);
+        f.answer("openide.closeAll.save");
+        assert!(f.ide.docs.is_empty());
+        assert_eq!(disk(&f, "a.txt"), "new text\n");
+
+        f.open("a.txt");
+        f.edit();
+        f.run(ALL);
+        f.answer("openide.closeAll.discard");
+        assert!(f.ide.docs.is_empty());
+        assert_eq!(disk(&f, "a.txt"), "new text\n");
+
+        // An untitled one stays until it has a place.
+        let doc = untitled(&mut f);
+        f.open("b.txt");
+        f.run(ALL);
+        f.answer("openide.closeAll.save");
+        assert_eq!(f.names(), ["Untitled-1"]);
+        let all = Then::All { close: true };
+        assert_eq!(effects(&mut f).last(), Some(&asked("Untitled-1", all)));
+        f.ide.save_as(&doc, &f.path("n.txt"), all);
+        assert!(f.ide.docs.is_empty());
+        assert_eq!(disk(&f, "n.txt"), "new ");
     }
 }

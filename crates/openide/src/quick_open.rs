@@ -307,6 +307,7 @@ pub fn choose(s: &mut Ide, id: &str) {
             s.effects.push(Effect::Focus("editor/code"));
             // Not where it was before the palette opened.
             s.keyboard = EDITOR;
+            s.back = EDITOR;
             Commands::run(s, id);
         }
         Overlay::GoToLine(_) => {

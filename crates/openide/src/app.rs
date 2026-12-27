@@ -21,7 +21,8 @@ use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
 use crate::bulk::{Bulk, count, damage, list};
-use crate::commands::{Commands, Place};
+use crate::chord::Chording;
+use crate::commands::{Commands, Place, Press};
 use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
@@ -37,7 +38,7 @@ use crate::status::{item, status_view};
 use crate::terminal::Terminal;
 use crate::terminal_view;
 use crate::watch::Watch;
-use crate::{editor, explorer, keymap, menu_bar};
+use crate::{editor, explorer, keymap, lines, menu_bar};
 
 /// How many of the last tabs a start opens at most: it reads them before the window shows.
 const MAX_TABS: usize = 100;
@@ -99,6 +100,11 @@ pub struct Ide {
     pub keyboard: &'static str,
     /// Where the keyboard was before a menu took it: `keyboard`, or one of `FIELDS`.
     pub back: &'static str,
+    pub chord: Chording,
+    /// A key on its way to the field that `edit_field` means. No command may take it.
+    sent: Option<KeyEvent>,
+    /// The files of closed tabs, the last one last.
+    closed: Vec<PathBuf>,
     /// The tab that `timers` last brought into view.
     tab_in_view: Option<PathBuf>,
     /// What commands asked of the window, until `run_effects`.
@@ -209,6 +215,8 @@ pub enum Effect {
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
     ShowMatch,
+    /// Scroll the editor to the caret, while `Ide::reveal` is set.
+    ShowCaret,
     /// Scroll the editor to the first line of the change that follow mode shows.
     ShowFollowed,
     /// Scroll the agent panel to the newest message.
@@ -218,6 +226,11 @@ pub enum Effect {
     /// Move a file or folder to the recycle bin.
     Trash(PathBuf),
     Copy(String),
+    /// Show a file in the system's file manager.
+    Reveal(PathBuf),
+    /// Press Ctrl with this in `Ide::back`.
+    FieldKey(char),
+    FullScreen,
     /// Put a file or folder on the clipboard, for the explorer and for other programs.
     CopyFile(PathBuf),
     /// Copy the clipboard's files into the explorer's folder.
@@ -251,6 +264,9 @@ impl Ide {
             overlay: Overlay::None,
             keyboard: EDITOR,
             back: EDITOR,
+            chord: Chording::default(),
+            sent: None,
+            closed: Vec::new(),
             tab_in_view: None,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
@@ -439,22 +455,9 @@ impl Ide {
                 return;
             }
         };
-        let stopped = self.stop_copy();
-        self.files = files;
-        self.folder = Some(root.clone());
-        self.agent.new_chat();
-        self.follow = self.follow.restarted();
-        self.following = std::mem::take(&mut self.following).restarted();
-        self.search.clear();
-        self.scm = std::mem::take(&mut self.scm).restarted();
+        let stopped = self.change_folder(Some(root.clone()), files);
         self.refresh_scm();
-        self.stale_folders.clear();
-        self.file_list = FileList::default();
         self.file_list.build(root.clone(), self.wake_handle());
-        self.cfg.last_folder = Some(root.clone());
-        // They are of the folder before. Only `remember_tabs` writes them, for a closed window.
-        self.cfg.open_files.clear();
-        self.cfg.active_file = None;
         let no_rules = no_rules_by(&root).map(|link| {
             let link = agent_panel::visible(&link.to_string_lossy());
             format!("Ignore rules are off: {link} is a link.")
@@ -465,6 +468,36 @@ impl Ide {
         self.watch = Watch::new(&root, self.wake_handle())
             .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))
             .ok();
+    }
+
+    /// Open documents and terminals stay, as in `open_folder`.
+    pub fn close_folder(&mut self) {
+        if self.folder.is_none() || self.refuse_unfinished() {
+            return;
+        }
+        self.notice = self.change_folder(None, explorer::Files::new());
+        self.watch = None;
+        self.save_cfg();
+    }
+
+    /// Drops all that belongs to the folder before. What a copy that was cut short has to say.
+    fn change_folder(&mut self, root: Option<PathBuf>, files: explorer::Files) -> Option<String> {
+        let stopped = self.stop_copy();
+        self.files = files;
+        self.folder.clone_from(&root);
+        self.agent.new_chat();
+        self.follow = self.follow.restarted();
+        self.following = std::mem::take(&mut self.following).restarted();
+        self.search.clear();
+        self.scm = std::mem::take(&mut self.scm).restarted();
+        self.stale_folders.clear();
+        self.file_list = FileList::default();
+        self.cfg.last_folder = root;
+        // They are of the folder before. Only `remember_tabs` writes them, for a closed window.
+        self.cfg.open_files.clear();
+        self.cfg.active_file = None;
+        self.closed.clear();
+        stopped
     }
 
     /// Writes `cfg`. False on failure, and `notice` says why.
@@ -629,6 +662,29 @@ impl Ide {
         self.active = active.and_then(|p| self.docs.iter().position(|d| d.path == p));
     }
 
+    /// Tab `i`, for the user, with the keyboard. Nothing if there is none.
+    pub fn go_to_tab(&mut self, i: usize) {
+        if i < self.docs.len() {
+            self.show_tab(i);
+            self.following.keep(&self.docs[i].path);
+            self.effects.push(Effect::Focus(EDITOR));
+        }
+    }
+
+    /// The tab beside the one in front, and around at the end.
+    pub fn step_tab(&mut self, by: isize) {
+        if let Some(i) = self.active {
+            let n = self.docs.len() as isize;
+            self.go_to_tab((i as isize + by).rem_euclid(n) as usize);
+        }
+    }
+
+    /// The file in front, if it is one.
+    pub fn active_file(&self) -> Option<PathBuf> {
+        let doc = self.active_doc().filter(|d| !d.untitled)?;
+        Some(doc.path.clone())
+    }
+
     pub fn active_doc(&self) -> Option<&Doc> {
         self.docs.get(self.active?)
     }
@@ -736,6 +792,8 @@ impl Ide {
             Place::Terminal
         } else if focus_within(self.editor_key("editor/code")) {
             Place::Editor
+        } else if focus_within("find/bar") || focus_within("find/replace") {
+            Place::Find
         } else if focus_within("explorer/tree") && self.files.editing().is_none() {
             Place::Explorer
         } else {
@@ -752,7 +810,7 @@ impl Ide {
 
     /// Saves, or asks first: where to, if there is no file yet, or whether to at all, if the file
     /// changed on disk since it was read. `then` is what follows once it is known where to.
-    fn save(&mut self, i: usize, then: Then) {
+    pub fn save(&mut self, i: usize, then: Then) {
         let doc = &self.docs[i];
         if doc.untitled {
             self.ask_save_as(i, then);
@@ -846,7 +904,8 @@ impl Ide {
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let (hit, save) = self.auto_save(now);
         let bars = self.compare_lines(now);
-        (hit, [save, bars].into_iter().flatten().min())
+        let (over, chord) = self.chord.due(now);
+        (hit | over, [save, bars, chord].into_iter().flatten().min())
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -888,12 +947,71 @@ impl Ide {
             self.scm.shown = None;
             self.unfocus_docs();
         }
-        self.docs.remove(i);
+        let doc = self.docs.remove(i);
+        if !doc.untitled && !self.following.is_preview(&doc.path) {
+            self.closed.push(doc.path);
+        }
         self.active = match self.active {
             Some(a) if a > i => Some(a - 1),
             Some(a) if a == i => self.docs.len().checked_sub(1).map(|last| i.min(last)),
             other => other,
         };
+    }
+
+    /// Closes these without a question.
+    pub fn close_tabs(&mut self, which: impl Fn(&Doc) -> bool) {
+        for i in (0..self.docs.len()).rev() {
+            if which(&self.docs[i]) {
+                self.remove_tab(i);
+            }
+        }
+        if matches!(self.overlay, Overlay::None) && self.keyboard == EDITOR {
+            self.focus_editor();
+        }
+    }
+
+    /// Closes all tabs, or asks once about those with unsaved changes.
+    pub fn close_all_tabs(&mut self) {
+        let dirty: Vec<_> = (self.docs.iter())
+            .filter(|d| d.dirty())
+            .map(|d| name(&d.path))
+            .collect();
+        if dirty.is_empty() {
+            return self.close_tabs(|_| true);
+        }
+        self.target = None;
+        self.overlay = Overlay::Confirm(Confirm {
+            message: format!("Save the changes to {} before closing?", list(&dirty)),
+            buttons: vec![
+                ("Save All", "openide.closeAll.save"),
+                ("Don't Save", "openide.closeAll.discard"),
+                ("Cancel", "openide.confirm.cancel"),
+            ],
+            focus: self.keyboard,
+        });
+    }
+
+    /// Opens the file whose tab was closed last. One that is gone or open is passed over.
+    pub fn reopen_tab(&mut self) {
+        while let Some(path) = self.closed.pop() {
+            if path.is_file() && self.docs.iter().all(|d| d.path != path) {
+                return self.open_for_user(&path);
+            }
+        }
+    }
+
+    /// Undo and the like, by the key that a field knows them by: `z`, `y`, `x`, `c`, `v` or `a`. For
+    /// what had the keyboard before a menu.
+    pub fn edit_field(&mut self, key: char) {
+        match (self.back, key) {
+            (terminal_view::VIEW, 'c') => self.copy_terminal_selection(),
+            (terminal_view::VIEW, 'v') => self.paste_into_terminal(),
+            // To the program in it these are other keys.
+            (terminal_view::VIEW, _) => {}
+            // As `commands::acts_unseen` has it.
+            (EDITOR, _) if self.scm.shown.is_some() => self.close_change(),
+            _ => self.effects.push(Effect::FieldKey(key)),
+        }
     }
 
     /// Closes the window, or asks once about all unsaved documents.
@@ -1026,6 +1144,11 @@ impl Ide {
         })
     }
 
+    /// Whether an overlay or a context menu has the keyboard.
+    pub fn has_overlay(&self) -> bool {
+        !matches!(self.overlay, Overlay::None) || self.menu.is_some()
+    }
+
     /// Remembers where the keyboard is, for a menu to give it back.
     pub fn note_back(&mut self, tx: &Tx) {
         if matches!(self.overlay, Overlay::None) && !tx.focus_within(menu_bar::BAR) {
@@ -1104,6 +1227,10 @@ impl Ide {
                     self.editor_key("editor/body"),
                     self.editor_key(find::CURRENT),
                 ),
+                Effect::ShowCaret => tx.scroll_center_unless_visible_in(
+                    self.editor_key("editor/body"),
+                    self.editor_key(lines::CARET),
+                ),
                 Effect::ShowFollowed => tx.scroll_center_unless_visible_in(
                     self.editor_key("editor/body"),
                     self.editor_key(follow::FIRST_LINE),
@@ -1111,6 +1238,34 @@ impl Ide {
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::ShowNoticeEnd => tx.scroll_to_bottom("editor/notice-text"),
                 Effect::Copy(text) => tx.copy(text),
+                Effect::Reveal(path) => {
+                    if let Err(e) = tx.reveal_path(path) {
+                        self.notice = Some(format!("Could not show the file: {e}"));
+                    }
+                }
+                Effect::FullScreen => tx.toggle_full_screen(),
+                Effect::FieldKey(key) => {
+                    let at = self.editor_key(self.back);
+                    tx.focus(at, false);
+                    // Once the menu is gone and the field has the keyboard again.
+                    tx.after_presented(move |s: &mut Ide, _, tx| {
+                        if !tx.focus_within(at) {
+                            return;
+                        }
+                        let ctrl = if cfg!(target_os = "macos") {
+                            Mods::CMD
+                        } else {
+                            Mods::CTRL | Mods::CMD
+                        };
+                        let ev = KeyEvent {
+                            key: Key::Command(key),
+                            mods: ctrl,
+                        };
+                        // In the file tree some of them are commands.
+                        s.sent = (at != "explorer/tree").then(|| ev.clone());
+                        tx.send_key(ev);
+                    });
+                }
                 Effect::CopyFile(path) => {
                     let text = path.to_string_lossy().into_owned();
                     tx.copy_rich(ClipboardContent::new(text).with_files([path]))
@@ -1143,7 +1298,7 @@ impl Ide {
 fn unreadable(path: &Path, e: &io::Error) -> String {
     format!(
         "Could not read {}: {e}. The file is kept, and settings are not saved until it can be read. \
-         Correct it with Open Settings File and save it, or move it away and start OpenIDE again.",
+         Correct it with Open User Settings (JSON) and save it, or move it away and start OpenIDE again.",
         path.display()
     )
 }
@@ -1197,6 +1352,7 @@ pub fn poll(ide: &mut Ide) -> bool {
 pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
     s.note_back(tx);
+    let moved = s.check_chord(tx);
     let front = s.active_doc().map(|d| d.path.clone());
     if front != s.tab_in_view {
         if let Some(path) = &front {
@@ -1222,7 +1378,7 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
         Some(at) => tx.wake_after_key(TIMERS, at.saturating_duration_since(now)),
         None => tx.cancel_wake(TIMERS),
     }
-    hit | left
+    hit | left | moved
 }
 
 /// What the side bar shows, at its top.
@@ -1239,6 +1395,7 @@ pub fn side_title(name: &str, k: &Kit) -> El {
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
 pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
     s.note_back(tx);
+    s.chord.end();
     if matches!(s.overlay, Overlay::None | Overlay::Menu(_)) {
         // A menu goes with its row, and Rune gives the keyboard back unless the command moves it.
         s.overlay = Overlay::None;
@@ -1255,8 +1412,14 @@ fn run_answer(s: &mut Ide, id: &str, tx: &mut Tx) {
 }
 
 pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.sent.take().is_some_and(|sent| sent == *ev) {
+        return false;
+    }
+    if let Some(taken) = s.chord_key(ev, tx) {
+        return taken;
+    }
     // An overlay or a menu owns the keyboard.
-    if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
+    if s.has_overlay() {
         return false;
     }
     if s.scm.shown.is_some() && ev.key == Key::Escape && ev.mods == Mods::NONE {
@@ -1268,11 +1431,20 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     let place = s.place(|key| tx.focus_within(key));
-    let Some(id) = s.commands.for_event(ev, tx, place) else {
-        return false;
-    };
-    run_command(s, id, tx);
-    true
+    let first = s.chord.first();
+    match s.commands.press(first.as_ref(), ev, tx, place) {
+        Press::Run(id) => {
+            s.end_chord(ev, true);
+            run_command(s, id, tx);
+            true
+        }
+        Press::Wait(first) => {
+            s.chord.wait(first, tx);
+            true
+        }
+        // While a second step is awaited, nothing is typed.
+        Press::Nothing => s.end_chord(ev, false),
+    }
 }
 
 pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
@@ -1293,6 +1465,7 @@ pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
         // It may not see all of `.git` either.
         s.refresh_scm();
     } else {
+        s.chord.end();
         s.left_editor();
     }
 }
@@ -2532,7 +2705,9 @@ mod tests {
             (terminal_view::VIEW, Place::Terminal),
             ("editor/code", Place::Editor),
             ("explorer/tree", Place::Explorer),
-            ("find/query", Place::Elsewhere),
+            ("find/bar", Place::Find),
+            ("find/replace", Place::Find),
+            ("search/query", Place::Elsewhere),
         ] {
             assert_eq!(f.ide.place(|k| k == key), place, "{key}");
         }
@@ -2834,7 +3009,7 @@ mod tests {
         let all = [
             bound("f9", "openide.agent.allow"),
             bound("f8", "openide.agent.allowSession"),
-            bound("ctrl+c", "workbench.action.showCommands"),
+            bound("ctrl+c", "workbench.action.gotoLine"),
         ];
         save_own(&mut f, "keybindings.json", &format!("[{}]", all.join(",")));
         f.ide.commands.force_user_key("f9", "openide.agent.allow");
@@ -2865,5 +3040,79 @@ mod tests {
             assert_eq!(matches!(rt.state.overlay, Overlay::None), in_terminal);
             rt.state.overlay = Overlay::None;
         }
+    }
+    #[test]
+    fn a_closed_tab_comes_back() {
+        const REOPEN: &str = "workbench.action.reopenClosedEditor";
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            f.open(name);
+        }
+        f.ide.new_untitled();
+        f.run("workbench.action.closeAllEditors");
+        // The first tab was closed last. One that is gone is passed over, and one that is open.
+        fs::remove_file(f.path("b.txt")).unwrap();
+        f.run(REOPEN);
+        assert_eq!(f.names(), ["a.txt"]);
+        f.run(REOPEN);
+        assert_eq!(f.names(), ["a.txt", "c.txt"]);
+        f.run(REOPEN);
+        assert_eq!(f.names().len(), 2);
+        assert_eq!(f.ide.notice, None);
+    }
+
+    #[test]
+    fn closing_the_folder_keeps_the_tabs() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.ide.cfg.last_folder = f.ide.folder.clone();
+        f.open("a.txt");
+        f.edit();
+        f.run("workbench.action.closeFolder");
+        assert!(f.ide.folder.is_none() && f.ide.watch.is_none());
+        assert!(f.ide.files.is_empty() && f.ide.file_list.paths().is_empty());
+        assert!(f.ide.docs[0].dirty());
+        // The next start asks for one, and saving goes on as before.
+        let saved = Config::load(&f.ide.cfg_path).unwrap();
+        assert_eq!((saved.last_folder, saved.open_files.len()), (None, 0));
+        f.run(SAVE);
+        assert_eq!(fs::read_to_string(f.path("a.txt")).unwrap(), "new text\n");
+        let mut rt = crate::testing::window(f.ide);
+        rt.frame(0.3);
+        rt.update(|s, _| s.open_folder(f.dir.path().join("work")));
+        rt.frame(0.3);
+        assert!(rt.find("a.txt").is_some());
+    }
+
+    #[test]
+    fn paths_are_copied_and_the_text_size_changes() {
+        let mut f = Fixture::new(&["a.txt", "dir/b.txt"]);
+        f.open("a.txt");
+        let path = f.ide.docs[0].path.clone();
+        let copied = |p: &Path| Effect::Copy(p.to_string_lossy().into_owned());
+        f.run("workbench.action.files.copyPathOfActiveFile");
+        f.run("workbench.action.files.revealActiveFileInWindows");
+        assert_eq!(f.ide.effects, [copied(&path), Effect::Reveal(path.clone())]);
+        f.ide.effects.clear();
+        f.ide.load_folder("dir");
+        f.ide.files.select("dir/b.txt");
+        f.run("copyFilePath");
+        let below = path.with_file_name("dir").join("b.txt");
+        assert_eq!(f.ide.effects, [copied(&below)]);
+        // An untitled document has no path to tell.
+        f.ide.new_untitled();
+        f.ide.effects.clear();
+        f.run("workbench.action.files.copyPathOfActiveFile");
+        f.run("workbench.action.files.revealActiveFileInWindows");
+        assert_eq!(f.ide.effects, []);
+
+        let size = f.ide.cfg.editor.font_size;
+        f.run("editor.action.fontZoomIn");
+        assert_eq!(f.ide.cfg.editor.font_size, size + 1.0);
+        for _ in 0..100 {
+            f.run("editor.action.fontZoomOut");
+        }
+        assert_eq!(f.ide.cfg.editor.font_size, 8.0);
+        f.run("editor.action.fontZoomReset");
+        assert_eq!(f.ide.cfg.editor.font_size, size);
     }
 }

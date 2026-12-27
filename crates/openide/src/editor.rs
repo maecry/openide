@@ -10,7 +10,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, name, run_command};
 use crate::doc::Doc;
-use crate::{find, follow, scm, scm_view, search_view};
+use crate::{find, follow, lines, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
 pub fn font(size: f32, k: &Kit) -> TextStyle {
@@ -64,6 +64,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
             marks.extend(follow::first_line(s, doc, k));
             if s.reveal {
                 marks.push(search_view::reveal_mark(&doc.text));
+                marks.push(lines::caret_mark(&doc.text));
             }
             // Keyed by file, so that one file's scroll position is not used for another.
             col()

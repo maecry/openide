@@ -1,16 +1,16 @@
 //! `keybindings.json`: the user's own keys. It comes from disk and may hold anything.
 
-use rune::{Chord, ChordKey, ChordMod, KeyPlatform};
 use serde_json::Value;
 
 use crate::agent_panel::visible;
+use crate::chord::Keys;
 use crate::commands::{Commands, clash};
 
 /// Entries looked at. Each key press goes through all that count.
 const MAX_KEYS: usize = 1000;
 
 pub struct Loaded {
-    /// Keys as `rune::Chord` reads them, and the command.
+    /// Keys as `chord::Keys` reads them, and the command.
     pub keys: Vec<(String, &'static str)>,
     /// One sentence for each entry that does not count, or for the file.
     pub problems: Vec<String>,
@@ -42,7 +42,7 @@ pub fn read(json: &str, commands: &Commands) -> Loaded {
             entries.len()
         ));
     }
-    let mut chords: Vec<(Chord, &str)> = Vec::new();
+    let mut chords: Vec<(Keys, &str)> = Vec::new();
     for (i, entry) in entries.iter().take(MAX_KEYS).enumerate() {
         match binding(entry, commands, &chords) {
             Ok((key, chord, id)) => {
@@ -98,8 +98,8 @@ fn without_comments(json: &str) -> Result<Vec<u8>, usize> {
 fn binding<'a>(
     entry: &'a Value,
     commands: &Commands,
-    before: &[(Chord, &str)],
-) -> Result<(&'a str, Chord, &'static str), String> {
+    before: &[(Keys, &str)],
+) -> Result<(&'a str, Keys, &'static str), String> {
     let text = |field| entry.get(field).and_then(Value::as_str);
     let (Some(key), Some(command)) = (text("key"), text("command")) else {
         return Err("it needs a \"key\" and a \"command\", both text".into());
@@ -111,12 +111,17 @@ fn binding<'a>(
             return Err(format!("\"{field}\" is not supported"));
         }
     }
-    let chord = Chord::parse(key)
-        .map_err(|_| format!("{} is not one key with its modifiers", shown(key)))?;
-    let platform = KeyPlatform::current();
-    let mut mods = chord.mods_on(platform).into_iter();
-    let held = mods.any(|m| matches!(m, ChordMod::Primary | ChordMod::Ctrl | ChordMod::Alt));
-    if !held && !matches!(chord.key(), ChordKey::Function(_)) {
+    let keys = Keys::parse(key).ok_or_else(|| {
+        let key = shown(key);
+        format!("{key} is neither a key with its modifiers nor two of them with a space between")
+    })?;
+    if keys.ends_in_escape() {
+        return Err(format!(
+            "{}: Escape ends the wait for a second key",
+            shown(key)
+        ));
+    }
+    if !keys.first.is_free() {
         return Err(format!(
             "{} needs Ctrl or Alt, or it could not be typed any more",
             shown(key)
@@ -129,13 +134,13 @@ fn binding<'a>(
             false => format!("there is no command {}", shown(command)),
         });
     };
-    if (before.iter()).any(|(c, other)| c.same_keys(&chord, platform) && clash(id, other)) {
+    if (before.iter()).any(|(k, other)| k.overlaps(&keys) && clash(id, other)) {
         return Err(format!(
-            "{} is bound already by an entry before it",
+            "{} is bound already by an entry before it, or one of them is the other's first key",
             shown(key)
         ));
     }
-    Ok((key, chord, id))
+    Ok((key, keys, id))
 }
 
 /// A text from the file, in quotes, for a message.
@@ -148,7 +153,7 @@ fn shown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{Commands, PLACES};
+    use crate::commands::{Commands, PLACES, Press};
     use rune::{Key, KeyEvent, Mods, Tx};
 
     const SAVE: &str = "workbench.action.files.save";
@@ -190,7 +195,15 @@ mod tests {
             ("ctrl+", SAVE, false),
             ("f25", SAVE, false),
             ("ctrl+nokey", SAVE, false),
-            ("ctrl+k ctrl+o", SAVE, false),
+            ("ctrl+k ctrl+o", SAVE, true),
+            ("Ctrl + K s", SAVE, true),
+            ("f9 f9", SAVE, true),
+            ("ctrl+numpad0", SAVE, true),
+            ("k ctrl+o", SAVE, false),
+            ("ctrl+k ctrl+", SAVE, false),
+            ("ctrl+k escape", SAVE, false),
+            ("ctrl+k ctrl+o ctrl+p", SAVE, false),
+            ("numpad0", SAVE, false),
             ("ctrl+k, ctrl+o", SAVE, false),
         ] {
             let got = load(&entry(key, command));
@@ -323,6 +336,20 @@ mod tests {
                 assert_eq!(commands.for_event(&f9, &Tx::default(), place), None, "{id}");
             }
             assert!(commands.keys_for(id).is_none_or(|k| k != "f9"), "{id}");
+
+            // Nor in two steps: the first starts nothing, and the second runs nothing.
+            assert!(load(&entry("f9 f9", id)).keys.is_empty(), "{id}");
+            let mut commands = Commands::default_set();
+            commands.set_user_keys(vec![("f9 f9".into(), id)]);
+            assert!(!commands.has_user_keys(), "{id}");
+            commands.force_user_key("f9 f9", id);
+            let first = Keys::parse("f9").unwrap().first;
+            for place in PLACES {
+                for before in [None, Some(&first)] {
+                    let got = commands.press(before, &f9, &Tx::default(), place);
+                    assert!(matches!(got, Press::Nothing), "{id}");
+                }
+            }
         }
     }
 }

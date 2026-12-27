@@ -1,9 +1,14 @@
 //! Every user action, by id. Keys, menus and buttons run commands and nothing else.
 
+use std::path::PathBuf;
+
 use openide_agent::agent::Decision;
-use rune::{Chord, Key, KeyEvent, KeyPlatform, Tx};
+use openide_agent::config::EditorConfig;
+use rune::{KeyEvent, Tx};
 
 use crate::app::{EDITOR, Effect, Ide, Overlay, Side};
+use crate::chord::{Keys, Step};
+use crate::lines;
 use crate::save::Then;
 use crate::settings::Page;
 use crate::terminal_view::KILL;
@@ -18,13 +23,16 @@ const PASTE: &str = "workbench.action.terminal.paste";
 pub enum Place {
     Editor,
     Explorer,
+    /// The find bar.
+    Find,
     Terminal,
     Elsewhere,
 }
 
-pub const PLACES: [Place; 4] = [
+pub const PLACES: [Place; 5] = [
     Place::Editor,
     Place::Explorer,
+    Place::Find,
     Place::Terminal,
     Place::Elsewhere,
 ];
@@ -34,12 +42,64 @@ pub const PLACES: [Place; 4] = [
 pub fn applies(id: &str, place: Place) -> bool {
     match id {
         COPY | PASTE => place == Place::Terminal,
-        TOGGLE_TERMINAL | FOCUS_EDITOR => true,
-        "renameFile" | "deleteFile" | "filesExplorer.copy" | "filesExplorer.paste" => {
-            place == Place::Explorer
+        // VS Code's `terminal.integrated.commandsToSkipShell`, as far as there are such commands.
+        TOGGLE_TERMINAL
+        | FOCUS_EDITOR
+        | "workbench.action.showCommands"
+        | "workbench.action.quickOpen"
+        | "workbench.action.terminal.new"
+        | "workbench.action.togglePanel"
+        | "workbench.action.toggleSidebarVisibility"
+        | "workbench.view.explorer"
+        | "workbench.action.findInFiles"
+        | "workbench.view.scm"
+        | "workbench.action.nextEditor"
+        | "workbench.action.previousEditor" => true,
+        "renameFile"
+        | "deleteFile"
+        | "filesExplorer.copy"
+        | "filesExplorer.paste"
+        | "copyFilePath" => place == Place::Explorer,
+        "toggleFindCaseSensitive" | "toggleFindWholeWord" | "toggleFindRegex" => {
+            place == Place::Find
         }
+        _ if edits(id) || is_field(id) => place == Place::Editor,
         _ => place != Place::Terminal,
     }
+}
+
+/// Whether a command works on the lines at the caret. See `lines.rs`.
+pub fn edits(id: &str) -> bool {
+    matches!(
+        id,
+        "editor.action.commentLine"
+            | "editor.action.blockComment"
+            | "editor.action.moveLinesUpAction"
+            | "editor.action.moveLinesDownAction"
+            | "editor.action.copyLinesUpAction"
+            | "editor.action.copyLinesDownAction"
+            | "editor.action.deleteLines"
+            | "editor.action.insertLineAfter"
+            | "editor.action.insertLineBefore"
+            | "editor.action.indentLines"
+            | "editor.action.outdentLines"
+            | "editor.action.jumpToBracket"
+            | "expandLineSelection"
+    )
+}
+
+/// What each text field does by itself with the key that its menu row shows. As a command it is
+/// for the field that had the keyboard before the menu.
+pub fn is_field(id: &str) -> bool {
+    matches!(
+        id,
+        "undo"
+            | "redo"
+            | "editor.action.clipboardCutAction"
+            | "editor.action.clipboardCopyAction"
+            | "editor.action.clipboardPasteAction"
+            | "editor.action.selectAll"
+    )
 }
 
 /// Whether the two on one key would be in each other's way somewhere.
@@ -64,13 +124,17 @@ fn about_text(id: &str) -> bool {
 /// Whether a command does something to the document in front that the user has to see before. While
 /// a change covers that document, it only closes the change.
 fn acts_unseen(id: &str) -> bool {
-    matches!(
-        id,
-        "workbench.action.files.save"
-            | "workbench.action.files.saveAs"
-            | "workbench.action.files.revert"
-            | "workbench.action.closeActiveEditor"
-    )
+    edits(id)
+        || matches!(
+            id,
+            "workbench.action.files.save"
+                | "workbench.action.files.saveAs"
+                | "workbench.action.files.saveAll"
+                | "workbench.action.files.revert"
+                | "workbench.action.closeActiveEditor"
+                | "workbench.action.closeAllEditors"
+                | "workbench.action.closeUnmodifiedEditors"
+        )
 }
 
 /// Whether a command approves what an agent asks for. Only a click may.
@@ -95,17 +159,43 @@ pub struct Commands {
 }
 
 struct Bound {
-    keys: String,
-    chord: Chord,
+    text: String,
+    keys: Keys,
     id: &'static str,
+    /// The key is only shown: the field that has the keyboard sees to it.
+    shown: bool,
 }
 
 impl Bound {
-    /// `None` if Rune cannot read the keys.
-    fn new(keys: String, id: &'static str) -> Option<Bound> {
-        let chord = Chord::parse(&keys).ok()?;
-        Some(Bound { keys, chord, id })
+    /// `None` if the keys cannot be read.
+    fn new(text: String, id: &'static str) -> Option<Bound> {
+        let keys = Keys::parse(&text)?;
+        Some(Bound {
+            text,
+            keys,
+            id,
+            shown: false,
+        })
     }
+
+    /// Whether the keys count in this place. No chord starts in a terminal: its first key belongs to
+    /// the program there.
+    fn works(&self, place: Place) -> bool {
+        applies(self.id, place) && (self.keys.second.is_none() || place != Place::Terminal)
+    }
+}
+
+fn copy_path(path: PathBuf) -> Effect {
+    Effect::Copy(path.to_string_lossy().into_owned())
+}
+
+/// What a key does.
+#[derive(Debug)]
+pub enum Press {
+    Run(&'static str),
+    /// It is the first step of two.
+    Wait(Step),
+    Nothing,
 }
 
 impl Commands {
@@ -113,7 +203,7 @@ impl Commands {
     pub fn default_set() -> Commands {
         let mut c = Commands::default();
         let mut add = |id, title, run| c.register(Command { id, title, run });
-        add("workbench.action.files.openFolder", "Open Folder", |s| {
+        add("workbench.action.files.openFolder", "Open Folder…", |s| {
             s.effects.push(Effect::PickFolder)
         });
         add(
@@ -121,16 +211,34 @@ impl Commands {
             "New Untitled File",
             Ide::new_untitled,
         );
-        add("workbench.action.files.openFile", "Open File", |s| {
+        add("workbench.action.files.openFile", "Open File…", |s| {
             s.effects.push(Effect::PickFile)
         });
         add("workbench.action.files.save", "Save", Ide::save_active);
-        add("workbench.action.files.saveAs", "Save As", |s| {
+        add("workbench.action.files.saveAs", "Save As…", |s| {
             if let Some(i) = s.active {
                 s.ask_save_as(i, Then::Stay);
             }
         });
+        add("workbench.action.files.saveAll", "Save All", |s| {
+            s.save_all(false)
+        });
         add("workbench.action.files.revert", "Revert File", Ide::revert);
+        add(
+            "workbench.action.files.copyPathOfActiveFile",
+            "Copy Path of Active File",
+            |s| s.effects.extend(s.active_file().map(copy_path)),
+        );
+        add(
+            "workbench.action.files.revealActiveFileInWindows",
+            "Reveal Active File in File Explorer",
+            |s| s.effects.extend(s.active_file().map(Effect::Reveal)),
+        );
+        add(
+            "workbench.action.closeFolder",
+            "Close Folder",
+            Ide::close_folder,
+        );
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
             if let Some(i) = s.take_target_or_active() {
                 s.close_tab(i);
@@ -141,9 +249,175 @@ impl Commands {
             }
         });
         add(
+            "workbench.action.closeAllEditors",
+            "Close All Editors",
+            Ide::close_all_tabs,
+        );
+        add("openide.closeAll.save", "", |s| s.save_all(true));
+        add("openide.closeAll.discard", "", |s| s.close_tabs(|_| true));
+        add(
+            "workbench.action.closeUnmodifiedEditors",
+            "Close Saved Editors",
+            |s| s.close_tabs(|d| !d.dirty()),
+        );
+        add(
+            "workbench.action.reopenClosedEditor",
+            "Reopen Closed Editor",
+            Ide::reopen_tab,
+        );
+        add("workbench.action.nextEditor", "Open Next Editor", |s| {
+            s.step_tab(1)
+        });
+        add(
+            "workbench.action.previousEditor",
+            "Open Previous Editor",
+            |s| s.step_tab(-1),
+        );
+        // A command takes no argument.
+        add(
+            "workbench.action.openEditorAtIndex1",
+            "Open Editor 1",
+            |s| s.go_to_tab(0),
+        );
+        add(
+            "workbench.action.openEditorAtIndex2",
+            "Open Editor 2",
+            |s| s.go_to_tab(1),
+        );
+        add(
+            "workbench.action.openEditorAtIndex3",
+            "Open Editor 3",
+            |s| s.go_to_tab(2),
+        );
+        add(
+            "workbench.action.openEditorAtIndex4",
+            "Open Editor 4",
+            |s| s.go_to_tab(3),
+        );
+        add(
+            "workbench.action.openEditorAtIndex5",
+            "Open Editor 5",
+            |s| s.go_to_tab(4),
+        );
+        add(
+            "workbench.action.openEditorAtIndex6",
+            "Open Editor 6",
+            |s| s.go_to_tab(5),
+        );
+        add(
+            "workbench.action.openEditorAtIndex7",
+            "Open Editor 7",
+            |s| s.go_to_tab(6),
+        );
+        add(
+            "workbench.action.openEditorAtIndex8",
+            "Open Editor 8",
+            |s| s.go_to_tab(7),
+        );
+        add(
+            "workbench.action.openEditorAtIndex9",
+            "Open Editor 9",
+            |s| s.go_to_tab(8),
+        );
+        add(
+            "workbench.action.lastEditorInGroup",
+            "Open Last Editor",
+            |s| s.go_to_tab(s.docs.len().saturating_sub(1)),
+        );
+        add(
             "workbench.action.closeWindow",
             "Close Window",
             Ide::close_window,
+        );
+        add("undo", "Undo", |s| s.edit_field('z'));
+        add("redo", "Redo", |s| s.edit_field('y'));
+        add("editor.action.clipboardCutAction", "Cut", |s| {
+            s.edit_field('x')
+        });
+        add("editor.action.clipboardCopyAction", "Copy", |s| {
+            s.edit_field('c')
+        });
+        add("editor.action.clipboardPasteAction", "Paste", |s| {
+            s.edit_field('v')
+        });
+        add("editor.action.selectAll", "Select All", |s| {
+            s.edit_field('a')
+        });
+        add(
+            "editor.action.commentLine",
+            "Toggle Line Comment",
+            Ide::comment_lines,
+        );
+        add(
+            "editor.action.blockComment",
+            "Toggle Block Comment",
+            Ide::comment_block,
+        );
+        add("editor.action.moveLinesUpAction", "Move Line Up", |s| {
+            s.edit_text(|e| lines::move_lines(e, false))
+        });
+        add("editor.action.moveLinesDownAction", "Move Line Down", |s| {
+            s.edit_text(|e| lines::move_lines(e, true))
+        });
+        add("editor.action.copyLinesUpAction", "Copy Line Up", |s| {
+            s.edit_text(|e| Some(lines::copy_lines(e, false)))
+        });
+        add("editor.action.copyLinesDownAction", "Copy Line Down", |s| {
+            s.edit_text(|e| Some(lines::copy_lines(e, true)))
+        });
+        add("editor.action.deleteLines", "Delete Line", |s| {
+            s.edit_text(|e| Some(lines::delete_lines(e)))
+        });
+        add(
+            "editor.action.insertLineAfter",
+            "Insert Line Below",
+            Ide::insert_line_below,
+        );
+        add("editor.action.insertLineBefore", "Insert Line Above", |s| {
+            s.edit_text(|e| Some(lines::insert_above(e)))
+        });
+        add("editor.action.indentLines", "Indent Line", |s| {
+            s.indent_lines(true)
+        });
+        add("editor.action.outdentLines", "Outdent Line", |s| {
+            s.indent_lines(false)
+        });
+        add("expandLineSelection", "Expand Line Selection", |s| {
+            s.edit_text(|e| Some(lines::select_lines(e)))
+        });
+        add("editor.action.jumpToBracket", "Go to Bracket", |s| {
+            s.edit_text(lines::go_to_bracket)
+        });
+        add("editor.action.toggleWordWrap", "Toggle Word Wrap", |s| {
+            s.set_editor(|e| e.word_wrap ^= true)
+        });
+        add(
+            "editor.action.fontZoomIn",
+            "Increase Editor Font Size",
+            |s| {
+                s.set_editor(|e| {
+                    e.font_size = (e.font_size + 1.0).min(*EditorConfig::FONT_SIZE.end())
+                })
+            },
+        );
+        add(
+            "editor.action.fontZoomOut",
+            "Decrease Editor Font Size",
+            |s| {
+                s.set_editor(|e| {
+                    e.font_size = (e.font_size - 1.0).max(*EditorConfig::FONT_SIZE.start())
+                })
+            },
+        );
+        add(
+            "editor.action.fontZoomReset",
+            "Reset Editor Font Size",
+            |s| s.set_editor(|e| e.font_size = EditorConfig::default().font_size),
+        );
+        add(
+            "workbench.action.toggleFullScreen",
+            "Toggle Full Screen",
+            |s| s.effects.push(Effect::FullScreen),
         );
         add(
             "workbench.action.toggleSidebarVisibility",
@@ -189,6 +463,9 @@ impl Commands {
         });
         add("workbench.view.scm", "Show Source Control", Ide::show_scm);
         add("openide.side.scm", "", |s| s.press_side(Side::Scm));
+        add("workbench.action.focusSideBar", "Focus Side Bar", |s| {
+            s.go_to_side(s.side)
+        });
         add("git.refresh", "Refresh Source Control", Ide::refresh_scm);
         add("git.openChange", "", Ide::open_selected_change);
         add("openide.git.closeChange", "", Ide::close_change);
@@ -239,13 +516,13 @@ impl Commands {
         );
         add("editor.action.replaceOne", "", Ide::replace_one);
         add("editor.action.replaceAll", "", Ide::replace_in_doc);
-        add("toggleFindCaseSensitive", "", |s| {
+        add("toggleFindCaseSensitive", "Find: Match Case", |s| {
             s.set_find_option(|o| o.case ^= true)
         });
-        add("toggleFindWholeWord", "", |s| {
+        add("toggleFindWholeWord", "Find: Whole Word", |s| {
             s.set_find_option(|o| o.word ^= true)
         });
-        add("toggleFindRegex", "", |s| {
+        add("toggleFindRegex", "Find: Regular Expression", |s| {
             s.set_find_option(|o| o.regex ^= true)
         });
         add("explorer.newFile", "New File", Ide::new_file);
@@ -266,6 +543,7 @@ impl Commands {
         add("filesExplorer.paste", "Paste File", |s| {
             s.effects.push(Effect::PasteFiles)
         });
+        add("copyFilePath", "Copy Path", Ide::copy_entry_path);
         add("renameFile", "Rename", Ide::start_rename);
         add("deleteFile", "Delete", Ide::ask_delete);
         add("openide.delete.confirm", "", Ide::confirm_delete);
@@ -276,12 +554,12 @@ impl Commands {
         );
         add(
             "workbench.action.openSettingsJson",
-            "Open Settings File",
+            "Open User Settings (JSON)",
             Ide::open_settings_file,
         );
         add(
             "workbench.action.openGlobalKeybindingsFile",
-            "Open Key Bindings File",
+            "Open Keyboard Shortcuts (JSON)",
             Ide::open_keys_file,
         );
         add("openide.settings.close", "", Ide::close_settings);
@@ -297,6 +575,10 @@ impl Commands {
         // The panel also sends what is typed on Enter. Only a click runs an answer: no key is bound
         // to one, and without a title no list offers it.
         add("openide.agent.send", "", Ide::send_to_agent);
+        add("workbench.action.chat.open", "Open Chat", |s| {
+            s.right.set_open(true);
+            s.effects.push(Effect::Focus("agent/input"));
+        });
         add("openide.agent.stop", "Stop Agent", |s| s.agent.stop());
         add("openide.agent.retry", "Retry Agent", Ide::retry_agent);
         add("openide.agent.newChat", "New Agent Chat", |s| {
@@ -365,6 +647,12 @@ impl Commands {
         add("openide.follow.cancelRevert", "", Ide::cancel_revert);
 
         add(TOGGLE_TERMINAL, "Toggle Terminal", Ide::toggle_terminal);
+        // Nothing else is in the panel.
+        add(
+            "workbench.action.togglePanel",
+            "Toggle Panel",
+            Ide::toggle_terminal,
+        );
         add(
             "workbench.action.terminal.new",
             "New Terminal",
@@ -375,35 +663,113 @@ impl Commands {
         add(PASTE, "", Ide::paste_into_terminal);
         add(FOCUS_EDITOR, "Focus Editor", Ide::focus_editor);
 
-        c.bind("mod+o", "workbench.action.files.openFolder");
-        c.bind("mod+n", "workbench.action.files.newUntitledFile");
-        c.bind("mod+s", "workbench.action.files.save");
-        c.bind("mod+shift+s", "workbench.action.files.saveAs");
-        c.bind("mod+w", "workbench.action.closeActiveEditor");
-        c.bind("mod+shift+w", "workbench.action.closeWindow");
-        c.bind("mod+b", "workbench.action.toggleSidebarVisibility");
-        c.bind("mod+shift+e", "workbench.view.explorer");
-        c.bind("mod+shift+f", "workbench.action.findInFiles");
-        c.bind("mod+shift+h", "workbench.action.replaceInFiles");
-        c.bind("mod+shift+g", "workbench.view.scm");
-        c.bind("mod+alt+b", "workbench.action.toggleAuxiliaryBar");
-        c.bind("mod+p", "workbench.action.quickOpen");
-        c.bind("mod+shift+p", "workbench.action.showCommands");
-        c.bind("mod+g", "workbench.action.gotoLine");
-        c.bind("mod+f", "actions.find");
-        c.bind("mod+h", "editor.action.startFindReplaceAction");
-        c.bind("mod+k", "openide.inlineEdit.start");
-        c.bind("mod+,", "workbench.action.openSettings");
-        c.bind("f3", "editor.action.nextMatchFindAction");
-        c.bind("shift+f3", "editor.action.previousMatchFindAction");
-        c.bind("f2", "renameFile");
-        c.bind("delete", "deleteFile");
-        c.bind("mod+c", "filesExplorer.copy");
-        c.bind("mod+v", "filesExplorer.paste");
-        c.bind("mod+`", TOGGLE_TERMINAL);
-        c.bind("mod+1", FOCUS_EDITOR);
-        c.bind("mod+shift+c", COPY);
-        c.bind("mod+shift+v", PASTE);
+        // VS Code's on Windows. The first key of a command is the one that shows.
+        for (keys, id) in [
+            ("mod+shift+p", "workbench.action.showCommands"),
+            ("f1", "workbench.action.showCommands"),
+            ("mod+p", "workbench.action.quickOpen"),
+            ("mod+,", "workbench.action.openSettings"),
+            ("mod+k mod+s", "workbench.action.openGlobalKeybindingsFile"),
+            // Files and tabs. Alt+F4 is the window's own.
+            ("mod+n", "workbench.action.files.newUntitledFile"),
+            ("mod+o", "workbench.action.files.openFile"),
+            ("mod+k mod+o", "workbench.action.files.openFolder"),
+            ("mod+k f", "workbench.action.closeFolder"),
+            ("mod+s", "workbench.action.files.save"),
+            ("mod+shift+s", "workbench.action.files.saveAs"),
+            ("mod+k s", "workbench.action.files.saveAll"),
+            ("mod+k p", "workbench.action.files.copyPathOfActiveFile"),
+            (
+                "mod+k r",
+                "workbench.action.files.revealActiveFileInWindows",
+            ),
+            ("mod+w", "workbench.action.closeActiveEditor"),
+            ("mod+f4", "workbench.action.closeActiveEditor"),
+            ("mod+k mod+w", "workbench.action.closeAllEditors"),
+            ("mod+k u", "workbench.action.closeUnmodifiedEditors"),
+            ("mod+shift+t", "workbench.action.reopenClosedEditor"),
+            ("mod+shift+w", "workbench.action.closeWindow"),
+            ("mod+pagedown", "workbench.action.nextEditor"),
+            ("mod+tab", "workbench.action.nextEditor"),
+            ("mod+pageup", "workbench.action.previousEditor"),
+            ("mod+shift+tab", "workbench.action.previousEditor"),
+            ("alt+1", "workbench.action.openEditorAtIndex1"),
+            ("alt+2", "workbench.action.openEditorAtIndex2"),
+            ("alt+3", "workbench.action.openEditorAtIndex3"),
+            ("alt+4", "workbench.action.openEditorAtIndex4"),
+            ("alt+5", "workbench.action.openEditorAtIndex5"),
+            ("alt+6", "workbench.action.openEditorAtIndex6"),
+            ("alt+7", "workbench.action.openEditorAtIndex7"),
+            ("alt+8", "workbench.action.openEditorAtIndex8"),
+            ("alt+9", "workbench.action.openEditorAtIndex9"),
+            ("alt+0", "workbench.action.lastEditorInGroup"),
+            // The parts of the window.
+            ("mod+b", "workbench.action.toggleSidebarVisibility"),
+            ("mod+alt+b", "workbench.action.toggleAuxiliaryBar"),
+            ("mod+j", "workbench.action.togglePanel"),
+            ("mod+`", TOGGLE_TERMINAL),
+            ("mod+shift+`", "workbench.action.terminal.new"),
+            ("mod+shift+c", COPY),
+            ("mod+shift+v", PASTE),
+            ("mod+shift+e", "workbench.view.explorer"),
+            ("mod+shift+f", "workbench.action.findInFiles"),
+            ("mod+shift+h", "workbench.action.replaceInFiles"),
+            ("mod+shift+g", "workbench.view.scm"),
+            ("mod+0", "workbench.action.focusSideBar"),
+            ("mod+1", FOCUS_EDITOR),
+            ("mod+alt+i", "workbench.action.chat.open"),
+            ("alt+z", "editor.action.toggleWordWrap"),
+            ("mod+=", "editor.action.fontZoomIn"),
+            // Also that of the number pad, and Ctrl+Shift+=.
+            ("mod+plus", "editor.action.fontZoomIn"),
+            ("mod+-", "editor.action.fontZoomOut"),
+            ("mod+shift+-", "editor.action.fontZoomOut"),
+            ("mod+numpad0", "editor.action.fontZoomReset"),
+            ("f11", "workbench.action.toggleFullScreen"),
+            // Finding.
+            ("mod+g", "workbench.action.gotoLine"),
+            ("mod+f", "actions.find"),
+            ("mod+h", "editor.action.startFindReplaceAction"),
+            ("f3", "editor.action.nextMatchFindAction"),
+            ("shift+f3", "editor.action.previousMatchFindAction"),
+            ("alt+c", "toggleFindCaseSensitive"),
+            ("alt+w", "toggleFindWholeWord"),
+            ("alt+r", "toggleFindRegex"),
+            // Editing.
+            ("mod+i", "openide.inlineEdit.start"),
+            ("mod+/", "editor.action.commentLine"),
+            ("shift+alt+a", "editor.action.blockComment"),
+            ("alt+up", "editor.action.moveLinesUpAction"),
+            ("alt+down", "editor.action.moveLinesDownAction"),
+            ("shift+alt+up", "editor.action.copyLinesUpAction"),
+            ("shift+alt+down", "editor.action.copyLinesDownAction"),
+            ("mod+shift+k", "editor.action.deleteLines"),
+            ("mod+enter", "editor.action.insertLineAfter"),
+            ("mod+shift+enter", "editor.action.insertLineBefore"),
+            ("mod+]", "editor.action.indentLines"),
+            ("mod+[", "editor.action.outdentLines"),
+            ("mod+l", "expandLineSelection"),
+            ("mod+shift+\\", "editor.action.jumpToBracket"),
+            // The file tree.
+            ("f2", "renameFile"),
+            ("delete", "deleteFile"),
+            ("mod+c", "filesExplorer.copy"),
+            ("mod+v", "filesExplorer.paste"),
+            ("shift+alt+c", "copyFilePath"),
+        ] {
+            c.bind(keys, id);
+        }
+        for (keys, id) in [
+            ("mod+z", "undo"),
+            ("mod+y", "redo"),
+            ("mod+x", "editor.action.clipboardCutAction"),
+            ("mod+c", "editor.action.clipboardCopyAction"),
+            ("mod+v", "editor.action.clipboardPasteAction"),
+            ("mod+a", "editor.action.selectAll"),
+        ] {
+            c.bind(keys, id);
+            c.keys.last_mut().expect("just bound").shown = true;
+        }
         c
     }
 
@@ -417,12 +783,12 @@ impl Commands {
         self.list.push(c);
     }
 
-    /// `keys` as `rune::Chord` reads them: "mod+shift+p", where `mod` is Ctrl, or Cmd on a Mac.
-    /// Panics if they are bound already to a command that applies in one of the same places.
+    /// `keys` as `chord::Keys` reads them: "mod+shift+p" or "mod+k mod+s", where `mod` is Ctrl, or
+    /// Cmd on a Mac. Panics if they are bound already, or are a step of what is, to a command that
+    /// applies in one of the same places.
     pub fn bind(&mut self, keys: &'static str, id: &'static str) {
         let bound = Bound::new(keys.to_owned(), id).expect("the app's own keys can be read");
-        let same = |b: &Bound| b.chord.same_keys(&bound.chord, KeyPlatform::current());
-        let taken = self.keys.iter().any(|b| same(b) && clash(id, b.id));
+        let taken = (self.keys.iter()).any(|b| b.keys.overlaps(&bound.keys) && clash(id, b.id));
         assert!(!taken, "{keys} bound twice");
         self.keys.push(bound);
     }
@@ -453,7 +819,7 @@ impl Commands {
 
     #[cfg(test)]
     pub fn for_keys(&self, keys: &str) -> Option<&'static str> {
-        self.keys.iter().find(|b| b.keys == keys).map(|b| b.id)
+        self.keys.iter().find(|b| b.text == keys).map(|b| b.id)
     }
 
     /// Takes the place of the user's keys before. Whatever may not have one is left out.
@@ -479,28 +845,41 @@ impl Commands {
         let bindable = self.bindable(id).is_some();
         let mut users = self.user.iter().filter(|b| bindable && b.id == id);
         let mut defaults = self.keys.iter().filter(|b| b.id == id);
-        (users.next().or_else(|| defaults.find(|b| !self.hidden(b)))).map(|b| b.keys.as_str())
+        (users.next().or_else(|| defaults.find(|b| !self.hidden(b)))).map(|b| b.text.as_str())
     }
 
-    /// Whether the user's keys take this default one in every place where its command applies.
+    /// Whether the user's keys take this default one in every place where its command applies. One
+    /// that is a first step takes all chords that begin with it, and a chord takes its first step.
     fn hidden(&self, default: &Bound) -> bool {
-        let same = |b: &&Bound| b.chord.same_keys(&default.chord, KeyPlatform::current());
+        let same = |b: &&Bound| b.keys.overlaps(&default.keys);
         let taken: Vec<_> = self.user.iter().filter(same).collect();
-        let mut places = PLACES.iter().filter(|&&p| applies(default.id, p));
-        places.all(|&p| taken.iter().any(|b| applies(b.id, p)))
+        let mut places = PLACES.iter().filter(|&&p| default.works(p));
+        places.all(|&p| taken.iter().any(|b| b.works(p)))
     }
 
-    /// The command that this key runs in `place`: the user's keys first, then the defaults.
-    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx, place: Place) -> Option<&'static str> {
-        // With AltGr, which is Ctrl+Alt to Windows, it is a character being typed.
-        if ev.mods.ctrl && ev.mods.alt && matches!(&ev.key, Key::Text(t) if t != " ") {
-            return None;
-        }
-        let hit = |b: &&Bound| applies(b.id, place) && b.chord.matches_tx(ev, tx);
+    /// What this key does in `place`, after `first` if that was the first step of two. The user's
+    /// keys come first, then the defaults.
+    pub fn press(&self, first: Option<&Step>, ev: &KeyEvent, tx: &Tx, place: Place) -> Press {
+        let hit = |b: &&Bound| {
+            !b.shown && b.works(place) && b.keys.next(first).is_some_and(|s| s.matches(ev, tx))
+        };
         // Both lists hold no approval; this is for the day when one gets in.
-        let mut users = (self.user.iter().filter(hit)).filter_map(|b| self.bindable(b.id));
+        let mut users = (self.user.iter()).filter(|b| self.bindable(b.id).is_some() && hit(b));
         let mut defaults = self.keys.iter().filter(|b| !approves(b.id) && hit(b));
-        users.next().or_else(|| defaults.next().map(|b| b.id))
+        match users.next().or_else(|| defaults.next()) {
+            Some(b) if first.is_none() && b.keys.second.is_some() => Press::Wait(b.keys.first),
+            Some(b) => Press::Run(b.id),
+            None => Press::Nothing,
+        }
+    }
+
+    /// The command that this key alone runs in `place`.
+    #[cfg(test)]
+    pub fn for_event(&self, ev: &KeyEvent, tx: &Tx, place: Place) -> Option<&'static str> {
+        match self.press(None, ev, tx, place) {
+            Press::Run(id) => Some(id),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -530,7 +909,7 @@ impl Commands {
 
 /// "mod+shift+p" as this system writes it: "Ctrl+Shift+P".
 pub fn chord_label(keys: &str) -> String {
-    Chord::parse(keys).map_or_else(|_| keys.to_owned(), |c| c.label())
+    Keys::parse(keys).map_or_else(|| keys.to_owned(), |k| k.label())
 }
 
 #[cfg(test)]
@@ -593,6 +972,171 @@ mod tests {
         let commands = Commands::default_set();
         for Bound { id, .. } in &commands.keys {
             assert!(commands.all().iter().any(|c| c.id == *id), "{id}");
+        }
+    }
+
+    /// The keys that VS Code has on Windows for what this app can do.
+    #[test]
+    fn default_keys_are_vs_codes() {
+        let commands = Commands::default_set();
+        let table = [
+            ("mod+shift+p", "workbench.action.showCommands"),
+            ("f1", "workbench.action.showCommands"),
+            ("mod+p", "workbench.action.quickOpen"),
+            ("mod+,", "workbench.action.openSettings"),
+            ("mod+k mod+s", "workbench.action.openGlobalKeybindingsFile"),
+            ("mod+w", "workbench.action.closeActiveEditor"),
+            ("mod+f4", "workbench.action.closeActiveEditor"),
+            ("mod+k mod+w", "workbench.action.closeAllEditors"),
+            ("mod+k u", "workbench.action.closeUnmodifiedEditors"),
+            ("mod+shift+t", "workbench.action.reopenClosedEditor"),
+            ("mod+k f", "workbench.action.closeFolder"),
+            ("mod+shift+w", "workbench.action.closeWindow"),
+            ("mod+n", "workbench.action.files.newUntitledFile"),
+            ("mod+o", "workbench.action.files.openFile"),
+            ("mod+k mod+o", "workbench.action.files.openFolder"),
+            ("mod+s", "workbench.action.files.save"),
+            ("mod+shift+s", "workbench.action.files.saveAs"),
+            ("mod+k s", "workbench.action.files.saveAll"),
+            ("mod+k p", "workbench.action.files.copyPathOfActiveFile"),
+            (
+                "mod+k r",
+                "workbench.action.files.revealActiveFileInWindows",
+            ),
+            ("mod+b", "workbench.action.toggleSidebarVisibility"),
+            ("mod+alt+b", "workbench.action.toggleAuxiliaryBar"),
+            ("mod+j", "workbench.action.togglePanel"),
+            ("mod+`", TOGGLE_TERMINAL),
+            ("mod+shift+`", "workbench.action.terminal.new"),
+            ("mod+shift+c", COPY),
+            ("mod+shift+v", PASTE),
+            ("mod+shift+e", "workbench.view.explorer"),
+            ("mod+shift+f", "workbench.action.findInFiles"),
+            ("mod+shift+h", "workbench.action.replaceInFiles"),
+            ("mod+shift+g", "workbench.view.scm"),
+            ("mod+alt+i", "workbench.action.chat.open"),
+            ("alt+z", "editor.action.toggleWordWrap"),
+            ("mod+=", "editor.action.fontZoomIn"),
+            ("mod+-", "editor.action.fontZoomOut"),
+            ("mod+numpad0", "editor.action.fontZoomReset"),
+            ("f11", "workbench.action.toggleFullScreen"),
+            ("mod+g", "workbench.action.gotoLine"),
+            ("mod+tab", "workbench.action.nextEditor"),
+            ("mod+shift+tab", "workbench.action.previousEditor"),
+            ("mod+pagedown", "workbench.action.nextEditor"),
+            ("mod+pageup", "workbench.action.previousEditor"),
+            ("alt+1", "workbench.action.openEditorAtIndex1"),
+            ("alt+9", "workbench.action.openEditorAtIndex9"),
+            ("alt+0", "workbench.action.lastEditorInGroup"),
+            ("mod+0", "workbench.action.focusSideBar"),
+            ("mod+1", FOCUS_EDITOR),
+            ("mod+f", "actions.find"),
+            ("mod+h", "editor.action.startFindReplaceAction"),
+            ("f3", "editor.action.nextMatchFindAction"),
+            ("shift+f3", "editor.action.previousMatchFindAction"),
+            ("alt+c", "toggleFindCaseSensitive"),
+            ("alt+w", "toggleFindWholeWord"),
+            ("alt+r", "toggleFindRegex"),
+            ("mod+i", "openide.inlineEdit.start"),
+            ("mod+/", "editor.action.commentLine"),
+            ("shift+alt+a", "editor.action.blockComment"),
+            ("alt+up", "editor.action.moveLinesUpAction"),
+            ("alt+down", "editor.action.moveLinesDownAction"),
+            ("shift+alt+up", "editor.action.copyLinesUpAction"),
+            ("shift+alt+down", "editor.action.copyLinesDownAction"),
+            ("mod+shift+k", "editor.action.deleteLines"),
+            ("mod+enter", "editor.action.insertLineAfter"),
+            ("mod+shift+enter", "editor.action.insertLineBefore"),
+            ("mod+]", "editor.action.indentLines"),
+            ("mod+[", "editor.action.outdentLines"),
+            ("mod+l", "expandLineSelection"),
+            ("mod+shift+\\", "editor.action.jumpToBracket"),
+            ("mod+z", "undo"),
+            ("mod+y", "redo"),
+            ("mod+x", "editor.action.clipboardCutAction"),
+            ("mod+a", "editor.action.selectAll"),
+            ("f2", "renameFile"),
+            ("delete", "deleteFile"),
+            ("shift+alt+c", "copyFilePath"),
+        ];
+        for (keys, id) in table {
+            assert_eq!(commands.for_keys(keys), Some(id), "{keys}");
+        }
+        // One key for two places.
+        for (keys, ids) in [
+            (
+                "mod+c",
+                ["filesExplorer.copy", "editor.action.clipboardCopyAction"],
+            ),
+            (
+                "mod+v",
+                ["filesExplorer.paste", "editor.action.clipboardPasteAction"],
+            ),
+        ] {
+            let bound = commands.keys.iter().filter(|b| b.text == keys);
+            assert_eq!(bound.map(|b| b.id).collect::<Vec<_>>(), ids);
+        }
+        // Menus and the palette show the first.
+        for (id, keys) in [
+            ("workbench.action.showCommands", "mod+shift+p"),
+            ("workbench.action.closeActiveEditor", "mod+w"),
+            ("workbench.action.nextEditor", "mod+pagedown"),
+            ("editor.action.fontZoomIn", "mod+="),
+            ("undo", "mod+z"),
+            ("editor.action.clipboardCopyAction", "mod+c"),
+        ] {
+            assert_eq!(commands.keys_for(id), Some(keys));
+        }
+        // Kept for what is still to come. They do nothing, also as a step.
+        for keys in [
+            "f12",
+            "alt+f12",
+            "shift+f12",
+            "ctrl+space",
+            "ctrl+shift+space",
+            "ctrl+.",
+            "shift+alt+f",
+            "ctrl+k ctrl+f",
+            "ctrl+\\",
+            "ctrl+2",
+            "ctrl+3",
+            "ctrl+k ctrl+left",
+            "ctrl+k ctrl+right",
+            "f5",
+            "f9",
+            "f8",
+            "shift+f8",
+            "ctrl+shift+m",
+            "alt+left",
+            "alt+right",
+        ] {
+            let kept = Keys::parse(keys).unwrap();
+            assert!(
+                !commands.keys.iter().any(|b| b.keys.overlaps(&kept)),
+                "{keys}"
+            );
+        }
+        assert!(!applies("renameFile", Place::Editor));
+    }
+
+    /// Their keys are shown, and pressed they go to the field, whichever it is.
+    #[test]
+    fn a_field_keeps_its_own_keys() {
+        let commands = Commands::default_set();
+        for key in ['z', 'y', 'x', 'c', 'v', 'a'] {
+            for place in [
+                Place::Editor,
+                Place::Find,
+                Place::Terminal,
+                Place::Elsewhere,
+            ] {
+                let ev = event(rune::Key::Command(key), CTRL);
+                assert_eq!(
+                    commands.for_event(&ev, &Tx::default(), place),
+                    None,
+                    "{key}"
+                );
+            }
         }
     }
 
@@ -742,7 +1286,21 @@ mod tests {
                 let got = commands.for_event(&f9, &Tx::default(), place);
                 assert_eq!(got, applies(id, place).then_some(id), "{id} {place:?}");
             }
-            let few = [TOGGLE_TERMINAL, FOCUS_EDITOR].contains(&id);
+            let few = [
+                TOGGLE_TERMINAL,
+                FOCUS_EDITOR,
+                "workbench.action.showCommands",
+                "workbench.action.quickOpen",
+                "workbench.action.terminal.new",
+                "workbench.action.togglePanel",
+                "workbench.action.toggleSidebarVisibility",
+                "workbench.view.explorer",
+                "workbench.action.findInFiles",
+                "workbench.view.scm",
+                "workbench.action.nextEditor",
+                "workbench.action.previousEditor",
+            ]
+            .contains(&id);
             assert_eq!(applies(id, Place::Terminal), few, "{id}");
         }
     }
