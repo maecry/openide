@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 pub const MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
@@ -169,16 +169,43 @@ pub fn in_git_repo(folder: &Path) -> bool {
     folder.ancestors().any(has)
 }
 
-/// Walks a folder by the rules of git, or without git by those of its own `.gitignore` files. Every
-/// walk of the app starts here.
-pub fn walk(folder: &Path, git: bool) -> ignore::WalkBuilder {
+/// Whether a walk may ask for the rules in `folder`: it would follow a link there, which may lead to
+/// another computer.
+pub fn has_plain_rules(folder: &Path) -> bool {
+    let link = |name| {
+        let meta = folder.join(name).symlink_metadata();
+        meta.is_ok_and(|m| m.is_symlink())
+    };
+    ![".gitignore", ".ignore", ".git", ".jj"]
+        .into_iter()
+        .any(link)
+}
+
+/// Walks what `shown` lets through, by the rules of git, or without git by those of the folder's own
+/// `.gitignore` files. Every walk of the app starts here. A folder whose rules are behind a link is
+/// left out; if it is `folder` itself or one above it, no rules count at all.
+///
+/// The builder has room for one filter only: another `filter_entry` lets these folders in again.
+pub fn walk(
+    folder: &Path,
+    git: bool,
+    shown: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) -> ignore::WalkBuilder {
     let mut walk = ignore::WalkBuilder::new(folder);
+    // Not `parents`: the builder reads those above also without it.
+    let rules = folder.ancestors().all(has_plain_rules);
+    let is_dir = |e: &ignore::DirEntry| e.file_type().is_some_and(|t| t.is_dir());
     walk.hidden(false)
         .require_git(git)
         .parents(git)
         // For `.git/info/exclude` the walk would go where a `.git` file points to, which may be
         // another computer.
-        .git_exclude(false);
+        .git_exclude(false)
+        .ignore(rules)
+        .git_ignore(rules)
+        .filter_entry(move |e| {
+            e.depth() == 0 || shown(e) && (!is_dir(e) || has_plain_rules(e.path()))
+        });
     walk
 }
 
@@ -187,8 +214,8 @@ pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String
         return Err("query must not be empty".into());
     }
     let git = in_git_repo(ws.root());
-    let walk = walk(ws.root(), git)
-        .filter_entry(|e| !is_git(e.file_name()) && (e.depth() == 0 || !is_temp(e.file_name())))
+    let shown = |e: &ignore::DirEntry| !is_git(e.file_name()) && !is_temp(e.file_name());
+    let walk = walk(ws.root(), git, shown)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
     let mut out = String::new();
@@ -462,6 +489,41 @@ impl Group {
     }
 }
 
+/// Held while a program is started. Windows makes a process first and lets it run after that: if this
+/// one ends in between, the other stays for good and never runs.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Starts a program after `prepare`. All programs but those in the terminal start here.
+// shortcut: if this process is killed or crashes in the middle of a start, a process that never ran
+// can still stay; give CreateProcess the job itself (PROC_THREAD_ATTRIBUTE_JOB_LIST) once Rust has
+// `spawn_with_attributes`.
+pub fn start(command: &mut Command) -> std::io::Result<(Child, Group)> {
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(last: extern "C" fn()) -> i32;
+        }
+        extern "C" fn last() {
+            start_no_more();
+        }
+        // SAFETY: `last` does not unwind.
+        unsafe { atexit(last) };
+    });
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = command.spawn()?;
+    let group = Group::of(&child);
+    Ok((child, group))
+}
+
+/// The last thing before the process ends: waits for a start that is under way, and lets no other
+/// begin. Whoever tries waits until the end.
+pub fn start_no_more() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        std::mem::forget(STARTING.lock().unwrap_or_else(PoisonError::into_inner));
+    });
+}
+
 /// Ends a child started after `prepare`, with what runs below it. On Windows it does not find what
 /// was started by a program that has ended: `Group` does.
 pub fn kill_tree(child: &mut Child) {
@@ -477,11 +539,13 @@ pub fn kill_tree(child: &mut Child) {
     };
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut killer, 0x0800_0000);
-    let _ = killer
+    killer
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    if let Ok((mut killer, _group)) = start(&mut killer) {
+        let _ = killer.wait();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -517,8 +581,7 @@ pub fn run_command(
         .stdout(writer.try_clone().map_err(err)?)
         .stderr(writer);
     prepare(&mut command, scrub_env);
-    let mut child = command.spawn().map_err(err)?;
-    let group = Group::of(&child);
+    let (mut child, group) = start(&mut command).map_err(err)?;
     drop(command); // closes our copies of the write end, so the reader can see EOF
 
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -861,6 +924,52 @@ mod tests {
         put(&w, "repo/a.txt", "needle\n");
         let repo = Workspace::new(&w.root().join("repo")).unwrap();
         assert_eq!(search(&repo, "needle").unwrap(), "a.txt:1: needle");
+    }
+
+    #[test]
+    fn rules_behind_links_are_not_read() {
+        let (_d, w) = ws();
+        put(&w, "sub/.gitignore", "b.txt\n");
+        for file in ["a.txt", "b.txt", "sub/a.txt", "sub/b.txt", "deep/a.txt"] {
+            put(&w, file, "needle\n");
+        }
+        let hits = |root: &Path| {
+            let ws = Workspace::new(root).unwrap();
+            let found = search(&ws, "needle").unwrap();
+            found
+                .lines()
+                .map(|l| l.split(':').next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hits(w.root()),
+            ["a.txt", "b.txt", "deep/a.txt", "sub/a.txt"]
+        );
+        let link = |at: &str| {
+            let at = w.root().join(at.split('/').collect::<PathBuf>());
+            crate::workspace::tests::link_dir(&w.root().join("deep"), &at)
+        };
+        for name in [".gitignore", ".ignore", ".git", ".jj"] {
+            let at = format!("sub/x/{name}");
+            put(&w, "sub/x/a.txt", "needle\n");
+            if !link(&at) {
+                println!("no links: not tested");
+                return;
+            }
+            assert_eq!(
+                hits(w.root()),
+                ["a.txt", "b.txt", "deep/a.txt", "sub/a.txt"],
+                "{name}"
+            );
+            fs::remove_dir_all(w.root().join("sub/x")).unwrap();
+        }
+        // In the folder itself or above it: no rules at all.
+        assert!(link(".ignore"));
+        assert_eq!(hits(&w.root().join("sub")), ["a.txt", "b.txt"]);
+        assert_eq!(
+            hits(w.root()),
+            ["a.txt", "b.txt", "deep/a.txt", "sub/a.txt", "sub/b.txt"]
+        );
     }
 
     #[test]

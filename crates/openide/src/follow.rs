@@ -742,7 +742,7 @@ fn work(job: Job) -> Done {
 fn read(repo: &Repo, mut looks: Vec<Look>) -> Batch {
     let root = &repo.root;
     for look in &mut looks {
-        let written = || fs::metadata(&look.path).and_then(|m| m.modified()).ok();
+        let written = || look.path.symlink_metadata().and_then(|m| m.modified()).ok();
         look.record |= look.own_until.is_some_and(|own| written() > Some(own));
     }
     // The user's own, which a job may write by the thousand, must not use up the limit.
@@ -755,18 +755,24 @@ fn read(repo: &Repo, mut looks: Vec<Look>) -> Batch {
     let shown = not_ignored(root, &looks);
     let mut ask_git = true;
     for look in looks {
-        let gone = look.path.symlink_metadata().is_err();
+        let meta = look.path.symlink_metadata();
+        // Where it leads is not looked at: that may be another computer.
+        if meta.as_ref().is_ok_and(fs::Metadata::is_symlink) {
+            batch.unread.push(look.path);
+            continue;
+        }
+        let gone = meta.is_err();
         let was_there =
             look.existed == Some(true) || look.open.is_some() || look.known || look.wrote.is_some();
-        // The second also refuses a link that leads out of the folder.
+        // The second also refuses a way that leads out of the folder.
         let follow = if gone {
             was_there
         } else {
             shown.contains(&look.path)
         } && ws.resolve_new(&look.path.to_string_lossy()).is_ok();
-        let file = fs::metadata(&look.path).ok().filter(|m| m.is_file());
-        if !follow || !gone && file.is_none_or(|m| m.len() > MAX_TEXT as u64) {
-            batch.missed |= follow && look.path.is_file();
+        let file = meta.ok().filter(|m| m.is_file());
+        if !follow || !gone && file.as_ref().is_none_or(|m| m.len() > MAX_TEXT as u64) {
+            batch.missed |= follow && file.is_some();
             batch.unread.push(look.path);
             continue;
         }
@@ -819,10 +825,7 @@ fn not_ignored(root: &Path, looks: &[Look]) -> HashSet<PathBuf> {
         .flat_map(|l| l.path.ancestors().take_while(|p| *p != root))
         .map(Path::to_owned)
         .collect();
-    explorer::walker(root)
-        .filter_entry(move |e| {
-            e.depth() == 0 || !explorer::hidden(e.file_name()) && wanted.contains(e.path())
-        })
+    explorer::walker_in(root, move |e| wanted.contains(e.path()))
         .build()
         .flatten()
         .map(|e| e.into_path())

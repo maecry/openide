@@ -58,8 +58,8 @@ impl FileList {
                 .build()
                 .flatten()
                 .filter(|e| {
-                    e.file_type()
-                        .is_some_and(|t| t.is_file() || t.is_symlink() && e.path().is_file())
+                    let kind = e.file_type();
+                    kind.is_some_and(|t| t.is_file() || t.is_symlink()) && !explorer::is_folder(e)
                 })
                 .filter_map(|e| Some(explorer::id_of(e.path().strip_prefix(&root).ok()?)))
                 .collect();

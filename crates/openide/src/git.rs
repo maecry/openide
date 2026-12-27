@@ -2,11 +2,13 @@
 //!
 //! The folder and its `.git/config` may come from a stranger, so git gets no shell, no key and no
 //! terminal, what would run a program from there is off, and `local_only` refuses a repository that
-//! would make git contact another computer. Two things are left, as there is no switch for them.
-//! `status` runs the filters (`filter.<name>.clean` and `.process`) that the repository's own config
-//! names, and those that the `.git/config` of a checked-in submodule names (not those of another
-//! repository that is just in the folder). And a submodule's `.git` may point to a network path. So
-//! call `status` only once the user has opened Source Control.
+//! would make git contact another computer. What looks at the files also asks `index_only_here`.
+//!
+//! What is left, as there is no switch for it: `status` runs the filters (`filter.<name>.clean` and
+//! `.process`) that the repository's own config names, and those that the `.git/config` of a
+//! checked-in submodule names (not those of another repository that is just in the folder). And the
+//! `.git` and the index of such a submodule are not checked, so they can name a network path. So call
+//! `status` only once the user has opened Source Control.
 //!
 //! `stage`, `unstage`, `discard` and `commit` run filters and hooks too, as the user's own git does:
 //! only for a button that the user pressed.
@@ -21,7 +23,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use openide_agent::tools::{Group, in_git_repo, prepare};
+use openide_agent::tools::{self, in_git_repo, prepare};
 use openide_agent::workspace::is_temp;
 
 use crate::agent_panel::visible;
@@ -58,6 +60,11 @@ const STATUS_ARGS: &[&str] = &[
 const STATUS: Limit = Limit {
     time: Duration::from_secs(10),
     bytes: 8 * 1024 * 1024,
+};
+/// For the names of all files in the repository.
+const INDEX: Limit = Limit {
+    time: Duration::from_secs(10),
+    bytes: 64 * 1024 * 1024,
 };
 /// For what changes the index or the files.
 const CHANGE: Limit = Limit {
@@ -293,9 +300,13 @@ impl Check<'_> {
         self.found(place).map(Some)
     }
 
-    /// Git also looks whether a folder itself holds a repository, before it refuses that.
+    /// Git also looks whether a folder itself holds a repository, before it refuses that. Inside a
+    /// `.git` it does not refuse all of them.
     fn bare(&mut self, folder: &Path) -> Result<(), GitError> {
         if self.look(&folder.join("HEAD"), false)?.is_some() {
+            if folder.iter().any(|part| part.eq_ignore_ascii_case(".git")) {
+                return Err(unknown());
+            }
             self.common_dir(folder)?;
         }
         Ok(())
@@ -361,8 +372,8 @@ impl Check<'_> {
                     || key.starts_with(b"includeif.") && key.ends_with(b".path")
                 {
                     let place = self.setting(folder, &value)?;
-                    let place = self.found(place)?;
-                    if !configs.contains(&place) {
+                    // Git passes over one that is not there.
+                    if self.look(&place, false)?.is_some() && !configs.contains(&place) {
                         configs.push(place);
                     }
                 } else if key == b"core.worktree" {
@@ -441,7 +452,13 @@ fn home() -> Option<PathBuf> {
     }
     let mut all = all.into_iter().flatten().map(PathBuf::from);
     let first = all.next()?;
-    (first.is_absolute() && all.all(|other| other == first)).then_some(first)
+    (first.is_absolute() && all.all(|other| same_home(&other, &first))).then_some(first)
+}
+
+/// Whether two variables name one folder.
+fn same_home(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    a == b || cfg!(windows) && plain(a) == plain(b)
 }
 
 /// A key and its value.
@@ -572,11 +589,10 @@ fn start(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended
     git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = git.spawn().map_err(|e| match e.kind() {
+    let (mut child, group) = tools::start(&mut git).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => GitError::Missing,
         _ => failed(&e.to_string()),
     })?;
-    let group = Group::of(&child);
 
     if let Some(mut stdin) = child.stdin.take() {
         let input = input.to_vec();
@@ -741,8 +757,28 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
     status
 }
 
+/// Refuses an index with a name that is no place in the repository. Git itself makes none, but
+/// believes the file, and what looks at the files would ask another computer for `//host/share/x`.
+fn index_only_here(repo: &Repo) -> Result<(), GitError> {
+    // All of the repository, also if the open folder is below its root.
+    let args = ["--no-literal-pathspecs", "ls-files", "-z", "--", ":/"];
+    let names = run(repo, &args, b"", INDEX)?;
+    let elsewhere = |name: &[u8]| {
+        let drive = str::from_utf8(name).is_ok_and(|n| n.chars().nth(1) == Some(':'));
+        name.starts_with(b"/")
+            || name.split(|b| *b == b'/').any(|part| part == b"..")
+            // To Windows that is another `/`.
+            || cfg!(windows) && (drive || name.contains(&b'\\'))
+    };
+    match names.split(|b| *b == 0).any(elsewhere) {
+        true => Err(unknown()),
+        false => Ok(()),
+    }
+}
+
 /// What changed in the open folder. May run filters that the repository names, see above.
 pub fn status(repo: &Repo) -> Result<Status, GitError> {
+    index_only_here(repo)?;
     let prefix = text(run(repo, &["rev-parse", "--show-prefix"], b"", BLOB)?)?;
     let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
     Ok(parse_status(&run(repo, STATUS_ARGS, b"", STATUS)?, prefix))
@@ -802,6 +838,7 @@ fn in_folder(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
 /// Runs `args` on just these files.
 fn change(repo: &Repo, args: &[&str], paths: &[String]) -> Result<(), GitError> {
     in_folder(repo, paths)?;
+    index_only_here(repo)?;
     // Git would take no names for all files.
     if paths.is_empty() {
         return Ok(());
@@ -829,6 +866,7 @@ pub fn discard(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
 /// Commits what is staged, in all of the repository.
 pub fn commit(repo: &Repo, message: &str) -> Result<(), GitError> {
     in_folder(repo, &[])?;
+    index_only_here(repo)?;
     let args = [
         // Else the hooks could name no files by a pattern.
         "--no-literal-pathspecs",
@@ -1115,12 +1153,11 @@ mod tests {
     fn what_git_may_read_in_another_way_is_refused() {
         const HOST: &[u8] = b"[include]\npath = //198.51.100.N/x\n";
         let include = |value: &str| format!("[include]\npath = {value}\n").into_bytes();
-        let [spaced, drive, prefix, user, absent, control, dots] = [
+        let [spaced, drive, prefix, user, control, dots] = [
             "\" evil\"",
             "C:evil",
             "%(prefix)/evil",
             "~nobody/evil",
-            "absent",
             "\"ev\\til\"",
             "evil.",
         ]
@@ -1154,7 +1191,6 @@ mod tests {
             &[(".git/more", &drive), ("evil", HOST)],
             &[(".git/more", &prefix)],
             &[(".git/more", &user)],
-            &[(".git/more", &absent)],
             &[(".git/more", &control)],
             &[(".git/more", &dots), (".git/evil", HOST)],
             &[(".git/commondir", b"a\nb")],
@@ -1305,6 +1341,157 @@ mod tests {
         fs::write(plain.path().join("commondir"), "//203.0.113.97/x\n").unwrap();
         let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
         assert!(unchecked(&got), "{got:?}");
+    }
+
+    #[test]
+    fn a_folder_in_the_git_folder_is_refused() {
+        // For these git makes an exception and takes them for repositories.
+        for (n, name) in ["modules", "worktrees"].iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let inner = dir.path().join(".git").join(name).join("m");
+            for folder in ["objects", "refs", "below"] {
+                fs::create_dir_all(inner.join(folder)).unwrap();
+            }
+            fs::write(inner.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let host = format!("[include]\npath = //198.51.100.{}/x", 110 + n);
+            fs::write(inner.join("config"), host).unwrap();
+            for root in [inner.join("below"), inner] {
+                let repo = Repo {
+                    root,
+                    scrub_env: Vec::new(),
+                };
+                let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+                if got == Err(GitError::Missing) {
+                    return;
+                }
+                assert!(unchecked(&got), "{name}: {got:?}");
+            }
+        }
+    }
+
+    /// Writes an index with this one entry, which git itself would not do.
+    fn write_index(dir: &Path, mode: u32, name: &str) {
+        let mut index = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+        index.extend([0; 24]);
+        index.extend(mode.to_be_bytes());
+        // User, group and size, then the id of the text.
+        index.extend([0; 12]);
+        index.extend([7; 20]);
+        index.extend((name.len() as u16).to_be_bytes());
+        index.extend(name.as_bytes());
+        index.resize(12 + (62 + name.len() + 8) / 8 * 8, 0);
+        // The checksum, which git looks at in `fsck` only.
+        index.extend([0; 20]);
+        fs::write(dir.join(".git/index"), index).unwrap();
+    }
+
+    #[test]
+    fn an_index_that_names_another_computer_is_refused() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let paths = ["a.txt".to_owned()];
+        let mut names = vec![
+            (0o100644, r"\\HOST\s\x"),
+            (0o100644, "//HOST/s/x"),
+            (0o160000, "//HOST/s/x"),
+        ];
+        if cfg!(windows) {
+            names.extend([(0o100644, r"\\?\UNC\HOST\s\x"), (0o100644, r"a\..\..\x")]);
+            names.extend([(0o100644, "C:/x"), (0o100644, "a/../../x")]);
+        }
+        for (n, (mode, name)) in names.into_iter().enumerate() {
+            let refuses = |what: &str, call: &dyn Fn() -> Result<(), GitError>, n: usize| {
+                let host = format!("192.0.2.{}", 120 + n);
+                write_index(dir.path(), mode, &name.replace("HOST", &host));
+                let start = Instant::now();
+                let got = call();
+                assert!(unchecked(&got), "{what} {name}: {got:?}");
+                assert!(
+                    start.elapsed() < Duration::from_millis(1500),
+                    "{what} {name}"
+                );
+            };
+            refuses("status", &|| status(&repo).map(drop), n * 5);
+            refuses("stage", &|| stage(&repo, &paths), n * 5 + 1);
+            refuses("unstage", &|| unstage(&repo, &paths), n * 5 + 2);
+            refuses("discard", &|| discard(&repo, &paths), n * 5 + 3);
+            refuses("commit", &|| commit(&repo, "x"), n * 5 + 4);
+        }
+        write_index(dir.path(), 0o100644, "sub/b c:d.txt");
+        assert_eq!(index_only_here(&repo), Ok(()));
+    }
+
+    #[test]
+    fn an_include_of_a_missing_file_does_not_count_until_it_is_there() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        testing::git(&repo, &["config", "include.path", "../.gitconfig.local"]);
+        assert_eq!(head(&repo).as_deref(), Some("main"));
+        let host = "[include]\npath = //198.51.100.120/x";
+        fs::write(dir.path().join(".gitconfig.local"), host).unwrap();
+        let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+        assert!(unchecked(&got), "{got:?}");
+    }
+
+    #[test]
+    fn one_home_may_be_written_in_two_ways() {
+        let same = |a: &str, b: &str| same_home(Path::new(a), Path::new(b));
+        assert!(same("/home/a", "/home/a") && !same("/home/a", "/home/b"));
+        let windows = same("C:\\Users\\\u{dc}n", "c:/users/\u{fc}n");
+        assert_eq!(windows, cfg!(windows));
+    }
+
+    /// Windows starts a program in two steps. A process that ended between them left one behind
+    /// that never ran.
+    #[test]
+    fn a_process_that_ends_leaves_no_git_that_never_ran() {
+        const WORD: &str = "OPENIDE_TEST_LEFT";
+        if let Ok(word) = std::env::var(WORD) {
+            // In the process that ends.
+            for _ in 0..4 {
+                let word = word.clone();
+                std::thread::spawn(move || {
+                    let repo = Repo {
+                        root: std::env::temp_dir(),
+                        scrub_env: Vec::new(),
+                    };
+                    while start(&repo, &["rev-parse", &word], b"", BLOB).is_ok() {}
+                });
+            }
+            std::thread::sleep(Duration::from_millis(std::process::id() as u64 % 23 + 5));
+            return;
+        }
+        let word = format!("openide-left-{}", std::process::id());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        let mut this = Command::new(std::env::current_exe().unwrap());
+                        this.args([
+                            "--exact",
+                            "git::tests::a_process_that_ends_leaves_no_git_that_never_ran",
+                        ]);
+                        this.env(WORD, &word)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        this.status().unwrap();
+                    }
+                });
+            }
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut system = System::new().unwrap();
+        let cmd = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, cmd);
+        let has = |p: &&sysinfo::Process| p.cmd().iter().any(|a| a.to_string_lossy() == *word);
+        let left: Vec<_> = system.processes().values().filter(has).collect();
+        left.iter().for_each(|p| {
+            p.kill();
+        });
+        assert_eq!(left.len(), 0);
     }
 
     #[test]

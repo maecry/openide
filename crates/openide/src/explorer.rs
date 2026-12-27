@@ -6,9 +6,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
 use ignore::gitignore::Gitignore;
-use openide_agent::tools::{self, in_git_repo};
+use ignore::{DirEntry, WalkBuilder};
+use openide_agent::tools::{self, has_plain_rules, in_git_repo};
 use openide_agent::workspace::{Workspace, is_temp};
 use rune::{DragPayload, El, PayloadHover, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
@@ -38,15 +38,30 @@ pub fn open(root: &Path) -> Result<Files, ignore::Error> {
 
 /// Visits what the app shows of the opened folder: everything but `hidden` and what git ignores.
 pub fn walker(root: &Path) -> WalkBuilder {
-    walk(root, in_git_repo(root))
+    walker_in(root, |_| true)
 }
 
-/// `git`: whether the opened folder is in a repository.
-fn walk(dir: &Path, git: bool) -> WalkBuilder {
-    let mut walk = tools::walk(dir, git);
-    walk.ignore(false)
-        .filter_entry(|e| e.depth() == 0 || !hidden(e.file_name()));
+/// The same for what `wanted` lets through.
+pub fn walker_in(
+    root: &Path,
+    wanted: impl Fn(&DirEntry) -> bool + Send + Sync + 'static,
+) -> WalkBuilder {
+    let shown = move |e: &DirEntry| !hidden(e.file_name()) && wanted(e);
+    let mut walk = tools::walk(root, in_git_repo(root), shown);
+    walk.ignore(false);
     walk
+}
+
+/// Whether a click opens this as a folder. Where a link leads is not looked at on Windows, as it may
+/// be another computer.
+pub fn is_folder(entry: &DirEntry) -> bool {
+    entry.file_type().is_some_and(|t| {
+        #[cfg(windows)]
+        let link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&t);
+        #[cfg(not(windows))]
+        let link = t.is_symlink() && entry.path().is_dir();
+        t.is_dir() || link
+    })
 }
 
 /// What the app never shows, by name: `.git`, and what a crash left of a `bulk::write_whole`.
@@ -68,13 +83,19 @@ pub fn load(files: &mut Files, root: &Path, id: Option<&str>) -> Result<(), igno
     let rules: Vec<_> = dir
         .ancestors()
         .take_while(|above| !git && above.starts_with(root))
+        .filter(|above| has_plain_rules(above))
         .map(|above| Gitignore::new(above.join(".gitignore")).0)
         .collect();
     let hidden = |path: &Path, is_dir| {
         let mut found = rules.iter().map(|r| r.matched(path, is_dir));
         found.find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
     };
-    let walk = walk(&dir, git).max_depth(Some(1)).build();
+    // The rules of the folders in it are not read, so one with a link there can show.
+    let walk = tools::walk(&dir, git, |_| true)
+        .ignore(false)
+        .filter_entry(|e| e.depth() == 0 || !self::hidden(e.file_name()))
+        .max_depth(Some(1))
+        .build();
     let mut nodes = Vec::new();
     for entry in walk {
         let entry = entry?;
@@ -84,8 +105,7 @@ pub fn load(files: &mut Files, root: &Path, id: Option<&str>) -> Result<(), igno
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = id.map_or(name.clone(), |id| format!("{id}/{name}"));
-        // `is_dir` on the path, not the entry: a link to a folder opens as one.
-        let dir = entry.path().is_dir();
+        let dir = is_folder(&entry);
         nodes.push(FileNode {
             name,
             path,
@@ -663,6 +683,47 @@ mod tests {
 
     fn names(files: &Files, id: Option<&str>) -> Vec<String> {
         files.children(id).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn links_are_not_followed_on_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, out) = (dir.path().join("work"), dir.path().join("out"));
+        for folder in [&work.join("sub"), &work.join("plain"), &out] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("a.txt"), "").unwrap();
+        }
+        fs::write(work.join(".gitignore"), "plain\n").unwrap();
+        // Links to files need a right that is not there on every machine, so links to folders.
+        for link in [
+            work.join("link"),
+            work.join("gone"),
+            work.join("sub").join(".gitignore"),
+        ] {
+            if !crate::testing::link_dir(&out, &link) {
+                println!("no links: not tested");
+                return;
+            }
+        }
+        let walked = |root: &Path| {
+            let mut ids: Vec<_> = walker(root)
+                .build()
+                .flatten()
+                .map(|e| id_of(e.path().strip_prefix(root).unwrap()))
+                .collect();
+            ids.sort();
+            ids
+        };
+        // Its rules would be read through the link.
+        assert_eq!(walked(&work), ["", ".gitignore", "gone", "link"]);
+        assert!(walked(&work.join("sub")).contains(&"a.txt".to_owned()));
+
+        // Without what they lead to, folders are still known by the links alone.
+        fs::rename(&out, dir.path().join("moved")).unwrap();
+        let files = open(&work).unwrap();
+        let is_branch = |id| files.is_branch(id) == cfg!(windows);
+        assert!(is_branch("link") && is_branch("gone"));
+        assert!(files.is_branch("sub") && !files.contains("plain"));
     }
 
     #[test]

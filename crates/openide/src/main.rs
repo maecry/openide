@@ -47,6 +47,7 @@ fn init() -> app::Ide {
 }
 
 fn main() {
+    rune::fast_exit(openide_agent::tools::start_no_more);
     App::new(AppSpec {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,

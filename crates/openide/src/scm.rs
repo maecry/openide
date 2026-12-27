@@ -279,7 +279,8 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
                 let meta = repo.root.join(p).symlink_metadata();
                 meta.is_ok_and(|m| m.is_dir())
             };
-            let other = |p: &String| folder(p) || leads_out(&repo.root, p);
+            // In this order, as a name may be a place on another computer.
+            let other = |p: &String| leads_out(&repo.root, p) || folder(p);
             let (left, go): (_, Vec<_>) = paths.iter().cloned().partition(other);
             rest.left = left;
             git::stage(repo, &go)?;
