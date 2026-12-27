@@ -2,12 +2,14 @@
 
 use std::time::Instant;
 
-use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
-use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit, file_icon};
 use rune_theme_opencode::icons;
 
-use crate::app::{Effect, Ide, run_command};
+use crate::agent_panel::visible;
+use crate::app::{Effect, Ide, name, run_command};
+use crate::doc::Doc;
 use crate::{find, follow, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
@@ -41,7 +43,10 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
     }
     let mut parts = Vec::new();
     if !s.docs.is_empty() {
-        parts.push(tabs(s, strip_width, k));
+        parts.push(tabs(s, &s.docs, s.active_doc(), strip_width, k));
+    }
+    if let Some(doc) = s.active_doc() {
+        parts.push(breadcrumbs(s, doc, k));
     }
     let covered = s.scm.shown.is_some();
     if !covered {
@@ -156,9 +161,28 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         .children(scm_view::change_view(s, bars, k))
 }
 
-fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
-    let active = s.active_doc().map(|d| s.tab_id(&d.path));
-    let items = s.docs.iter().map(|d| {
+/// Height of a tab.
+const TAB: f32 = 35.0;
+
+/// The active tab goes on into the editor below it: its background, and a line at the top. Its close
+/// button always shows.
+fn active_tab(mut tab: El, unsaved: bool, k: &Kit) -> El {
+    for part in &mut tab.children {
+        // A dot has the place of the button until the pointer comes.
+        if part.key_ref() == Some("close") && !unsaved {
+            *part = std::mem::replace(part, el()).group_opacity(1.0, 1.0);
+        }
+    }
+    let line = el().key("tab-line").h(1.0).fill(k.c.text_accent);
+    tab.child(line.pin(Some(0.0), Some(0.0), Some(0.0), None))
+}
+
+fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit) -> El {
+    let active = active.map(|d| s.tab_id(&d.path));
+    // `TabStrip` lays this over the active tab.
+    let mut look = k.clone();
+    look.c.pressed = k.c.bg_base;
+    let items = docs.iter().map(|d| {
         let id = s.tab_id(&d.path);
         let name = d
             .path
@@ -168,8 +192,13 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             .into_owned();
         let tab = TabItem::new(id.clone(), name.clone())
             .icon(file_icon(&name))
-            .help(if d.untitled { name } else { id });
-        if d.dirty() {
+            .help(if d.untitled { name } else { id.clone() });
+        let (front, unsaved) = (active.as_ref() == Some(&id), d.dirty());
+        let tab = tab.decorate(move |tab, _| match front {
+            true => active_tab(tab, unsaved, k),
+            false => tab,
+        });
+        if unsaved {
             tab.status(Some(TabItemStatus::Unread))
                 .description("Unsaved changes")
         } else {
@@ -180,6 +209,12 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .tabs(items)
         .active(active.as_deref())
         .viewport_width(width)
+        // As wide as the name.
+        .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+        .tab_max_width(f32::INFINITY)
+        .row_height(TAB)
+        .tab_radius(0.0)
+        .gap(0.0)
         .label("Open files")
         .drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
         .on_select(|s: &mut Ide, id, tx| {
@@ -195,16 +230,38 @@ fn tabs(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             run_command(s, "workbench.action.closeActiveEditor", tx);
         })
         .on_reorder(|s: &mut Ide, r: TabReorder, _| s.move_tab(r.from, r.to))
-        .build(k)
+        .build(&look)
         // Closing a tab with its button leaves the keyboard in the file tree.
         .preserve_focus_on_press(true);
+    row().w_full().h(TAB).fill(k.c.bg_deep).child(strip)
+}
+
+/// Where the document is in the open folder. A file outside it and one without a file have a name
+/// only.
+fn breadcrumbs(s: &Ide, doc: &Doc, k: &Kit) -> El {
+    let name = visible(&name(&doc.path));
+    let id = match s.is_inside(&doc.path) {
+        true => visible(&s.tab_id(&doc.path)),
+        false => String::new(),
+    };
+    let above = id.rsplit_once('/').map(|(dir, _)| {
+        text(format!("{} ›", dir.replace('/', " › ")))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .truncate_head()
+            .shrink()
+    });
+    let mark = icon(file_icon(&name), 14.0).color(k.c.icon_muted);
     row()
+        .key("editor/breadcrumbs")
         .w_full()
-        .h(40.0)
-        .px(6.0)
+        .h(22.0)
+        .px(12.0)
+        .gap(4.0)
         .center_y()
-        .fill(k.c.bg_deep)
-        .child(strip)
+        .children(above)
+        .child(mark)
+        .child(text(name).font(k.ty.small).color(k.c.text_muted))
 }
 
 fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
@@ -241,4 +298,124 @@ fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
                 .build(k)
                 .key(format!("{key}-close")),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fixture, window};
+    use rune::{ElementInfo, Runtime};
+
+    fn below(rt: &Runtime<Ide>, key: &str) -> Vec<ElementInfo> {
+        let mut all = rt.elements();
+        let at = all.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+        let path = at.path.clone();
+        all.retain(|e| e.path.starts_with(&path));
+        all
+    }
+
+    #[test]
+    fn tabs_show_unsaved_as_a_dot() {
+        let mut f = Fixture::new(&["a.txt", "a file with a longer name.txt"]);
+        f.open("a file with a longer name.txt");
+        f.open("a.txt");
+        let mut rt = window(f.ide);
+        rt.frame(0.5);
+        // The opacity of the dot and of the close button of the tab in front.
+        let marks = |rt: &Runtime<Ide>, tab: &str| {
+            let all = below(rt, tab);
+            let of = |key: &str| {
+                let part = all.iter().find(|e| e.key.as_deref() == Some(key));
+                part.map(|e| e.opacity)
+            };
+            (of("status-mark"), of("close"))
+        };
+        assert_eq!(marks(&rt, "t-a.txt"), (None, Some(1.0)));
+        let other = "t-a file with a longer name.txt";
+        assert_eq!(marks(&rt, other), (None, Some(0.0)));
+        rt.update(|s, _| s.docs[1].text.insert("new "));
+        rt.frame(0.5);
+        assert_eq!(marks(&rt, "t-a.txt"), (Some(1.0), Some(0.0)));
+        // Under the pointer it is the button again.
+        let (x, y) = rt.find("t-a.txt").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.5);
+        assert_eq!(marks(&rt, "t-a.txt"), (Some(0.0), Some(1.0)));
+        // Each is as wide as its name.
+        let width = |key: &str| below(&rt, key)[0].rect[2];
+        assert!(width(other) > width("t-a.txt") + 80.0);
+        assert!(width("t-a.txt") < 110.0);
+    }
+
+    #[test]
+    fn the_tab_in_front_is_brought_into_view() {
+        let names: Vec<_> = (0..12).map(|i| format!("a longer name {i}.txt")).collect();
+        let mut f = Fixture::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        f.open(&names[0]);
+        let paths: Vec<_> = names.iter().map(|n| f.path(n)).collect();
+        let mut rt = window(f.ide);
+        rt.poll = Some(|s: &mut Ide, _, tx| crate::app::timers(s, tx));
+        for path in &paths {
+            rt.update(|s, _| s.open_file(path));
+            rt.frame(0.1);
+        }
+        rt.frame(1.0);
+        let strip = below(&rt, "tabs")[0].rect;
+        let tab = below(&rt, "t-a longer name 11.txt")[0].rect;
+        assert!(
+            tab[0] + tab[2] <= strip[0] + strip[2] + 1.0,
+            "{tab:?} {strip:?}"
+        );
+        assert!(below(&rt, "t-a longer name 0.txt")[0].rect[0] < strip[0]);
+    }
+
+    #[test]
+    fn tabs_are_dragged_and_closed_by_the_middle_button() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            f.open(name);
+        }
+        let mut rt = window(f.ide);
+        let names = |rt: &Runtime<Ide>| {
+            let docs = rt.state.docs.iter();
+            docs.map(|d| name(&d.path)).collect::<Vec<_>>()
+        };
+        let ((x, y), (to, _)) = (rt.find("t-a.txt").unwrap(), rt.find("t-c.txt").unwrap());
+        rt.pointer_down(x, y);
+        for i in 1..=10 {
+            rt.pointer_move(x + (to + 10.0 - x) * i as f32 / 10.0, y);
+            rt.frame(0.05);
+        }
+        rt.pointer_up(to + 10.0, y);
+        rt.frame(0.5);
+        assert_eq!(names(&rt), ["b.txt", "c.txt", "a.txt"]);
+        let (x, y) = rt.find("t-c.txt").unwrap();
+        rt.button_down(x, y, rune::PointerButton::Middle);
+        rt.button_up(x, y, rune::PointerButton::Middle);
+        rt.frame(0.5);
+        assert_eq!(names(&rt), ["b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn breadcrumbs_follow_the_tab() {
+        let mut f = Fixture::new(&["src/ui/view.rs", "a.txt"]);
+        let out = f.dir.path().join("out.txt");
+        std::fs::write(&out, "").unwrap();
+        f.open("src/ui/view.rs");
+        f.open("a.txt");
+        f.ide.open_file(&out);
+        f.ide.new_untitled();
+        let mut rt = window(f.ide);
+        let shown = |rt: &mut Runtime<Ide>, i: usize| {
+            rt.update(|s, _| s.show_tab(i));
+            rt.frame(0.3);
+            let all = below(rt, "editor/breadcrumbs");
+            let texts: Vec<_> = all.into_iter().filter_map(|e| e.text).collect();
+            texts.join(" ")
+        };
+        assert_eq!(shown(&mut rt, 0), "src › ui › view.rs");
+        assert_eq!(shown(&mut rt, 1), "a.txt");
+        assert_eq!(shown(&mut rt, 2), "out.txt");
+        assert_eq!(shown(&mut rt, 3), "Untitled-1");
+    }
 }

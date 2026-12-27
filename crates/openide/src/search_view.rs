@@ -15,7 +15,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Effect, Ide, Overlay, Side, run_command};
+use crate::app::{Effect, Ide, Overlay, Side, run_command, side_title};
 use crate::bulk::{FileEdit, count};
 use crate::search::{self, FileHits, Found, Hit, Job, Matcher, Query};
 use crate::text_pos::{Change, Lines, Spot, Unit};
@@ -426,11 +426,7 @@ pub fn option_toggles(o: &Query, ids: [(&'static str, &'static str); 3], k: &Kit
 }
 
 pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
-    let title = text("Search")
-        .font(k.ty.small_medium)
-        .color(k.c.text_muted)
-        .padding(10.0);
-    let pane = col().w_full().h_full().child(title);
+    let pane = col().w_full().h_full().child(side_title("Search", k));
     if s.folder.is_none() {
         let none = text("No folder open").font(k.ty.ui).color(k.c.text_muted);
         return pane.child(none.px(10.0));

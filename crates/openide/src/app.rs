@@ -12,7 +12,7 @@ use openide_agent::tools::no_rules_by;
 use openide_agent::workspace::Workspace;
 use rune::{
     ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent,
-    Mods, PointerPress, Tx, WakeKey, Waker, col, el, row,
+    Mods, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
@@ -37,7 +37,7 @@ use crate::status::{item, status_view};
 use crate::terminal::Terminal;
 use crate::terminal_view;
 use crate::watch::Watch;
-use crate::{editor, explorer, keymap};
+use crate::{editor, explorer, keymap, menu_bar};
 
 /// How many of the last tabs a start opens at most: it reads them before the window shows.
 const MAX_TABS: usize = 100;
@@ -57,6 +57,14 @@ const KEEPS: [&str; 8] = [
     "search/tree",
     "scm/tree",
     "scm/message",
+];
+
+/// More fields that get the keyboard back from a menu, which only passes through.
+const FIELDS: [&str; 4] = [
+    find::QUERY,
+    "find/replace",
+    "search/include",
+    "search/exclude",
 ];
 
 const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
@@ -89,11 +97,17 @@ pub struct Ide {
     /// One of `KEEPS` or `EDITOR`: where the keyboard was as the last command began, or what gets it
     /// back after a question.
     pub keyboard: &'static str,
+    /// Where the keyboard was before a menu took it: `keyboard`, or one of `FIELDS`.
+    pub back: &'static str,
+    /// The tab that `timers` last brought into view.
+    tab_in_view: Option<PathBuf>,
     /// What commands asked of the window, until `run_effects`.
     pub effects: Vec<Effect>,
     pub sidebar: PaneState,
     /// What the side bar shows while it is open.
     pub side: Side,
+    /// Whether the explorer's section with the files is closed.
+    pub files_closed: bool,
     pub right: PaneState,
     pub tab_drag: TabDragState,
     /// Where the context menu of the side bar's view is open.
@@ -151,6 +165,8 @@ pub enum Side {
 
 pub enum Overlay {
     None,
+    /// A menu of the menu bar, by its key.
+    Menu(&'static str),
     Confirm(Confirm),
     QuickOpen(Picker),
     Palette(Picker),
@@ -234,9 +250,12 @@ impl Ide {
             cfg_error,
             overlay: Overlay::None,
             keyboard: EDITOR,
+            back: EDITOR,
+            tab_in_view: None,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
             side: Side::default(),
+            files_closed: false,
             right: PaneState::new(320.0).range(240.0, 560.0),
             tab_drag: TabDragState::new(),
             menu: None,
@@ -642,6 +661,8 @@ impl Ide {
     pub fn show_side(&mut self, side: Side) {
         if side != Side::Explorer {
             self.drop_typed_name();
+        } else {
+            self.files_closed = false;
         }
         self.side = side;
         self.sidebar.set_open(true);
@@ -677,7 +698,7 @@ impl Ide {
     /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it
     /// before the field loses the keyboard, which would create or rename the file. False if none
     /// was typed.
-    fn drop_typed_name(&mut self) -> bool {
+    pub fn drop_typed_name(&mut self) -> bool {
         let id = self.files.cancel_edit();
         if let Some(id) = &id {
             self.rename(id, "");
@@ -1005,6 +1026,14 @@ impl Ide {
         })
     }
 
+    /// Remembers where the keyboard is, for a menu to give it back.
+    pub fn note_back(&mut self, tx: &Tx) {
+        if matches!(self.overlay, Overlay::None) && !tx.focus_within(menu_bar::BAR) {
+            let mut all = KEEPS.into_iter().chain(FIELDS);
+            self.back = all.find(|key| tx.focus_within(key)).unwrap_or(EDITOR);
+        }
+    }
+
     pub fn run_effects(&mut self, tx: &mut Tx) {
         for effect in std::mem::take(&mut self.effects) {
             match effect {
@@ -1062,7 +1091,10 @@ impl Ide {
                 Effect::Blur => tx.blur(),
                 Effect::LeaveSide => {
                     let views = ["side/explorer", "side/Search", "side/Source Control"];
-                    if views.iter().any(|view| tx.focus_within(view)) {
+                    // A menu had it since.
+                    let was = ["explorer/", "search/", "scm/"];
+                    let was = was.iter().any(|part| self.back.starts_with(part));
+                    if was || views.iter().any(|view| tx.focus_within(view)) {
                         self.focus_editor();
                         self.run_effects(tx);
                     }
@@ -1164,7 +1196,16 @@ pub fn poll(ide: &mut Ide) -> bool {
 /// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.
 pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
-    if !matches!(s.overlay, Overlay::None) || s.menu.is_some() {
+    s.note_back(tx);
+    let front = s.active_doc().map(|d| d.path.clone());
+    if front != s.tab_in_view {
+        if let Some(path) = &front {
+            tx.scroll_into_view_in("tabs-scroll", format!("t-{}", s.tab_id(path)));
+        }
+        s.tab_in_view = front;
+    }
+    let in_menus = tx.focus_within(menu_bar::BAR);
+    if !matches!(s.overlay, Overlay::None) || s.menu.is_some() || in_menus {
         s.settling = s.left;
     } else if s.settling {
         // Most give the keyboard back to the editor, but only with the next frame.
@@ -1184,11 +1225,24 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     hit | left
 }
 
+/// What the side bar shows, at its top.
+pub fn side_title(name: &str, k: &Kit) -> El {
+    let title = text(name.to_uppercase())
+        .key("side/title")
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .truncate()
+        .shrink();
+    row().w_full().h(35.0).px(12.0).center_y().child(title)
+}
+
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
 pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
-    if matches!(s.overlay, Overlay::None) {
-        let has = KEEPS.into_iter().find(|key| tx.focus_within(key));
-        s.keyboard = has.unwrap_or(EDITOR);
+    s.note_back(tx);
+    if matches!(s.overlay, Overlay::None | Overlay::Menu(_)) {
+        // A menu goes with its row, and Rune gives the keyboard back unless the command moves it.
+        s.overlay = Overlay::None;
+        s.keyboard = KEEPS.into_iter().find(|k| *k == s.back).unwrap_or(EDITOR);
     }
     run_answer(s, id, tx);
 }
@@ -1288,6 +1342,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
     .on_change(|s: &mut Ide, share| s.panel_split = share)
     .build(k);
+    let menus = menu_bar::view(s, k, &mut layer);
     let (side_label, other) = match s.side {
         Side::Explorer => ("Explorer", None),
         Side::Search => ("Search", Some(search_view::view(s, k, &mut layer))),
@@ -1350,6 +1405,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .h_full()
             .fill(k.c.bg_deep)
             .child(el().key("window/top").w_full().h(0.0))
+            .child(menus)
             .child(middle)
             .child(status_view(s, status, k)),
         layer,
@@ -1359,26 +1415,37 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
 
 fn activity_bar(s: &Ide, k: &Kit) -> El {
     // `title` is the command that gives the label: an answer such as `openide.side.explorer` has none.
-    let button = |icon, open, key, id: &'static str, title: &str| {
+    // Not `IconButton::expanded`, which fills the button.
+    let button = |icon, open: bool, key, id: &'static str, title: &str| {
         IconButton::new(icon)
             .control_size(ControlSize::Large)
-            .variant(IconButtonVariant::GhostMuted)
+            .variant(match open {
+                true => IconButtonVariant::Ghost,
+                false => IconButtonVariant::GhostMuted,
+            })
             .label(s.commands.title(title))
-            .expanded(open)
             .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
             .build(k)
+            .expanded(open)
             .key(key)
     };
     // The keyboard stays where it is on a press: a name being typed must not be taken before the
     // command drops it.
     let side_button = |icon, side, key, id, title| {
         let open = s.sidebar.is_open() && s.side == side;
-        button(icon, open, key, id, title)
+        let button = button(icon, open, key, id, title)
             .keyboard_focus_only()
-            .preserve_focus_on_press(true)
+            .preserve_focus_on_press(true);
+        let bar = open.then(|| {
+            el().key("activity/active")
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(2.0)
+                .fill(k.c.text_accent)
+        });
+        row().w_full().center().child(button).children(bar)
     };
     col()
-        .w(44.0)
+        .w(48.0)
         .h_full()
         .py(8.0)
         .gap(6.0)

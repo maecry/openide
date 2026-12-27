@@ -8,7 +8,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Ide, Side, new_diff, run_command};
+use crate::app::{Ide, Side, new_diff, run_command, side_title};
 use crate::bulk::count;
 use crate::follow::diff_font;
 use crate::git::{Entry, State};
@@ -147,16 +147,7 @@ fn commit_form(s: &Ide, idle: bool, k: &Kit) -> El {
 }
 
 pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
-    let title = text("Source Control")
-        .font(k.ty.small_medium)
-        .color(k.c.text_muted);
-    let mut title = row()
-        .w_full()
-        .h(36.0)
-        .px(10.0)
-        .center_y()
-        .child(title)
-        .child(row().grow(1.0));
+    let mut title = side_title("Source Control", k);
     let pane = col().w_full().h_full();
     let line = |t: String, color| {
         let t = text(t).font(k.ty.ui).color(color);
@@ -180,7 +171,9 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
             .child(row().px(10.0).child(show));
     }
     let refresh = icon_button(&icons::REFRESH, "Refresh", "git.refresh", k);
-    title = title.child(refresh.key("scm/refresh"));
+    title = title
+        .child(row().grow(1.0))
+        .child(refresh.key("scm/refresh"));
     let pane = pane.child(title);
     if let Some(e) = &scm.error {
         return pane.child(line(e.clone(), k.c.danger.fg).key("scm/error"));

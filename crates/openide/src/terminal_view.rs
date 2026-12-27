@@ -375,6 +375,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        // The header needs more room than a narrow window has for it.
+        .clip_x()
         .fill(k.c.bg_base)
         .child(header(s, strip_width, k))
         .child(
@@ -478,10 +480,11 @@ fn theme(palette: &AnsiPalette) -> Theme {
 }
 
 fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
-    let button = |icon, key, id: &'static str| {
+    let button = |icon, key, id: &'static str, label: &'static str| {
         IconButton::new(icon)
             .variant(IconButtonVariant::GhostMuted)
-            .label(s.commands.title(id))
+            .label(label)
+            .help(label)
             .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
             .build(k)
             .key(key)
@@ -498,6 +501,7 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .tabs(tabs)
         .active(active.as_deref())
         .viewport_width(width)
+        .fill(k.c.bg_base)
         .label("Terminals")
         .on_select(move |s: &mut Ide, tab, tx| {
             if let Some(i) = index(s, tab) {
@@ -512,19 +516,48 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             }
         })
         .build(k);
+    // The first is the panel itself while there is no other view.
+    let views = [("panel/tab-terminal", "TERMINAL", true)];
+    let views = views.into_iter().map(|(key, name, shown)| {
+        let ink = if shown { k.c.text_base } else { k.c.text_muted };
+        let line = el().key("panel-line").h(1.0).fill(k.c.text_accent);
+        let line = line.pin(Some(0.0), None, Some(0.0), Some(0.0));
+        row()
+            .key(key)
+            .h_full()
+            .px(6.0)
+            .center_y()
+            .child(text(name).font(k.ty.small).color(ink))
+            .children(shown.then_some(line))
+    });
+    // One is no list.
+    let strip = (s.terminals.len() > 1).then_some(strip);
     row()
         .w_full()
-        .h(36.0)
+        .h(35.0)
         .px(6.0)
         .gap(4.0)
         .center_y()
-        .child(row().grow(1.0).min_w(0.0).child(strip))
+        .children(views)
+        .child(row().grow(1.0).min_w(0.0).clip_x().children(strip))
         .child(button(
             &icons::PLUS,
             "terminal/new",
             "workbench.action.terminal.new",
+            "New Terminal",
         ))
-        .child(button(&icons::TRASH, "terminal/kill", KILL))
+        .child(button(
+            &icons::TRASH,
+            "terminal/kill",
+            KILL,
+            "Kill Terminal",
+        ))
+        .child(button(
+            &icons::XMARK_SMALL,
+            "panel/close",
+            "workbench.action.terminal.toggleTerminal",
+            "Close Panel",
+        ))
 }
 
 /// Shells put their own path or the current folder in the title: the last part says enough.

@@ -5,14 +5,41 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Ide, name, run_command};
+use crate::app::{Ide, run_command};
 use crate::bulk::count;
+use crate::doc::Eol;
 
 pub fn item(key: &str, t: String, k: &Kit) -> El {
     text(t)
         .key(format!("status/{key}"))
         .font(k.ty.small)
         .color(k.c.text_muted)
+        .truncate()
+        .shrink()
+}
+
+/// A language as people write it, from the name that the highlighter has for it.
+fn language(id: &str) -> String {
+    let known = match id {
+        "text" | "auto" => "Plain Text",
+        "typescript" => "TypeScript",
+        "tsx" => "TypeScript JSX",
+        "javascript" => "JavaScript",
+        "jsx" => "JavaScript JSX",
+        "cpp" | "c++" => "C++",
+        "csharp" => "C#",
+        "fsharp" => "F#",
+        "php" => "PHP",
+        "powershell" => "PowerShell",
+        "html" | "css" | "scss" | "json" | "jsonc" | "json5" | "xml" | "yaml" | "toml" | "sql"
+        | "svg" => return id.to_uppercase(),
+        _ => {
+            let mut rest = id.chars();
+            let first = rest.next().into_iter().flat_map(char::to_uppercase);
+            return first.chain(rest.by_ref()).collect();
+        }
+    };
+    known.to_owned()
 }
 
 /// `right` goes at the right end: what other parts of the app have to show.
@@ -20,15 +47,10 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
     let mut bar = row()
         .key("status/bar")
         .w_full()
-        .h(24.0)
+        .h(22.0)
         .px(12.0)
         .gap(16.0)
         .center_y()
-        .child(item(
-            "folder",
-            s.folder.as_deref().map(name).unwrap_or_default(),
-            k,
-        ))
         .children(branch(s, k))
         .child(row().grow(1.0));
     if let Some(job) = &s.copying {
@@ -37,9 +59,32 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
     }
     if let Some(doc) = s.active_doc() {
         let (line, column) = place(&doc.text);
+        let go = "workbench.action.gotoLine";
+        let at = Button::new(format!("Ln {line}, Col {column}"))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(s.commands.title(go))
+            .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, go, tx))
+            .build(k)
+            .key("status/place")
+            // As for `status/changes`.
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true);
+        let e = &s.cfg.editor;
+        let indent = match e.insert_spaces {
+            true => format!("Spaces: {}", e.tab_size),
+            false => format!("Tab Size: {}", e.tab_size),
+        };
+        let ends = match doc.eol {
+            Eol::Lf => "LF",
+            Eol::CrLf => "CRLF",
+        };
         bar = bar
-            .child(item("place", format!("Ln {line}, Col {column}"), k))
-            .child(item("language", doc.language().to_owned(), k));
+            .child(at)
+            .child(item("indent", indent, k))
+            .child(item("encoding", "UTF-8".to_owned(), k))
+            .child(item("eol", ends.to_owned(), k))
+            .child(item("language", language(doc.language()), k));
     }
     bar.children(right)
 }
@@ -77,6 +122,47 @@ fn place(edit: &TextEdit) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Fixture, click, window};
+
+    #[test]
+    fn the_status_bar_tells_line_endings_and_indent() {
+        let mut f = Fixture::new(&["a.txt", "main.rs"]);
+        std::fs::write(f.path("main.rs"), "one\r\ntwo\r\n").unwrap();
+        f.open("main.rs");
+        f.open("a.txt");
+        let mut rt = window(f.ide);
+        let shown = |rt: &rune::Runtime<Ide>| {
+            let keys = ["indent", "encoding", "eol", "language"];
+            let all = rt.elements();
+            keys.map(|key| {
+                let key = format!("status/{key}");
+                let found = all.iter().find(|e| e.key.as_ref() == Some(&key));
+                found.and_then(|e| e.text.clone()).unwrap_or_default()
+            })
+        };
+        assert_eq!(shown(&rt), ["Spaces: 4", "UTF-8", "LF", "Plain Text"]);
+        rt.update(|s, _| {
+            s.show_tab(0);
+            s.cfg.editor.insert_spaces = false;
+            s.cfg.editor.tab_size = 8;
+        });
+        rt.frame(0.3);
+        assert_eq!(shown(&rt), ["Tab Size: 8", "UTF-8", "CRLF", "Rust"]);
+        click(&mut rt, "status/place");
+        assert!(matches!(rt.state.overlay, crate::app::Overlay::GoToLine(_)));
+    }
+
+    #[test]
+    fn languages_are_written_with_a_capital() {
+        for (id, name) in [
+            ("rust", "Rust"),
+            ("json", "JSON"),
+            ("typescript", "TypeScript"),
+            ("text", "Plain Text"),
+        ] {
+            assert_eq!(language(id), name);
+        }
+    }
 
     #[test]
     fn place_counts_characters_from_one() {

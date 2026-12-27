@@ -250,6 +250,17 @@ impl Commands {
         });
         add("explorer.newFile", "New File", Ide::new_file);
         add("explorer.newFolder", "New Folder", Ide::new_folder);
+        add(
+            "workbench.files.action.refreshFilesExplorer",
+            "Refresh Explorer",
+            Ide::refresh_explorer,
+        );
+        add(
+            "workbench.files.action.collapseExplorerFolders",
+            "Collapse Folders in Explorer",
+            Ide::collapse_folders,
+        );
+        add("openide.explorer.toggleSection", "", Ide::toggle_files);
         add("openide.move.confirm", "", Ide::confirm_move);
         add("filesExplorer.copy", "Copy File", Ide::copy_entry);
         add("filesExplorer.paste", "Paste File", |s| {

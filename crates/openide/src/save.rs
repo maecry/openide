@@ -928,6 +928,44 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_menu_is_not_leaving_the_editor() {
+        use rune::Key;
+        let mut rt = leaving(Fixture::new(&["a.txt"]));
+        let path = rt.state.docs[0].path.clone();
+        let read = || fs::read_to_string(&path).unwrap();
+        press(&mut rt, Key::Text("foo ".into()));
+        press(&mut rt, Key::Enter);
+        // By the mouse, and by F10, which first goes to the bar without a menu.
+        for by_key in [false, true] {
+            if by_key {
+                press(&mut rt, Key::Function(10));
+                settle(&mut rt);
+                assert_eq!(read(), "text\n");
+                press(&mut rt, Key::Down);
+            } else {
+                crate::testing::click(&mut rt, "menu/view");
+            }
+            settle(&mut rt);
+            assert!(matches!(rt.state.overlay, Overlay::Menu(_)), "{by_key}");
+            assert_eq!(read(), "text\n");
+            press(&mut rt, Key::Escape);
+            settle(&mut rt);
+            assert_eq!(
+                crate::testing::place(&mut rt),
+                crate::commands::Place::Editor
+            );
+            assert_eq!(read(), "text\n");
+        }
+        assert!(!rt.state.left && !rt.state.settling);
+        // A row that goes elsewhere is a leaving.
+        crate::testing::click(&mut rt, "menu/view");
+        settle(&mut rt);
+        crate::testing::click(&mut rt, "menu/workbench.view.explorer");
+        settle(&mut rt);
+        assert_eq!(read(), "foo\ntext\n");
+    }
+
+    #[test]
     fn leaving_through_an_overlay_saves_once_it_is_closed() {
         for (open, to) in [
             ("workbench.action.showCommands", "agent/input"),

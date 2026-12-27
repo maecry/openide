@@ -25,6 +25,15 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+`, Ctrl+1 | Show or hide the terminal, go back to the editor |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
+**Window:** the parts are where VS Code has them.
+
+- The menu bar: File, Edit, Selection, View, Go, Terminal and Help, each row with its key, also one of your own. Alt or F10 goes to it, and Alt with the underlined letter opens a menu, except where the terminal takes that key. Beside it are the names of the file and the folder.
+- The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
+- The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
+- The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
+- The panel with the terminals. Their list shows once there is more than one.
+- The status bar: the branch, then the line and column (a click asks for a line), indent, encoding, line endings and language, follow mode and the agent.
+
 **Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
 **Adding a provider:** open Settings (Ctrl+,) and choose Add Provider. There are presets for OpenAI, OpenRouter, Anthropic, Google Gemini, Groq, DeepSeek, Ollama and LM Studio; Custom takes the address of any other server with an OpenAI-compatible API. Paste the API key, press Fetch Models or type a model's name, and click a model to use it. Local servers need no key. Instead of saving a key you can name an environment variable that holds it; it must be set when OpenIDE starts. A key from such a variable goes to whatever server the provider names.

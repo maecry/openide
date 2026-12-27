@@ -10,11 +10,15 @@ use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder};
 use openide_agent::tools::{self, has_plain_rules, in_git_repo};
 use openide_agent::workspace::{Workspace, is_temp};
-use rune::{DragPayload, El, PayloadHover, Tx, col, text};
-use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
+use rune::{DragPayload, El, PayloadHover, Tx, col, el, row, text};
+use rune_kit::{
+    Collapsible, ControlSize, FileNode, IconButton, IconButtonVariant, Kit, MenuItem, Tree,
+    TreeItem, TreeModel, context_menu, natural_cmp,
+};
+use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command};
+use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_command, side_title};
 use crate::doc::Doc;
 use crate::file_ops::rename_new;
 use crate::follow::moved_path;
@@ -284,11 +288,32 @@ impl Ide {
         }
     }
 
+    /// Reads all of the tree from disk again.
+    pub fn refresh_explorer(&mut self) {
+        self.drop_typed_name();
+        self.file_list.stale = true;
+        self.stale_folders.extend(folders(&self.files));
+        self.refresh_stale_folders();
+    }
+
+    pub fn collapse_folders(&mut self) {
+        self.drop_typed_name();
+        self.files.collapse_all();
+    }
+
+    /// Opens or closes the section with the files.
+    pub fn toggle_files(&mut self) {
+        self.drop_typed_name();
+        self.files_closed ^= true;
+    }
+
     /// Adds a row for typing a name in the selected folder, or beside the selected file.
     fn name_new(&mut self, end: &str) {
         if self.folder.is_none() {
             return;
         }
+        // Its row would stay, without a field.
+        self.drop_typed_name();
         let dir = self.selected_folder();
         if let Some(dir) = &dir {
             self.load_folder(dir);
@@ -575,12 +600,80 @@ fn drop_into(el: El, folder: String) -> El {
     })
 }
 
-pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
-    let pane = col().w_full().h_full();
+/// The bar over the files: the folder's name, and what can be done with all of them.
+fn section(s: &Ide, title: &str, k: &'static Kit) -> El {
+    let button = |icon, key, id: &'static str| {
+        IconButton::new(icon)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(s.commands.title(id))
+            .help(s.commands.title(id))
+            .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+            .build(k)
+            .key(key)
+            .keyboard_focus_only()
+            // Else a name being typed is taken before the command runs.
+            .preserve_focus_on_press(true)
+    };
+    let toggle = |s: &mut Ide, tx: &mut Tx| run_command(s, "openide.explorer.toggleSection", tx);
+    let name = title.to_uppercase();
+    let (mut header, _) = Collapsible::new(title, !s.files_closed)
+        .key("explorer/section")
+        .control_size(ControlSize::Regular)
+        .arrow_start()
+        .arrow_always()
+        .grow_header()
+        .focus_ring_inset()
+        .title_with(move |_, ink| {
+            text(name)
+                .font(k.ty.small_medium)
+                .color(ink)
+                .truncate()
+                .shrink()
+        })
+        .trailing(button(
+            &icons::EDIT,
+            "explorer/new-file",
+            "explorer.newFile",
+        ))
+        .trailing(button(
+            &icons::FOLDER_ADD_LEFT,
+            "explorer/new-folder",
+            "explorer.newFolder",
+        ))
+        .trailing(button(
+            &icons::REFRESH,
+            "explorer/refresh",
+            "workbench.files.action.refreshFilesExplorer",
+        ))
+        .trailing(button(
+            &icons::COLLAPSE,
+            "explorer/collapse",
+            "workbench.files.action.collapseExplorerFolders",
+        ))
+        .on_toggle_tx(toggle)
+        .build_parts(k);
+    for part in &mut header.children {
+        // As for the buttons.
+        if part.key_ref() == Some("explorer/section-trigger") {
+            let trigger = std::mem::replace(part, el()).keyboard_focus_only();
+            *part = trigger.preserve_focus_on_press(true);
+        }
+    }
+    row().key("explorer/section").w_full().px(6.0).child(header)
+}
+
+pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
+    // Behind another view that one's title shows.
+    let title = (s.side == Side::Explorer).then(|| side_title("Explorer", k));
+    let pane = col().w_full().h_full().children(title);
     let Some(folder) = &s.folder else {
-        return pane
-            .padding(12.0)
-            .child(text("No folder open").font(k.ty.ui).color(k.c.text_muted));
+        return pane.child(
+            text("No folder open")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .px(12.0),
+        );
     };
     let title = folder
         .file_name()
@@ -644,14 +737,8 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
     .grow(1.0)
     .min_h(0.0);
     let pane = pane
-        .child(
-            text(title)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted)
-                .padding(10.0)
-                .truncate(),
-        )
-        .child(tree);
+        .child(section(s, &visible(&title), k))
+        .children((!s.files_closed).then_some(tree));
     let mut pane = drop_into(pane, String::new());
     if s.drop_on.as_deref() == Some("") {
         pane = pane.fill(lit);
@@ -730,6 +817,48 @@ mod tests {
         let is_branch = |id| files.is_branch(id) == cfg!(windows);
         assert!(is_branch("link") && is_branch("gone"));
         assert!(files.is_branch("sub") && !files.contains("plain"));
+    }
+
+    #[test]
+    fn the_buttons_over_the_files_take_no_half_typed_name() {
+        use crate::testing::{click, window};
+        for (button, shown) in [
+            ("explorer/new-folder", true),
+            ("explorer/refresh", true),
+            ("explorer/collapse", true),
+            ("explorer/section-trigger", false),
+        ] {
+            let mut f = Fixture::new(&["src/a.rs", "b.txt"]);
+            f.ide.load_folder("src");
+            f.ide.files.set_expanded("src", true);
+            f.ide.files.select("src/a.rs");
+            fs::write(f.path("late.txt"), "").unwrap();
+            f.run("explorer.newFile");
+            let mut rt = window(f.ide);
+            rt.frame(0.3);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text("half".into()),
+                mods: rune::Mods::NONE,
+            });
+            rt.frame(0.3);
+            click(&mut rt, button);
+            rt.frame(0.3);
+            assert!(!f.dir.path().join("work/src/half").exists(), "{button}");
+            assert!(!rt.state.files.contains("src//new"), "{button}");
+            let naming = rt.state.files.editing().is_some();
+            assert_eq!(naming, button == "explorer/new-folder");
+            assert_eq!(rt.find("explorer/tree").is_some(), shown);
+            assert_eq!(
+                rt.state.files.is_expanded("src"),
+                button != "explorer/collapse"
+            );
+            let read = rt.state.files.contains("late.txt");
+            assert!(read || button != "explorer/refresh");
+            // Going there opens the section again.
+            rt.update(|s, tx| run_command(s, "workbench.view.explorer", tx));
+            rt.frame(0.3);
+            assert!(rt.find("explorer/tree").is_some());
+        }
     }
 
     /// The opened folder is above the user's home and its rules are a link: a subfolder on its own

@@ -18,6 +18,7 @@ mod git;
 mod inline_edit;
 mod keymap;
 mod keys;
+mod menu_bar;
 mod procs;
 mod quick_open;
 mod save;
