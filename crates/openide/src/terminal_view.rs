@@ -16,6 +16,7 @@ use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, FIELDS, Ide, Panel, run_command};
+use crate::editor::leaves_keyboard;
 use crate::problems;
 use crate::terminal::{
     Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
@@ -544,7 +545,14 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
     let tabs = s
         .terminals
         .iter()
-        .map(|t| TabItem::new(tab_id(t), tab_name(&t.title())).icon(&icons::TERMINAL));
+        // Else a name being typed in the tree is taken before the terminal shows.
+        .map(|t| {
+            let tab = TabItem::new(tab_id(t), tab_name(&t.title())).icon(&icons::TERMINAL);
+            tab.decorate(|mut tab, _| {
+                leaves_keyboard(&mut tab, "pill");
+                tab
+            })
+        });
     let strip = TabStrip::new("terminal/tabs", TabOrientation::Horizontal)
         .tabs(tabs)
         .active(active.as_deref())
@@ -565,7 +573,8 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
                 s.run_effects(tx);
             }
         })
-        .build(k);
+        .build(k)
+        .preserve_focus_on_press(true);
     // In VS Code's order.
     let views = [
         (
@@ -925,6 +934,32 @@ mod tests {
             assert!(!rt.state.panel_open, "{field} {id}");
             rt.update(move |_, tx| assert!(tx.focus_within(field), "{field} {id}"));
         }
+    }
+
+    #[test]
+    fn a_terminals_tab_takes_no_half_typed_name() {
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        for _ in 0..2 {
+            start(&mut f.ide, f.dir.path());
+        }
+        let tab = format!("t-{}", tab_id(&f.ide.terminals[0]));
+        f.ide.effects.clear();
+        assert!(Commands::run(&mut f.ide, "explorer.newFile"));
+        let mut rt = crate::testing::window(f.ide);
+        rt.hooks.on_key_capture = Some(crate::app::on_key);
+        rt.update(|s, tx| s.run_effects(tx));
+        rt.frame(0.3);
+        let (key, mods) = (Key::Text("half".into()), Mods::NONE);
+        rt.key(KeyEvent { key, mods });
+        rt.frame(0.3);
+        assert!(rt.state.files.editing().is_some());
+        crate::testing::click(&mut rt, &tab);
+        rt.frame(0.3);
+        assert_eq!(
+            (rt.state.active_terminal, rt.state.files.editing()),
+            (0, None)
+        );
+        assert!(!f.dir.path().join("work/half").exists());
     }
 
     #[test]

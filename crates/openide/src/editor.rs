@@ -88,7 +88,7 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) -> El {
         false => el(),
     };
     // There also with one group, or its editor would lose its place as the second comes.
-    let groups = SplitPane::horizontal(if split { s.groups.ratio } else { 1.0 }, first, second)
+    let mut groups = SplitPane::horizontal(if split { s.groups.ratio } else { 1.0 }, first, second)
         .key("editor/split")
         .handle_key("editor/split-handle")
         .label("Resize the editor groups")
@@ -101,6 +101,7 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .on_change(|s: &mut Ide, ratio| s.groups.ratio = ratio)
         .build(k);
+    leaves_keyboard(&mut groups, "editor/split-handle");
     let groups = col()
         .key("editor/groups")
         .w_full()
@@ -329,6 +330,16 @@ fn active_tab(mut tab: El, unsaved: bool, focused: bool, k: &Kit) -> El {
     tab.child(line.pin(Some(0.0), Some(0.0), Some(0.0), None))
 }
 
+/// Has a press on the element with this key, in `part`, leave the keyboard where it is. Whether it is
+/// there.
+pub fn leaves_keyboard(part: &mut El, key: &str) -> bool {
+    if part.key_ref() == Some(key) {
+        *part = std::mem::replace(part, el()).preserve_focus_on_press(true);
+        return true;
+    }
+    (part.children.iter_mut()).any(|part| leaves_keyboard(part, key))
+}
+
 /// The name of a tab that the next file may take.
 fn slanted(mut part: El, len: usize) -> El {
     for child in &mut part.children {
@@ -380,12 +391,8 @@ fn tabs(
         let (preview, len) = (d.is_preview(), name.len());
         let tab = tab.decorate(move |tab, _| {
             let mut tab = if preview { slanted(tab, len) } else { tab };
-            for part in &mut tab.children {
-                // Dragging a tab leaves the keyboard where it is.
-                if part.key_ref() == Some("pill") {
-                    *part = std::mem::replace(part, el()).preserve_focus_on_press(true);
-                }
-            }
+            // Also for a drag.
+            leaves_keyboard(&mut tab, "pill");
             match front {
                 true => active_tab(tab, unsaved, focused, k),
                 false => tab,

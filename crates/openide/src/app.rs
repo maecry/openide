@@ -1831,7 +1831,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let mut layer = Vec::new();
     let editor = editor::view(s, cx, k, &mut layer);
     // There also while the panel is closed: the editor would lose its place if it moved in the tree.
-    let main = SplitPane::vertical(
+    let mut main = SplitPane::vertical(
         if s.panel_open { s.panel_split } else { 1.0 },
         editor,
         terminal_view::view(s, cx.layout_size("terminal/tabs").map(|z| z[0]), k),
@@ -1844,6 +1844,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
     .on_change(|s: &mut Ide, share| s.panel_split = share)
     .build(k);
+    editor::leaves_keyboard(&mut main, "panel/resize");
     let menus = menu_bar::view(s, k, &mut layer);
     let (side_label, other) = match s.side {
         Side::Explorer => ("Explorer", None),
