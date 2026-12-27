@@ -521,7 +521,7 @@ enum For {
 }
 
 enum Job {
-    Read(PathBuf, Vec<Look>),
+    Read(Repo, Vec<Look>),
     Diff(For, String, Change),
 }
 
@@ -724,7 +724,7 @@ fn scan(shells: Receiver<Vec<u32>>, found: Sender<bool>, wake: Wake) {
 
 fn work(job: Job) -> Done {
     match job {
-        Job::Read(root, looks) => Done::Read(read(&root, looks)),
+        Job::Read(repo, looks) => Done::Read(read(&repo, looks)),
         Job::Diff(For::Marks, _, c) => Done::Marks(marks(&c.before, &c.after), c),
         Job::Diff(what, id, c) => {
             let [before, after] = visible_texts(&c.before, &c.after);
@@ -739,7 +739,8 @@ fn work(job: Job) -> Done {
 
 /// What the files hold now, oldest change first. Leaves out what git ignores and what the editor
 /// does not open.
-fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
+fn read(repo: &Repo, mut looks: Vec<Look>) -> Batch {
+    let root = &repo.root;
     for look in &mut looks {
         let written = || fs::metadata(&look.path).and_then(|m| m.modified()).ok();
         look.record |= look.own_until.is_some_and(|own| written() > Some(own));
@@ -793,7 +794,7 @@ fn read(root: &Path, mut looks: Vec<Look>) -> Batch {
         let unknown = !look.known && look.open.is_none() && look.wrote.is_none();
         if look.record && unknown && ask_git {
             let after = (!gone).then_some(after.1);
-            match git_head(root, &look.path, after) {
+            match git_head(repo, &look.path, after) {
                 Ok(text) => git = text,
                 Err(RecvTimeoutError::Timeout) => ask_git = false,
                 Err(RecvTimeoutError::Disconnected) => {}
@@ -830,16 +831,16 @@ fn not_ignored(root: &Path, looks: &[Look]) -> HashSet<PathBuf> {
 
 /// The file in the last commit, if there is one and it is text. `after`: the ending it has now.
 fn git_head(
-    root: &Path,
+    repo: &Repo,
     path: &Path,
     after: Option<Eol>,
 ) -> Result<Option<(String, Eol)>, RecvTimeoutError> {
-    let Ok(rel) = path.strip_prefix(root) else {
+    let Ok(rel) = path.strip_prefix(&repo.root) else {
         return Ok(None);
     };
     // `./` is from the current folder, which may be deep in the repository.
     let blob = format!("HEAD:./{}", explorer::id_of(rel));
-    let Some(text) = git(root, &["cat-file", "blob", &blob])? else {
+    let Some(text) = git(repo, &["cat-file", "blob", &blob])? else {
         return Ok(None);
     };
     // Large files kept elsewhere: this only says where.
@@ -854,7 +855,7 @@ fn git_head(
     if eol == Eol::Lf {
         let ask = ["config", "--type=bool", "--get", "core.autocrlf"];
         // Without an answer in time the text is still worth having.
-        let auto = || git(root, &ask).ok().flatten();
+        let auto = || git(repo, &ask).ok().flatten();
         if after == Some(Eol::CrLf) || auto().is_some_and(|a| a.trim() == "true") {
             eol = Eol::CrLf;
         }
@@ -862,14 +863,9 @@ fn git_head(
     Ok(Some((text, eol)))
 }
 
-/// What git prints, if it succeeds and that is text. An error is a git that hangs. Only for what
-/// starts no other program: git gets the app's whole environment.
-fn git(root: &Path, args: &[&str]) -> Result<Option<String>, RecvTimeoutError> {
-    let repo = Repo {
-        root: root.to_owned(),
-        scrub_env: Vec::new(),
-    };
-    match git::run(&repo, args, b"", git::BLOB) {
+/// What git prints, if it succeeds and that is text. An error is a git that hangs.
+fn git(repo: &Repo, args: &[&str]) -> Result<Option<String>, RecvTimeoutError> {
+    match git::run(repo, args, b"", git::BLOB) {
         Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
         Err(GitError::Timeout) => Err(RecvTimeoutError::Timeout),
         Err(_) => Ok(None),
@@ -934,7 +930,11 @@ impl Ide {
             .collect();
         if !looks.is_empty() {
             let wake = self.wake_handle();
-            self.following.send(Job::Read(root, looks), wake);
+            let repo = Repo {
+                root,
+                scrub_env: self.key_envs(),
+            };
+            self.following.send(Job::Read(repo, looks), wake);
         }
     }
 
@@ -1582,6 +1582,7 @@ fn question(change: &Change, k: &Kit, layer: &mut Vec<El>) {
 mod tests {
     use super::*;
     use crate::testing;
+    use openide_agent::config::Provider;
     use std::process::{Command, Stdio};
 
     fn none() -> Option<(String, Eol)> {
@@ -2648,6 +2649,36 @@ mod tests {
     }
 
     #[test]
+    fn git_gets_no_key() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let (tx, jobs) = channel();
+        f.ide.following.worker = Some((tx, channel().1));
+        // Set by cargo for every test.
+        f.ide.cfg.providers = vec![Provider {
+            name: "p".into(),
+            base_url: "http://localhost".into(),
+            key_env: Some("CARGO_PKG_NAME".into()),
+            models: Vec::new(),
+        }];
+        f.ide.follow_batch(&Changes {
+            paths: [f.root.join("a.txt")].into(),
+            ..Changes::default()
+        });
+        let Ok(Job::Read(repo, _)) = jobs.try_recv() else {
+            panic!("nothing is read")
+        };
+        let Some((_dir, other)) = testing::repo() else {
+            return;
+        };
+        let repo = Repo {
+            root: other.root,
+            ..repo
+        };
+        let env = git(&repo, &["-c", "alias.e=!env", "e"]).unwrap().unwrap();
+        assert!(env.contains("GIT_TERMINAL_PROMPT=") && !env.contains("CARGO_PKG_NAME="));
+    }
+
+    #[test]
     fn a_closed_file_diffs_against_the_last_commit() {
         let dir = tempfile::tempdir().unwrap();
         // The folder opened may be deep in the repository.
@@ -2682,9 +2713,13 @@ mod tests {
         f.run("openide.follow.cancelRevert");
         assert!(matches!(f.ide.overlay, Overlay::Changes));
 
+        let repo = Repo {
+            root: f.root.clone(),
+            scrub_env: Vec::new(),
+        };
         // Git keeps LF. What the disk had shows in what is there now, or in the settings.
         let eol = |after| {
-            let head = git_head(&f.root, &f.root.join("a.txt"), after);
+            let head = git_head(&repo, &f.root.join("a.txt"), after);
             head.unwrap().unwrap().1
         };
         git(&["config", "core.autocrlf", "false"]);
@@ -2705,7 +2740,7 @@ mod tests {
         .unwrap();
         git(&["add", "big"]);
         git(&["commit", "-m", "two"]);
-        let head = git_head(&f.root, &f.root.join("big"), None);
+        let head = git_head(&repo, &f.root.join("big"), None);
         assert_eq!(head.unwrap(), None);
     }
 }

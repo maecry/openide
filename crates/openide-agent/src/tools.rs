@@ -345,9 +345,113 @@ fn is_network_root(root: &Path) -> bool {
     root.as_os_str().as_encoded_bytes().starts_with(br"\\")
 }
 
-/// Ends a child started after `prepare`, with all that runs below it.
-// shortcut: a grandchild whose parent already exited escapes taskkill; use a job object if
-// that turns out to happen (needs windows-sys).
+/// A child started after `prepare`, and all that it starts from then on. Dropping it ends them
+/// (on Windows), also when the app itself ends, unless `let_go` was called.
+///
+/// It is a job object. Without one, for example because the system refuses it, only what `kill_tree`
+/// finds is ended. A program that asks to leave the job is refused: `sh` would do so each time.
+pub struct Group {
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+    use std::ptr::null;
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const Limits,
+            len: u32,
+        ) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+    }
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        times: [i64; 2],
+        flags: u32,
+        working_set: [usize; 2],
+        active_processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    /// Whether closing the last handle of the job, which is ours, ends what is in it.
+    pub fn end_on_close(job: &OwnedHandle, on: bool) -> bool {
+        const EXTENDED: i32 = 9;
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        let limits = Limits {
+            flags: if on { KILL_ON_JOB_CLOSE } else { 0 },
+            ..Limits::default()
+        };
+        let len = size_of::<Limits>() as u32;
+        // SAFETY: the handle is open, and `limits` is what this class expects, of that length.
+        unsafe { SetInformationJobObject(job.as_raw_handle(), EXTENDED, &limits, len) != 0 }
+    }
+
+    pub fn with(child: &Child) -> Option<OwnedHandle> {
+        // SAFETY: both may be null.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return None;
+        }
+        // SAFETY: it was just made, and nobody else closes it.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: both handles are open.
+        let put = |j: &OwnedHandle| unsafe {
+            AssignProcessToJobObject(j.as_raw_handle(), child.as_raw_handle()) != 0
+        };
+        (end_on_close(&job, true) && put(&job)).then_some(job)
+    }
+
+    pub fn end(job: &OwnedHandle) {
+        // SAFETY: the handle is open.
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+    }
+}
+
+impl Group {
+    /// Call it right after the start: what the child started before is not in it.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub fn of(child: &Child) -> Group {
+        Group {
+            #[cfg(windows)]
+            job: job::with(child),
+        }
+    }
+
+    /// Ends the child and the others, and waits for the child.
+    pub fn kill(&self, child: &mut Child) {
+        // First, as it finds what was started before `of` only while the child is there.
+        kill_tree(child);
+        #[cfg(windows)]
+        self.job.iter().for_each(job::end);
+    }
+
+    /// The child has ended by itself: what it left running goes on.
+    pub fn let_go(self) {
+        #[cfg(windows)]
+        self.job.iter().for_each(|job| {
+            job::end_on_close(job, false);
+        });
+    }
+}
+
+/// Ends a child started after `prepare`, with what runs below it. On Windows it does not find what
+/// was started by a program that has ended: `Group` does.
 pub fn kill_tree(child: &mut Child) {
     let pid = child.id();
     let mut killer = if cfg!(windows) {
@@ -402,6 +506,7 @@ pub fn run_command(
         .stderr(writer);
     prepare(&mut command, scrub_env);
     let mut child = command.spawn().map_err(err)?;
+    let group = Group::of(&child);
     drop(command); // closes our copies of the write end, so the reader can see EOF
 
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -424,15 +529,16 @@ pub fn run_command(
             break format!("[exit {}]", status.code().unwrap_or(-1));
         }
         if cancel.load(Ordering::Relaxed) {
-            kill_tree(&mut child);
+            group.kill(&mut child);
             break "[cancelled]".into();
         }
         if start.elapsed() >= timeout {
-            kill_tree(&mut child);
+            group.kill(&mut child);
             break format!("[timed out after {}s]", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    group.let_go();
     // Bounded wait: a background process the command left behind keeps the pipe open.
     let _ = done.recv_timeout(Duration::from_millis(500));
 
@@ -863,6 +969,48 @@ mod tests {
         .unwrap();
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(out.ends_with("[timed out after 1s]"), "{out}");
+    }
+
+    /// A command that starts a program in the background, by way of one that ends at once. It
+    /// makes the file `alive` after three seconds.
+    fn background(w: &Workspace) -> &'static str {
+        put(
+            w,
+            "late.bat",
+            "@ping -n 4 127.0.0.1 >nul\r\n@echo x> alive\r\n@exit\r\n",
+        );
+        if cfg!(windows) {
+            r#"cmd /C "start /B .\late.bat""#
+        } else {
+            "sh -c '(sleep 3; echo x > alive) &'"
+        }
+    }
+
+    #[test]
+    fn a_command_is_ended_with_all_it_started() {
+        let (_d, w) = ws();
+        let cmd = format!("{} && {SLEEP}", background(&w));
+        for (time, stop) in [(1000, false), (60_000, true)] {
+            let cancel = AtomicBool::new(false);
+            let out = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1000));
+                    cancel.store(stop, Ordering::Relaxed);
+                });
+                run_command(&w, &cmd, Duration::from_millis(time), &cancel, &[]).unwrap()
+            });
+            assert!(!out.contains("[exit"), "{out}");
+            std::thread::sleep(Duration::from_secs(4));
+            assert!(!w.root().join("alive").exists(), "{out}");
+        }
+    }
+
+    #[test]
+    fn what_a_finished_command_started_goes_on() {
+        let (_d, w) = ws();
+        assert!(run(&w, background(&w)).contains("[exit 0]"));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(w.root().join("alive").exists());
     }
 
     #[test]

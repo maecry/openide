@@ -1,17 +1,24 @@
 //! Running git and reading what it prints. The app starts git nowhere else.
 //!
 //! The folder and its `.git/config` may come from a stranger, so git gets no shell, no key and no
-//! terminal, and what would run a program from there is off. One thing is left: `status` runs the
-//! filters (`filter.<name>.clean`) that the repository's own config names, as there is no switch
-//! for them. So call `status` only once the user has opened Source Control.
+//! terminal, what would run a program from there is off, and `local_only` refuses a repository that
+//! would make git contact another computer. Two things are left, as there is no switch for them.
+//! `status` runs the filters (`filter.<name>.clean` and `.process`) that the repository's own config
+//! names, and those that the `.git/config` of a checked-in submodule names (not those of another
+//! repository that is just in the folder). And a submodule's `.git` may point to a network path. So
+//! call `status` only once the user has opened Source Control.
 
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
-use openide_agent::tools::{kill_tree, prepare};
+use openide_agent::tools::{Group, in_git_repo, prepare};
 use openide_agent::workspace::is_temp;
 
 use crate::agent_panel::visible;
@@ -36,6 +43,15 @@ const ENV: &[(&str, &str)] = &[
     // `NoRepository` is known by git's words.
     ("LANGUAGE", "en"),
 ];
+const STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--branch",
+    "--untracked-files=all",
+    "--",
+    ".",
+];
 const STATUS: Limit = Limit {
     time: Duration::from_secs(10),
     bytes: 8 * 1024 * 1024,
@@ -47,9 +63,13 @@ pub const BLOB: Limit = Limit {
 };
 const MAX_ENTRIES: usize = 5_000;
 const MAX_ERROR: usize = 500;
-/// How long the output of a git that has ended may be silent: a program that a hook left running
-/// can hold it open.
-const QUIET: Duration = Duration::from_millis(500);
+const TURN: Duration = Duration::from_millis(10);
+/// For so many turns the output of a git that has ended may be silent: a program that a hook left
+/// running can hold it open. Not a time, which also runs while the computer sleeps.
+const QUIET: u32 = 50;
+/// Settings files, and folders of objects, that one repository may name.
+const MAX_FILES: usize = 20;
+const MAX_FILE: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub enum GitError {
@@ -79,28 +99,246 @@ fn failed(said: &str) -> GitError {
     GitError::Failed(said[..said.floor_char_boundary(MAX_ERROR)].to_owned())
 }
 
+type Stamp = Option<(u64, Option<SystemTime>)>;
+/// Files that were looked at, or looked for.
+type Looked = Vec<(PathBuf, Stamp)>;
+
+/// The folders whose repository names only places on this computer, while these files stay.
+static LOCAL: Mutex<BTreeMap<PathBuf, Looked>> = Mutex::new(BTreeMap::new());
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// The place that a file in `folder` names. An error if it is on another computer: opening it can
+/// make Windows log in there.
+fn place(folder: &Path, named: &str) -> Result<PathBuf, GitError> {
+    let named = named.trim();
+    let named = named.strip_prefix(":(optional)").unwrap_or(named).trim();
+    let host = named.strip_prefix("file://");
+    let named = named.split_once("://").map_or(named, |(_, rest)| rest);
+    let slashes = named.replace('\\', "/");
+    if slashes.starts_with("//")
+        || slashes.starts_with("/??/")
+        || host.is_some_and(|h| !h.is_empty() && !h.starts_with(['/', '\\']))
+    {
+        return Err(failed("This repository points to a network path."));
+    }
+    if let Some(rest) = named.strip_prefix("~/")
+        && let Some(home) = std::env::home_dir()
+    {
+        return Ok(home.join(rest));
+    }
+    Ok(folder.join(named))
+}
+
+fn read(path: &Path, looked: &mut Looked) -> Result<Option<String>, GitError> {
+    looked.push((path.to_owned(), stamp(path)));
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_FILE {
+        return Err(failed("A file in this repository's .git is too large."));
+    }
+    let bytes = fs::read(path).map_err(|e| failed(&e.to_string()))?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The folder that the worktree `git_dir` shares with the others, if it is one.
+fn common_dir(git_dir: &Path, looked: &mut Looked) -> Result<Option<PathBuf>, GitError> {
+    let named = read(&git_dir.join("commondir"), looked)?;
+    named.map(|n| place(git_dir, &n)).transpose()
+}
+
+/// Refuses a repository that has git open a file on another computer: `status` or less would do
+/// it, and `head` is asked for as soon as a folder opens. Git itself is not started in the folder
+/// for this.
+// shortcut: links in `.git` that lead to the network are not looked for; only one who may make
+// links on this computer can put them there.
+fn local_only(repo: &Repo) -> Result<(), GitError> {
+    let known = || LOCAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if (known().get(&repo.root)).is_some_and(|l| l.iter().all(|(p, was)| stamp(p) == *was)) {
+        return Ok(());
+    }
+    let mut looked = Vec::new();
+    let (mut configs, mut objects) = (Vec::new(), Vec::new());
+    for above in repo.root.ancestors() {
+        // Git looks whether the folder itself holds a repository, too.
+        common_dir(above, &mut looked)?;
+        let dot = above.join(".git");
+        let git_dir = match read(&dot, &mut looked)? {
+            Some(text) => place(above, text.strip_prefix("gitdir:").unwrap_or(&text))?,
+            None if dot.is_dir() => dot,
+            None => continue,
+        };
+        let common = common_dir(&git_dir, &mut looked)?.unwrap_or_else(|| git_dir.clone());
+        configs.extend([common.join("config"), git_dir.join("config.worktree")]);
+        objects.push(common.join("objects"));
+    }
+
+    let mut at = 0;
+    while let Some(file) = configs.get(at).cloned() {
+        at += 1;
+        if at > MAX_FILES {
+            return Err(failed("This repository has too many settings files."));
+        }
+        if read(&file, &mut looked)?.is_none() {
+            continue;
+        }
+        for (key, value) in settings(repo, &file)? {
+            let include =
+                key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
+            let opened = [
+                "core.worktree",
+                "core.excludesfile",
+                "core.attributesfile",
+                "diff.orderfile",
+                "extensions.refstorage",
+            ];
+            // Git looks for an optional file as soon as it reads the setting.
+            if include || opened.contains(&&*key) || value.starts_with(":(optional)") {
+                let place = place(file.parent().unwrap_or(&file), &value)?;
+                if include && !configs.contains(&place) {
+                    configs.push(place);
+                }
+            }
+        }
+    }
+    let mut at = 0;
+    while let Some(folder) = objects.get(at).cloned() {
+        at += 1;
+        if at > MAX_FILES {
+            return Err(failed("This repository borrows from too many others."));
+        }
+        let more = read(&folder.join("info/alternates"), &mut looked)?.unwrap_or_default();
+        for line in more.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // A quoted one can spell its slashes in other ways, and is rare.
+            let place = place(&folder, if line.starts_with('"') { "//" } else { line })?;
+            if !objects.contains(&place) {
+                objects.push(place);
+            }
+        }
+    }
+    known().insert(repo.root.clone(), looked);
+    Ok(())
+}
+
+/// What this one settings file says, without those it names. Sections and keys are in small letters.
+fn settings(repo: &Repo, file: &Path) -> Result<Vec<(String, String)>, GitError> {
+    let elsewhere = Repo {
+        root: std::env::temp_dir(),
+        scrub_env: repo.scrub_env.clone(),
+    };
+    let file = file.to_string_lossy();
+    let args = ["config", "--no-includes", "--file", &file, "-z", "--list"];
+    let out = start(&elsewhere, &args, b"", BLOB)?.answer()?;
+    let out = String::from_utf8_lossy(&out);
+    let each = out.split_terminator('\0');
+    let each = each.map(|e| e.split_once('\n').unwrap_or((e, "")));
+    Ok(each.map(|(k, v)| (k.into(), v.into())).collect())
+}
+
+/// Variables of the user's shell that make git work elsewhere, with other settings, or say more.
+/// `names` are those that are set.
+fn unwanted(names: impl Iterator<Item = OsString>) -> impl Iterator<Item = OsString> {
+    names.filter(|name| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        let these = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_REFERENCE_BACKEND",
+            "GIT_CURL_VERBOSE",
+        ];
+        let kinds = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"];
+        these.contains(&&*name) || kinds.iter().any(|k| name.starts_with(k))
+    })
+}
+
 /// Sends what comes until it ends or nobody wants more.
-fn send_all(mut from: impl Read + Send + 'static, tx: Sender<(bool, Vec<u8>)>, is_error: bool) {
+fn send_all(
+    mut from: impl Read + Send + 'static,
+    tx: Sender<(bool, io::Result<Vec<u8>>)>,
+    is_error: bool,
+) {
     std::thread::spawn(move || {
         let mut chunk = [0; 8192];
-        while let Ok(n @ 1..) = from.read(&mut chunk) {
-            if tx.send((is_error, chunk[..n].to_vec())).is_err() {
+        loop {
+            let got = match from.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => Ok(chunk[..n].to_vec()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let last = got.is_err();
+            if tx.send((is_error, got)).is_err() || last {
                 break;
             }
         }
     });
 }
 
+/// A git that has ended by itself.
+struct Ended {
+    /// `None` if something ended it.
+    code: Option<i32>,
+    out: Vec<u8>,
+    said: Vec<u8>,
+}
+
+impl Ended {
+    /// What it printed, if it succeeded.
+    fn answer(self) -> Result<Vec<u8>, GitError> {
+        if self.code == Some(0) {
+            return Ok(self.out);
+        }
+        let said = String::from_utf8_lossy(&self.said);
+        Err(if said.starts_with("fatal: not a git repository") {
+            GitError::NoRepository
+        } else if !said.trim().is_empty() {
+            failed(&said)
+        } else if let Some(code) = self.code {
+            failed(&format!("git failed without a message (exit code {code})."))
+        } else {
+            failed("git was ended by another program.")
+        })
+    }
+}
+
 /// What git prints for `args`, if it succeeds. Blocks: not for the UI thread.
 pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec<u8>, GitError> {
+    ask(repo, args, input, limit)?.answer()
+}
+
+fn ask(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended, GitError> {
+    local_only(repo)?;
+    start(repo, args, input, limit)
+}
+
+/// Only for `ask` and `settings`: this does not look at what the repository names.
+fn start(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended, GitError> {
     let start = Instant::now();
     let mut git = Command::new("git");
     prepare(&mut git, &repo.scrub_env);
     git.args(SAFE).args(args).current_dir(&repo.root);
-    git.envs(ENV.iter().copied());
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+    for name in unwanted(std::env::vars_os().map(|(name, _)| name)) {
         git.env_remove(name);
     }
+    git.envs(ENV.iter().copied());
     // Tests must not depend on the settings of the machine.
     #[cfg(test)]
     git.env("GIT_CONFIG_NOSYSTEM", "1")
@@ -109,9 +347,10 @@ pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = git.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => GitError::Missing,
+        io::ErrorKind::NotFound => GitError::Missing,
         _ => failed(&e.to_string()),
     })?;
+    let group = Group::of(&child);
 
     if let Some(mut stdin) = child.stdin.take() {
         let input = input.to_vec();
@@ -127,59 +366,49 @@ pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec
     }
 
     let (mut out, mut said) = (Vec::new(), Vec::new());
-    let mut heard = Instant::now();
+    let mut quiet = 0;
     let mut ended = None;
-    let status = loop {
-        let got = rx.recv_timeout(Duration::from_millis(10));
-        let closed = matches!(got, Err(RecvTimeoutError::Disconnected));
-        if let Ok((is_error, chunk)) = got {
-            heard = Instant::now();
-            if !is_error {
-                out.extend(chunk);
-            } else if said.len() < 2 * MAX_ERROR {
-                said.extend(chunk);
-            }
-        }
-        if out.len() > limit.bytes {
-            kill_tree(&mut child);
-            return Err(GitError::TooLong);
-        }
-        let late = start.elapsed() >= limit.time;
-        if let Some(status) = ended {
-            if closed || late || heard.elapsed() >= QUIET {
-                break status;
-            }
-            continue;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ended = Some(status);
-                heard = Instant::now();
-            }
-            Ok(None) if !late => {
-                if closed {
-                    std::thread::sleep(Duration::from_millis(10));
+    let wrong = loop {
+        let mut closed = false;
+        match rx.recv_timeout(TURN) {
+            Ok((is_error, Ok(chunk))) => {
+                quiet = 0;
+                if !is_error {
+                    out.extend(chunk);
+                } else if said.len() < 2 * MAX_ERROR {
+                    said.extend(chunk);
                 }
             }
-            Ok(None) => {
-                kill_tree(&mut child);
-                return Err(GitError::Timeout);
-            }
-            Err(e) => {
-                kill_tree(&mut child);
-                return Err(failed(&e.to_string()));
-            }
+            Ok((_, Err(e))) => break failed(&e.to_string()),
+            Err(RecvTimeoutError::Timeout) => quiet += 1,
+            Err(RecvTimeoutError::Disconnected) => closed = true,
+        }
+        if out.len() > limit.bytes {
+            break GitError::TooLong;
+        }
+        if ended.is_none() {
+            ended = match child.try_wait() {
+                Ok(status) => status,
+                Err(e) => break failed(&e.to_string()),
+            };
+            quiet = 0;
+        }
+        if let Some(status) = ended
+            && (closed || quiet >= QUIET)
+        {
+            group.let_go();
+            let code = status.code();
+            return Ok(Ended { code, out, said });
+        }
+        if start.elapsed() >= limit.time {
+            break GitError::Timeout;
+        }
+        if closed {
+            std::thread::sleep(TURN);
         }
     };
-    if status.success() {
-        return Ok(out);
-    }
-    let said = String::from_utf8_lossy(&said);
-    let none = |l: &str| l.starts_with("fatal: not a git repository");
-    Err(match said.lines().any(none) {
-        true => GitError::NoRepository,
-        false => failed(&said),
-    })
+    group.kill(&mut child);
+    Err(wrong)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,24 +519,19 @@ pub fn parse_status(out: &[u8], prefix: &str) -> Status {
 pub fn status(repo: &Repo) -> Result<Status, GitError> {
     let prefix = text(run(repo, &["rev-parse", "--show-prefix"], b"", BLOB)?)?;
     let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
-    let args = [
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--branch",
-        "--untracked-files=all",
-        "--",
-        ".",
-    ];
-    Ok(parse_status(&run(repo, &args, b"", STATUS)?, prefix))
+    Ok(parse_status(&run(repo, STATUS_ARGS, b"", STATUS)?, prefix))
 }
 
 /// The branch, also before its first commit, or the short commit if none is checked out.
 pub fn head(repo: &Repo) -> Option<String> {
-    let ask = |args: &[&str]| text(run(repo, args, b"", BLOB).ok()?).ok();
+    // Asked for each folder that opens. A git that runs in it keeps it from being moved or deleted.
+    if !in_git_repo(&repo.root) {
+        return None;
+    }
+    let say = |args: &[&str]| text(run(repo, args, b"", BLOB).ok()?).ok();
     // Not `--short`, which says `heads/x` if there is a tag `x` too.
     let name =
-        ask(&["symbolic-ref", "-q", "HEAD"]).or_else(|| ask(&["rev-parse", "--short", "HEAD"]))?;
+        say(&["symbolic-ref", "-q", "HEAD"]).or_else(|| say(&["rev-parse", "--short", "HEAD"]))?;
     let name = name.trim_end();
     Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned())
 }
@@ -315,12 +539,14 @@ pub fn head(repo: &Repo) -> Option<String> {
 /// The text of a file in a commit (`HEAD`), or in the index (an empty `rev`). `None` if it is not
 /// there; a file that is not text is an error.
 pub fn blob(repo: &Repo, rev: &str, path: &str) -> Result<Option<String>, GitError> {
-    // `./` is from the open folder. With `-q` git says nothing if there is no such file.
+    // `./` is from the open folder.
     let name = format!("{rev}:./{path}");
-    let id = match run(repo, &["rev-parse", "-q", "--verify", &name], b"", BLOB) {
-        Err(GitError::Failed(said)) if said.is_empty() => return Ok(None),
-        id => text(id?)?,
-    };
+    let id = ask(repo, &["rev-parse", "-q", "--verify", &name], b"", BLOB)?;
+    // With `-q` that is for a name that leads to nothing. Other errors have 128.
+    if id.code == Some(1) {
+        return Ok(None);
+    }
+    let id = text(id.answer()?)?;
     let bytes = run(repo, &["cat-file", "blob", id.trim_end()], b"", BLOB)?;
     text(bytes).map(Some)
 }
@@ -522,28 +748,142 @@ mod tests {
         assert_eq!(head(&repo), None);
     }
 
+    /// Whether a program with this in its command line still runs after a moment.
+    fn runs(word: &str) -> bool {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let cmd = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+        (0..10).all(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut system = System::new().unwrap();
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, cmd);
+            let mut all = system.processes().values().flat_map(|p| p.cmd());
+            all.any(|a| a.to_string_lossy().contains(word))
+        })
+    }
+
     #[test]
     fn a_git_that_hangs_is_ended() {
+        let Some((dir, repo)) = testing::repo() else {
+            return;
+        };
+        // The odd numbers tell these from others on this machine.
+        let time = |n: u8| format!("6{n}.0{}", std::process::id());
+        let hangs = |n, args: &[&str]| {
+            let start = Instant::now();
+            assert_eq!(run(&repo, args, b"", second(1000)), Err(GitError::Timeout));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(!runs(&time(n)), "{args:?}");
+        };
+        let alias = |n, more| format!("alias.hang=!sleep {}{more}", time(n));
+        hangs(0, &["-c", &alias(0, ""), "hang"]);
+        // Here the shell that started it has ended before it.
+        hangs(1, &["-c", &alias(1, "; echo x"), "hang"]);
+
+        fs::write(dir.path().join("a.txt"), "one").unwrap();
+        testing::git(&repo, &["add", "."]);
+        let filter = format!("sleep {}; cat", time(2));
+        testing::git(&repo, &["config", "filter.x.clean", &filter]);
+        fs::write(dir.path().join(".gitattributes"), "* filter=x").unwrap();
+        fs::write(dir.path().join("a.txt"), "two").unwrap();
+        hangs(2, STATUS_ARGS);
+    }
+
+    #[test]
+    fn output_that_is_cut_off_is_no_answer() {
         let Some((_dir, repo)) = testing::repo() else {
             return;
         };
-        let start = Instant::now();
-        // The odd number tells it from others on this machine.
-        let time = format!("60.0{}", std::process::id());
-        let args = ["-c", &format!("alias.hang=!sleep {time}"), "hang"];
-        assert_eq!(run(&repo, &args, b"", second(1000)), Err(GitError::Timeout));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // Git itself ends at once. The rest comes until after the limit.
+        let slow = "alias.e=!(for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i; sleep 0.2; done) &";
+        let got = run(&repo, &["-c", slow, "e"], b"", second(1000));
+        assert_eq!(got, Err(GitError::Timeout));
+    }
 
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-        let mut system = System::new().unwrap();
-        let cmd = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, cmd);
-        let mut all = system.processes().values();
-        let left = all.find(|p| {
-            let mut args = p.cmd().iter();
-            args.any(|a| a.to_string_lossy().contains(&time))
-        });
-        assert!(left.is_none(), "{left:?}");
+    #[test]
+    fn a_repository_that_points_to_the_network_is_refused() {
+        let Some((dir, repo)) = testing::repo() else {
+            return;
+        };
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        testing::git(&repo, &["add", "."]);
+        testing::git(&repo, &["commit", "-m", "one"]);
+        let sub = Repo {
+            root: dir.path().join("sub"),
+            ..repo.clone()
+        };
+        fs::create_dir(&sub.root).unwrap();
+        // Addresses that are kept free for examples. Windows remembers one that does not answer, so
+        // each case has its own.
+        let mut last = 10;
+        let mut refused = |file: &str, text: &str| {
+            last += 1;
+            let path = dir.path().join(file);
+            let old = fs::read(&path).ok();
+            let text = text.replace("HOST", &format!("203.0.113.{last}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                [old.as_deref().unwrap_or(b""), text.as_bytes()].concat(),
+            )
+            .unwrap();
+            for repo in [&repo, &sub] {
+                let start = Instant::now();
+                let got = run(repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+                let why = "This repository points to a network path.";
+                assert_eq!(got, Err(GitError::Failed(why.into())), "{file}: {text}");
+                assert!(start.elapsed() < Duration::from_millis(1500), "{text}");
+            }
+            match old {
+                Some(old) => fs::write(&path, old).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+        };
+        let config = ".git/config";
+        refused(config, "[include]\npath = //HOST/x");
+        refused(".git/commondir", "//HOST/x\n");
+        refused(config, "[core]\nworktree = //HOST/x");
+        refused(".git/objects/info/alternates", "# x\n//HOST/x\n");
+
+        refused(config, "[INCLUDE]\nPath = \"\\\\/HOST/x\"");
+        refused(config, "[include]\npath = \"\\\\??\\\\UNC\\\\HOST\\\\x\"");
+        refused(config, "[includeIf \"gitdir:C:/**\"]\npath = //HOST/x");
+        refused(config, "[core]\nexcludesFile = //HOST/x");
+        refused(config, "[core]\nattributesFile = //HOST/x");
+        // Each command looks whether an optional file is there.
+        refused(config, "[core]\nhooksPath = :(optional)//HOST/x");
+        refused(config, "[diff]\norderFile = //HOST/x");
+        refused(config, "[extensions]\nrefStorage = files:////HOST/x");
+        refused(".git/config.worktree", "[include]\npath = //HOST/x");
+        refused(".git/objects/info/alternates", "\"\\057\\057HOST/x\"\n");
+        // Without a `.git` git may still take the folder itself for one.
+        refused("commondir", "//HOST/x\n");
+        // By way of files in the folder.
+        fs::write(
+            dir.path().join(".git/more"),
+            "[include]\npath = ../deep.cfg",
+        )
+        .unwrap();
+        testing::git(&repo, &["config", "include.path", "more"]);
+        refused("deep.cfg", "[include]\npath = //HOST/x");
+        let other = "../../other";
+        fs::write(dir.path().join(".git/objects/info/alternates"), other).unwrap();
+        refused("other/info/alternates", "//HOST/x\n");
+
+        // What is on this computer counts as ever, and no longer than it stays so.
+        fs::write(dir.path().join("deep.cfg"), "[x]\ny = 5").unwrap();
+        assert_eq!(testing::git(&repo, &["config", "x.y"]), "5\n");
+        testing::git(&repo, &["config", "remote.o.url", "//203.0.113.1/x"]);
+        assert_eq!(head(&repo).as_deref(), Some("main"));
+        refused("deep.cfg", "\n[include]\npath = //HOST/x");
+
+        // `.git` may be a file that names the folder.
+        fs::rename(dir.path().join(".git"), dir.path().join("moved")).unwrap();
+        refused(".git", "gitdir: //HOST/x\n");
+        fs::write(dir.path().join(".git"), "gitdir: moved\n").unwrap();
+        fs::write(dir.path().join("moved/more"), "").unwrap();
+        fs::write(dir.path().join("moved/objects/info/alternates"), "").unwrap();
+        assert_eq!(head(&repo).as_deref(), Some("main"));
+        refused("moved/config", "[include]\npath = //HOST/x");
     }
 
     #[test]
@@ -566,6 +906,39 @@ mod tests {
         let say = "alias.e=!printf 'a\\033[31mb' >&2; exit 3";
         let odd = run(&repo, &["-c", say, "e"], b"", limit(1000));
         assert_eq!(odd, Err(GitError::Failed("a\u{241b}[31mb".into())));
+    }
+
+    #[test]
+    fn errors_say_what_happened() {
+        let Some((_dir, repo)) = testing::repo() else {
+            return;
+        };
+        let e = |script: &str| {
+            let alias = format!("alias.e=!{script}");
+            run(&repo, &["-c", &alias, "e"], b"", BLOB).unwrap_err()
+        };
+        let silent = "git failed without a message (exit code 3).";
+        assert_eq!(e("exit 3"), GitError::Failed(silent.into()));
+        let none = "fatal: not a git repository";
+        assert_eq!(
+            e(&format!("echo '{none}' >&2; exit 1")),
+            GitError::NoRepository
+        );
+        // Said by a hook or a filter.
+        let later = e(&format!("echo 'x\n{none}' | sed 's/x/first/' >&2; exit 1"));
+        assert!(matches!(later, GitError::Failed(_)), "{later:?}");
+    }
+
+    #[test]
+    fn variables_of_the_users_shell_do_not_count() {
+        let set = "GIT_TRACE GIT_TRACE2_EVENT git_trace_setup GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 \
+            GIT_CONFIG_VALUE_12 GIT_CONFIG_PARAMETERS GIT_DIR GIT_COMMON_DIR GIT_NAMESPACE \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CURL_VERBOSE";
+        let kept = " PATH HOME GIT_CEILING_DIRECTORIES GIT_CONFIG_GLOBAL GIT_SSH";
+        let all = [set, kept].concat();
+        let names = |s: &str| s.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        let gone: Vec<_> = unwanted(names(&all).into_iter()).collect();
+        assert_eq!(gone, names(set));
     }
 
     #[test]
