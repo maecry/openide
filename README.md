@@ -104,7 +104,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - Only Delete Key and Remove Provider and Key, both in Settings, delete a key. Saving another key replaces it.
 - A provider removed only in `config.json` leaves its key in the store. To delete that, add a provider of the same name again and press Delete Key.
 
-**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start. The agent's tools do not write these two files, also if they lie in the open folder; a command that you allow it can.
+**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start, and stays when OpenIDE saves a setting. The agent's tools do not write these two files, also if they lie in the open folder; a command that you allow it can.
 
 **Your own keys:** Open Keyboard Shortcuts (JSON) in the File menu, or Ctrl+K Ctrl+S, opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
 
@@ -133,7 +133,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** what language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions, references, renaming a symbol and formatting a file, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions, references, renaming a symbol and formatting a file, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and more than two editor groups. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 

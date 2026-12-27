@@ -34,6 +34,7 @@ Script: a JSON array, `t` in seconds. An unknown key or step stops the run with 
 `"cmd":true` is Ctrl on Windows; `"shift":true` and `"alt":true` go beside it. `type` goes to the focused field, so tap or `focus_key` first; it types about 30 characters a second, and a step before it is done sends the rest elsewhere. `file-dialog` answers a dialog that is
 already open, for a file, a folder or saving; `file-dialog-cancel` cancels it. While one is open the dump has `fileDialog` with its `kind`,
 `directory` and `fileName`. `{"focus":false}` and `{"focus":true}` take the window's focus away and give it back (`App::on_focus`). `"wait_s":2` on a keyed step waits for the element (not verified).
+A script that opens a `.rs` file (or another with a language server) has to answer `confirm/openide.lsp.deny` first, or the later keys go to that question.
 In the dump, `elements` is the flat list (`key`, `path`, `text`, `focused`); `accessibility` repeats the same keys.
 A closed `SplitView` pane stays in `elements` (opacity 0, no width, not focusable); only `accessibility` shows that it is gone.
 Headless `close_request` runs `app::on_close_request` with all it does (`shut_down`, the tab list), so it is a proper close, but the end of a run is not one.
@@ -69,6 +70,8 @@ App::new(AppSpec {
   `editor` in the file counts as the nearest number or the default, and `Config::editor_kept` writes it back until the user changes that setting. A wrong type
   anywhere else in `config.json` makes the whole file unreadable.
 - What a save by the user tidies comes from `Ide::tidied` and goes in with `Doc::save` or `Doc::save_to`, with every caret and selection. Nothing else that writes files calls it.
+- `Ide::save_cfg` writes only what differs between `cfg` and `cfg_was` (as last read or saved) into what the file says by then, through `Config::save_changes`: unknown keys and what another
+  program wrote stay. Whatever takes in the file sets `cfg_was` too. For a file that exists never use `Config::save`, which writes all of it.
 - `Config::load` fails on a file it cannot read or parse. `Ide::cfg_error` is then set, and `save_cfg` leaves the file alone and shows why.
 - `Config::{open_files, active_file}` are empty while a folder is open: `open_folder` clears them on disk before a file is read, so that a file that
   stops the app does so once, and only `Ide::remember_tabs` (from `shut_down`) fills them. It reads the settings file again first and changes only its own
@@ -136,6 +139,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   `active` is `None` in an empty second group while `docs` is not empty. Ask `Ide::in_front(path)` for "in front in its own group", as the answers to rename and format do.
 - Put a document in front with `show_tab` or `bring_to_front`, never with `active = Some(i)`: its group has to get the focus. A new `Doc` gets `group: self.groups.focused`. Take one out with `remove_tab`
   or `take_doc`, which stay within the group; a group closes with its last tab, and the second then is the first, so **no group number is good after that**.
+- Rune picks another element when the focused one goes, also when only its path changes. If it picks an editor, `enter` moves the group, and typing goes into that file. So keep the path of a focusable
+  element the same in all states of a view (the same wrappers, also around "nothing here"), and where what has the keyboard has to go, send it on: `keep_in_side`, `keep_in_list`.
 - If the keyboard is in an editor, it is in the one of `Groups::focused`. `focus_group` moves only the state, `go_to_group` the keyboard too. `editor::enter` follows a press. `focus_group` closes the list,
   the hint and the card, drops a jump on its way, and takes away follow mode's diff and Source Control's change.
 - `groups::key` is the one table of keys that the second group has another name for: `editor2/code`, `/body`, `/top`, `/doc/<id>`, `/breadcrumbs`, `tabs2`, `tabs2-scroll`. What is drawn once for each group goes in there. What is
@@ -163,6 +168,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - Another view of the bottom panel is another entry of `views` in `terminal_view::header`, keyed `panel/tab-<name>`.
 - The editor's `TabStrip` gets a `Kit` of its own with `pressed` as the editor's background: it lays that over the active tab. `TabItem::decorate` gets the finished `t-<id>`, with `pill`
   and `close` in its `children`. The strip does not scroll to an active tab that a click did not choose; `timers` does (`tabs-scroll`).
+- `editor::leaves_keyboard(&mut el, key)` sets `.preserve_focus_on_press(true)` on a part that Rune built, such as the handle of a `SplitPane` or a tab's `pill`.
 - `.preserve_focus_on_press(true)` around a button does not hold for the button: set it on the button itself, also on the `<key>-trigger` in the header of a `Collapsible`.
 - Look at a new text in the light theme too: a `title_with` or `label_with` that ignores its colour is white there.
 
@@ -366,6 +372,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   a scripted Escape goes to the field and not to the menu.
 - Documents are written by `bulk::write_doc`: through `write_whole`, or in place where `must_stay` says that another file would not be the same or the
   system refuses. `write_whole` uses `ReplaceFileW`, never a rename over the file, which would give it the folder's rights and drop its streams.
+- A question on the way of Save All (and Quit) goes on with the rest through `Ide::saving_all`, a Save As dialog through its `Then`.
 - `ReplaceFileW` always gets a backup name of ours (`<temp>-old<n>`): without one Windows moves the old file to `name~RF<hex>.TMP`, which every watcher
   sees. Only `after_replace` decides whether the temp file and the backup may go; what may be the only copy stays and is named.
   All that stays goes into `kept` (`Ide::kept`), a bar that only its Dismiss takes away; `Ide::notice` goes with the next tab or save. The new file gets
