@@ -1220,6 +1220,37 @@ mod tests {
         system.process(pid).is_some()
     }
 
+    /// Stands in for a `taskkill` that waits for a hung start: the real lock would stop other tests.
+    #[derive(Debug)]
+    struct Hung;
+
+    impl ChildKiller for Hung {
+        fn kill(&mut self) -> io::Result<()> {
+            // Not for ever, so that a failure is an assertion.
+            thread::sleep(Duration::from_secs(12));
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Hung)
+        }
+    }
+
+    #[test]
+    fn closing_the_window_does_not_wait_for_ever_for_a_terminal() {
+        let (dir, mut t) = cmd(&[], 80, 24);
+        t.killer = Box::new(Hung);
+        let mut ide = crate::app::Ide::new(dir.path().join("config.json"));
+        ide.add_terminal(t);
+        let mut rt = crate::testing::window(ide);
+        let start = Instant::now();
+        rt.update(|s, tx| {
+            crate::app::on_close_request(s, tx);
+            assert!(s.terminals.is_empty());
+        });
+        let took = start.elapsed().as_secs();
+        assert!((2..8).contains(&took), "{took} s");
+    }
+
     #[test]
     fn echo_roundtrip() {
         let (_dir, mut t) = cmd(&[], 80, 24);

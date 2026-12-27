@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use openide_agent::config::Config;
 use openide_agent::tools::no_rules_by;
@@ -289,15 +289,15 @@ impl Ide {
                     if let Some(parent) = path.parent() {
                         self.open_folder(parent.to_owned());
                     }
+                    // Opening a file takes it away.
+                    let said = self.notice.take();
                     self.open_file(&path);
                     // No `Tx` yet for an effect; a field that starts focused takes the keyboard.
                     if let Some(i) = self.active {
                         self.docs[i].text.focused = true;
                     }
-                    // Opening a file took it away.
-                    if self.notice.is_none() {
-                        self.notice.clone_from(&self.cfg_error);
-                    }
+                    let said: Vec<_> = [said, self.notice.take()].into_iter().flatten().collect();
+                    self.notice = (!said.is_empty()).then(|| said.join("\n"));
                 }
                 Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
             },
@@ -981,12 +981,15 @@ impl Ide {
         self.scm.stop();
         self.stop_copy();
         self.agent.shut_down();
-        // Killing takes a moment each. The scope waits for all of them.
-        std::thread::scope(|scope| {
-            for terminal in self.terminals.drain(..) {
-                scope.spawn(move || drop(terminal));
-            }
-        });
+        // Killing takes a moment each, or for ever if the start of another program hangs.
+        let terminals = self.terminals.drain(..);
+        let ending: Vec<_> = terminals
+            .map(|t| std::thread::spawn(move || drop(t)))
+            .collect();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) && ending.iter().any(|t| !t.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The answer of a file dialog, if there is one. `notice` says if none could show.
@@ -1509,6 +1512,10 @@ mod tests {
         ide
     }
 
+    fn start_notice(f: &Fixture, file: &str) -> String {
+        start(f, Some(&f.path(file))).notice.unwrap_or_default()
+    }
+
     fn tabs(ide: &Ide) -> Vec<String> {
         ide.docs.iter().map(|d| name(&d.path)).collect()
     }
@@ -1930,6 +1937,11 @@ mod tests {
             let start = "Ignore rules are off: ";
             assert!(notice.starts_with(start) && notice.ends_with(".gitignore is a link."));
         }
+        let notice = start_notice(&f, "a.txt");
+        assert!(notice.ends_with(".gitignore is a link."), "{notice}");
+        fs::write(f.path("bin"), b"\0").unwrap();
+        let notice = start_notice(&f, "bin");
+        assert!(notice.contains(" is a link.\n") && notice.contains("binary"));
     }
 
     #[test]

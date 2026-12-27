@@ -182,7 +182,8 @@ pub fn has_plain_rules(folder: &Path) -> bool {
 }
 
 /// The link that keeps a walk of `folder` from having any rules. Links in the user's home and above
-/// it are the user's own, such as those of a tool for dotfiles, and do not count.
+/// it are the user's own, such as those of a tool for dotfiles, and do not count, unless `folder` is
+/// itself above home and the link is in it.
 pub fn no_rules_by(folder: &Path) -> Option<PathBuf> {
     // In the form that the open folder has.
     let home = std::env::home_dir().and_then(|h| Workspace::new(&h).ok());
@@ -190,7 +191,10 @@ pub fn no_rules_by(folder: &Path) -> Option<PathBuf> {
 }
 
 fn linked_rule_below(folder: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let own = |above: &Path| home.is_some_and(|home| home.starts_with(above));
+    // The opened folder may itself be above home, and is not trusted for that.
+    let own = |above: &Path| {
+        home.is_some_and(|home| home == above || above != folder && home.starts_with(above))
+    };
     let mut folders = folder.ancestors().take_while(|above| !own(above));
     folders.find_map(linked_rule)
 }
@@ -1010,7 +1014,7 @@ mod tests {
             crate::workspace::tests::link_dir(&w.root().join("real"), &at).then_some(at)
         };
         let below = |home| linked_rule_below(&project, home);
-        let (Some(_), Some(at_home)) = (link(w.root()), link(&home)) else {
+        let (at_root @ Some(_), Some(at_home)) = (link(w.root()), link(&home)) else {
             println!("no links: not tested");
             return;
         };
@@ -1022,8 +1026,12 @@ mod tests {
             Some(at_home.clone())
         );
         assert_eq!(below(None), Some(at_home));
-        let between = link(&home.join("code"));
+        let code = home.join("code");
+        assert_eq!(linked_rule_below(&code, Some(&project)), None);
+        let between = link(&code);
         assert_eq!(below(Some(&home)), between);
+        // The folder opened is above home: it counts, those above it do not.
+        assert_eq!(linked_rule_below(w.root(), Some(&home)), at_root);
         let inside = link(&project);
         assert_eq!(below(Some(&home)), inside);
         // The home folder itself, opened.

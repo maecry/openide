@@ -207,6 +207,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   `status` (only a terminal's own shell starts through its pty). `group.kill(&mut child)` ends all of it, dropping the group too, `group.let_go()` lets go what
   a finished child left. Windows makes a process suspended and lets it run after that: `start` holds a lock meanwhile, and `start_no_more`
   (`rune::fast_exit`, `atexit`) takes it before we end. A kill or crash in between still leaves one suspended process: stable std cannot start one inside a job.
+  So can `start_no_more`, which gives up after 2 s if a start hangs.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.
