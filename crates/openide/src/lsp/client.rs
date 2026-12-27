@@ -22,6 +22,8 @@ const MAX_ITEMS: usize = 1000;
 /// Of the id of a request of the server, in bytes: it is sent back.
 const MAX_ID: usize = 200;
 
+const MAX_CAPABILITIES: usize = 200;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Starting,
@@ -210,6 +212,9 @@ impl Client {
         let Some(Value::Object(mut caps)) = caps else {
             return Err("It did not say what it can do.".into());
         };
+        if caps.len() > MAX_CAPABILITIES {
+            return Err("It lists too many capabilities.".into());
+        }
         let encoding = caps.get("positionEncoding").filter(|e| !e.is_null());
         if encoding.is_some_and(|e| e != "utf-16") {
             return Err("It does not count positions in UTF-16.".into());
@@ -296,9 +301,11 @@ impl Client {
 }
 
 fn error_text(error: &Value) -> String {
-    match error["message"].as_str() {
-        Some(text) if !text.trim().is_empty() => short(text),
-        _ => short(&format!("error {}", error["code"])),
+    let text = short(error["message"].as_str().unwrap_or_default());
+    match error["code"].as_i64() {
+        _ if !text.is_empty() => text,
+        Some(code) => format!("error {code}"),
+        None => "error".to_owned(),
     }
 }
 
@@ -557,12 +564,23 @@ pub(crate) mod tests {
             assert!(c.caps.hover_provider.is_some());
             assert!(c.caps.signature_help_provider.is_none());
         }
+        // Each is read by itself once one is odd, so there may not be any number of them.
+        let many = |n: usize| {
+            let mut caps: serde_json::Map<_, _> =
+                (1..n).map(|i| (format!("x{i}"), json!(1))).collect();
+            caps.insert("signatureHelpProvider".into(), json!(true));
+            caps
+        };
+        let (mut c, mut peer) = starting();
+        peer.write(json!({"id": 0, "result": {"capabilities": many(200)}}));
+        assert!(matches!(next(&mut c), Event::Ready));
         // The encoding is not one to leave out, and nothing at all is no answer.
         for result in [
             json!({"capabilities": {"positionEncoding": 8}}),
             json!({"capabilities": {"positionEncoding": "utf-8", "diagnosticProvider": {}}}),
             json!({"capabilities": []}),
             json!(5),
+            json!({"capabilities": many(201)}),
         ] {
             let (mut c, mut peer) = starting();
             peer.write(json!({"id": 0, "result": result}));
@@ -785,8 +803,7 @@ pub(crate) mod tests {
         let home = std::env::home_dir().unwrap();
         for error in [
             json!({"code": 1, "message": "é".repeat(300)}),
-            json!({"code": "é".repeat(300)}),
-            json!({"code": 1, "message": format!("{}{}", home.display(), "x".repeat(300))}),
+            json!({"code": 1, "message": format!("{} {}", home.display(), "x".repeat(300))}),
         ] {
             ask(&mut c, 1, Instant::now());
             let id = peer.read()["id"].clone();
@@ -794,6 +811,15 @@ pub(crate) mod tests {
             let text = is_reply(next(&mut c), 1).unwrap_err();
             assert!((199..=200).contains(&text.len()), "{text}");
             assert!(!text.contains(home.to_str().unwrap()), "{text}");
+        }
+        // Without a text that can be shown.
+        for (error, said) in [
+            (json!({"code": -5}), "error -5"),
+            (json!({"code": -5, "message": " "}), "error -5"),
+            (json!({"code": "é".repeat(300)}), "error"),
+            (json!({"code": {"a": [1]}, "message": 1}), "error"),
+        ] {
+            assert_eq!(error_text(&error), said);
         }
     }
 

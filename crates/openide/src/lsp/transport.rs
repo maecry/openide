@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openide_agent::tools::{self, Group, prepare};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::Value;
 
 use crate::agent_panel::visible;
@@ -30,6 +30,10 @@ const MAX_UNREAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR: usize = 8 * 1024;
 /// Of a text from a server that is shown, in bytes.
 const MAX_ERROR: usize = 200;
+/// Of such a text that is looked at.
+const MAX_SEEN: usize = 64 * 1024;
+/// More than the home folder takes, however it is spelled.
+const MAX_HOME: usize = 1024;
 const RUSTUP_LIMIT: Duration = Duration::from_secs(10);
 const TURN: Duration = Duration::from_millis(20);
 /// How often a quiet server is looked at, whether it still runs.
@@ -498,17 +502,50 @@ fn home_pattern(home: &Path) -> Option<Regex> {
     (parts.len() > 1).then(|| Regex::new(&pattern).ok())?
 }
 
+/// The text with `~` for the home folder, but not in the name of another folder beside it.
+fn hide(home: &Regex, text: &str) -> String {
+    let shown = |found: &Captures| {
+        let found = found.get_match();
+        match name_ends(&text[found.end()..]) {
+            true => "~".to_owned(),
+            false => found.as_str().to_owned(),
+        }
+    };
+    home.replace_all(text, shown).into_owned()
+}
+
+/// Whether the name of a folder is over where `rest` begins, also in a URI.
+fn name_ends(rest: &str) -> bool {
+    let in_name = |c: char| c.is_alphanumeric() || "-_~$+@".contains(c);
+    let mut chars = rest.chars();
+    match chars.next() {
+        // A full stop, or a part of the name.
+        Some('.') => !chars.next().is_some_and(in_name),
+        Some('%') => {
+            let byte = rest.get(1..3).and_then(|b| u8::from_str_radix(b, 16).ok());
+            // What is no ASCII is a part of a letter.
+            byte.is_none_or(|b| b.is_ascii() && !in_name(b.into()))
+        }
+        next => !next.is_some_and(in_name),
+    }
+}
+
 /// A text from a server, fit to be shown: one line without the home folder, at most 200 bytes.
 pub fn short(text: &str) -> String {
     static HOME: LazyLock<Option<Regex>> =
         LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
     let cut = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
     // It may be as long as a message.
-    let mut text = cut(text, MAX_STDERR);
+    let mut seen = cut(text, MAX_SEEN);
+    let whole = seen.len() == text.len();
     if let Some(home) = &*HOME {
-        text = home.replace_all(&text, "~").into_owned();
+        seen = hide(home, &seen);
     }
-    let words: Vec<_> = text.split_whitespace().collect();
+    if !whole {
+        // The home folder may have been cut in two.
+        seen = cut(&seen, seen.len().saturating_sub(MAX_HOME));
+    }
+    let words: Vec<_> = seen.split_whitespace().collect();
     cut(&visible(&cut(&words.join(" "), MAX_ERROR)), MAX_ERROR)
 }
 
@@ -652,7 +689,60 @@ mod tests {
         // As a URI spells it.
         let pattern = home_pattern(Path::new("/home/Jörg X")).unwrap();
         for form in ["/home/Jörg X", "/home/J%C3%B6rg%20X"] {
-            assert_eq!(pattern.replace_all(form, "~"), "~");
+            assert_eq!(hide(&pattern, form), "~");
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_no_part_of_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        let home = home.to_str().unwrap();
+        let name = home.rsplit(['/', '\\']).next().unwrap();
+        // White space, and other names of the folder, get shorter after the text was cut.
+        for (space, end) in [(MAX_STDERR - home.len() + 2, "~\\x"), (MAX_SEEN - 5, "")] {
+            let text = short(&format!("{}{home}\\x", " ".repeat(space)));
+            assert_eq!(text, end, "{space}");
+        }
+        for many in [MAX_STDERR, MAX_SEEN] {
+            for start in 0..=home.len() {
+                let text = format!(
+                    "{}{}",
+                    " ".repeat(start),
+                    format!("{home} ").repeat(many / 4)
+                );
+                let text = short(&text).replace(name, "THE NAME");
+                assert!(
+                    !text.contains("THE NAME") && !text.contains("sers"),
+                    "{text}"
+                );
+            }
+        }
+        // A long text is not all looked at.
+        assert_eq!(short(&format!("a{}b", " ".repeat(MAX_SEEN * 2))), "a");
+    }
+
+    #[test]
+    fn another_home_folder_is_not_taken_for_ours() {
+        let pattern = home_pattern(Path::new(r"C:\Users\a")).unwrap();
+        for (text, shown) in [
+            (r"C:\Users\alice\x", None),
+            (r"C:\Users\a.b\x", None),
+            (r"C:\Users\a-1", None),
+            (r"C:\Users\aé", None),
+            ("/c/Users/alice/x", None),
+            ("file:///c%3A/Users/alice", None),
+            ("file:///c%3A/Users/a%C3%A9", None),
+            ("file:///c%3A/Users/a%6Cice", None),
+            (r"C:\Users\a\x", Some(r"~\x")),
+            (r"C:\Users\a", Some("~")),
+            (r"C:\Users\a.", Some("~.")),
+            (r#""C:\\Users\\a""#, Some("\"~\"")),
+            ("at C:/Users/a in", Some("at ~ in")),
+            ("/c/Users/a/x", Some("~/x")),
+            ("file:///c%3A/Users/a%2Fx", Some("file:///~%2Fx")),
+            (r"C:\Users\alice C:\Users\a", Some(r"C:\Users\alice ~")),
+        ] {
+            assert_eq!(hide(&pattern, text), shown.unwrap_or(text));
         }
     }
 
