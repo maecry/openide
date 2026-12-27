@@ -54,6 +54,8 @@ pub struct Settings {
     error: Option<String>,
     /// Why the variable name was not saved. There is none now, and the field is empty.
     env_error: Option<String>,
+    /// The question whether the provider shown and its key are to go is open.
+    pub removing: bool,
     /// By provider name. Absent until the credential store has answered.
     has_key: HashMap<String, bool>,
     /// The server each stored key is for, "" if that is not known.
@@ -102,6 +104,7 @@ impl Settings {
             model: TextEdit::default(),
             error: None,
             env_error: None,
+            removing: false,
             has_key: HashMap::new(),
             key_server: HashMap::new(),
             status: None,
@@ -145,6 +148,7 @@ impl Ide {
         // What is left in the fields may be a key in the wrong place.
         let s = &mut self.settings;
         s.adding = false;
+        s.removing = false;
         s.selected = None;
         for field in [&mut s.name, &mut s.url, &mut s.key_env, &mut s.model] {
             field.clear();
@@ -162,6 +166,7 @@ impl Ide {
         let p = self.cfg.providers.get(i).cloned();
         let s = &mut self.settings;
         s.adding = false;
+        s.removing = false;
         s.error = None;
         s.env_error = None;
         s.model = TextEdit::default();
@@ -858,6 +863,37 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) {
         .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.settings.close", tx))
         .child(col().w_full().h_full().gap(16.0).child(switch).child(body))
         .build(k, layer);
+    if let Some(p) = s.selected().filter(|_| s.settings.removing) {
+        ask_remove(p, k, layer);
+    }
+}
+
+/// Over the settings, which stay as they are: `Overlay::Confirm` would take their place.
+fn ask_remove(p: &Provider, k: &Kit, layer: &mut Vec<El>) {
+    let buttons = row()
+        .gap(8.0)
+        .child(action(
+            "Remove",
+            "settings/remove-yes",
+            "openide.provider.remove",
+            ButtonVariant::Contrast,
+            k,
+        ))
+        .child(action(
+            "Cancel",
+            "settings/remove-no",
+            "openide.provider.keep",
+            ButtonVariant::Neutral,
+            k,
+        ));
+    let question = format!("Remove {} and its saved key?", visible(&p.name));
+    // Not one that a press beside it closes: that is what a double click on the button would do.
+    Dialog::alert("settings/remove-ask", question)
+        .fit()
+        .open(true)
+        .on_close_tx(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.provider.keep", tx))
+        .footer(buttons)
+        .build(k, layer);
 }
 
 /// What could not be saved: the bar above the editor is behind the dialog.
@@ -1055,7 +1091,7 @@ fn details(s: &Ide, p: &Provider, pane: El, k: &Kit) -> El {
         .child(action(
             "Remove Provider and Key",
             "settings/remove",
-            "openide.provider.remove",
+            "openide.provider.askRemove",
             ButtonVariant::Ghost,
             k,
         ));
@@ -1496,6 +1532,48 @@ mod tests {
         assert_eq!(saved(dir.path()).active, None);
         poll_until(&mut ide, |s| s.settings.has_key.get("Groq") == Some(&false));
         assert_eq!(keys::tests::get_key(&provider("Groq", "", &[])), None);
+    }
+
+    #[test]
+    fn a_double_click_removes_no_provider_and_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "asked first".into();
+        keys::set_key(&cfg.providers[0], "k").unwrap();
+        let mut rt = screen(dir.path(), &cfg);
+        rt.update(|s, _| drain_keys(s));
+        settle(&mut rt);
+        let (x, y) = rt.find("settings/remove").unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.state.cfg, cfg);
+        settle(&mut rt);
+        assert!(shown(&rt).contains("Remove asked first and its saved key?"));
+        // Escape and Cancel only take the question away.
+        press(&mut rt, rune::Key::Escape);
+        settle(&mut rt);
+        assert!(rt.find("settings/remove-yes").is_none());
+        assert!(matches!(rt.state.overlay, Overlay::Settings));
+        click(&mut rt, "settings/remove");
+        settle(&mut rt);
+        click(&mut rt, "settings/remove-no");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg, cfg);
+        rt.update(|s, _| drain_keys(s));
+        assert!(keys::tests::get_key(&cfg.providers[0]).is_some());
+
+        click(&mut rt, "settings/remove");
+        settle(&mut rt);
+        click(&mut rt, "settings/remove-yes");
+        rt.update(|s, _| drain_keys(s));
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.providers, cfg.providers[1..]);
+        assert!(keys::tests::get_key(&cfg.providers[0]).is_none());
+        assert!(rt.find("settings/remove-yes").is_none());
+        assert!(matches!(rt.state.overlay, Overlay::Settings));
     }
 
     #[test]
