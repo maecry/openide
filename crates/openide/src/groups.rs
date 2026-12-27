@@ -250,7 +250,7 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{EDITOR, name, run_command};
+    use crate::app::{EDITOR, Overlay, name, run_command};
     use crate::commands::Place;
     use crate::testing::{Fixture, click, live_window};
     use rune::{Key, KeyEvent, Mods, Runtime};
@@ -794,6 +794,86 @@ mod tests {
         rt.pointer_up(to.0, to.1);
         rt.frame(0.4);
         assert_eq!(shown(&rt.state), "c *d");
+    }
+
+    fn type_into(f: &mut Fixture, i: usize) {
+        f.ide.docs[i].text.set_caret(0);
+        f.ide.docs[i].text.insert("new ");
+    }
+
+    #[test]
+    fn closing_the_window_asks_about_both_groups_and_brings_back_all_tabs() {
+        let close = |f: &mut Fixture| {
+            let tx = &mut rune::Tx::default();
+            matches!(
+                crate::app::on_close_request(&mut f.ide, tx),
+                rune::CloseResponse::Close
+            )
+        };
+        let mut f = two();
+        // Behind the other in the group without the focus.
+        type_into(&mut f, 0);
+        type_into(&mut f, 3);
+        assert!(!close(&mut f) && f.asks());
+        let Overlay::Confirm(c) = &f.ide.overlay else {
+            panic!()
+        };
+        assert_eq!(
+            c.message,
+            "Save the changes to a.txt, d.txt before closing?"
+        );
+        f.answer("openide.quit.saveAll");
+        assert_eq!(f.ide.effects.last(), Some(&Effect::CloseWindow));
+        for (file, text) in [
+            ("a.txt", "new text\n"),
+            ("c.txt", "text\n"),
+            ("d.txt", "new text\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(f.path(file)).unwrap(),
+                text,
+                "{file}"
+            );
+        }
+        assert!(close(&mut f));
+        let mut ide = Ide::new(f.ide.cfg_path.clone());
+        ide.open_start(None);
+        assert_eq!(shown(&ide), "a b c *d");
+    }
+
+    #[test]
+    fn what_goes_to_the_recycle_bin_closes_in_its_group_only() {
+        let mut f = two();
+        type_into(&mut f, 1);
+        for file in ["a.txt", "b.txt"] {
+            f.ide.trashed(&f.path(file));
+            // The text of `b` is only here now.
+            assert_eq!(shown(&f.ide), "*b | [c *d]");
+        }
+        assert_eq!(f.ide.docs[0].text.text, "new text\n");
+        f.ide.docs[0].reload().unwrap();
+        f.ide.trashed(&f.path("b.txt"));
+        assert_eq!(shown(&f.ide), "c *d");
+        assert!(!f.ide.effects.contains(&Effect::Focus(EDITOR)));
+    }
+
+    #[test]
+    fn a_folder_that_is_renamed_keeps_both_groups() {
+        let mut f = Fixture::new(&["sub/a.txt", "sub/b.txt"]);
+        f.open("sub/a.txt");
+        f.open("sub/b.txt");
+        f.run(SPLIT);
+        type_into(&mut f, 0);
+        f.ide.rename("sub", "new");
+        assert_eq!(f.ide.notice, None);
+        assert_eq!(shown(&f.ide), "*a | [*b]");
+        let ids = f.ide.docs.iter().map(|d| f.ide.tab_id(&d.path));
+        assert_eq!(ids.collect::<Vec<_>>(), ["new/a.txt", "new/b.txt"]);
+        f.run("workbench.action.files.saveAll");
+        assert_eq!(
+            std::fs::read_to_string(f.path("new/a.txt")).unwrap(),
+            "new text\n"
+        );
     }
 
     #[test]
