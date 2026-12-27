@@ -791,7 +791,7 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) {
             .anchor_rect(caret)
             .placement(Placement::TopStart)
             // Not the body alone: above the first line there is no room in it.
-            .boundary(s.editor_key("editor/pane"))
+            .boundary(s.editor_key("editor/group"))
             .max_width(560.0)
             .open(true)
             .child(col().gap(6.0).padding(4.0).child(label).children(doc))
@@ -1759,6 +1759,29 @@ mod tests {
         let (hint, pane) = (rect("lsp/signature-card"), rect("editor/pane"));
         assert!(hint[0] + hint[2] <= pane[0] + pane[2]);
         assert!(hint[1] + hint[3] <= rect("editor/body")[1] + 10.0);
+    }
+
+    #[test]
+    fn the_hint_stays_in_its_group() {
+        let (f, mut rt, _log) = in_window(&"m".repeat(28));
+        let other = f.path("other.txt");
+        std::fs::write(&other, "").unwrap();
+        rt.update(|s, _| {
+            s.open_file(&other);
+            s.move_to_group(1, 1, None);
+            s.go_to_group(0);
+        });
+        rt.update(|s, tx| s.run_effects(tx));
+        rt.frame(0.3);
+        type_keys(&mut rt, "(");
+        wait(&mut rt);
+        let rect = |key: &str| {
+            let all = rt.elements();
+            let found = all.iter().find(|e| e.key.as_deref() == Some(key));
+            found.unwrap_or_else(|| panic!("no {key}")).rect
+        };
+        let (hint, group) = (rect("lsp/signature-card"), rect("editor/group"));
+        assert!(hint[0] + hint[2] <= group[0] + group[2]);
     }
 
     #[test]
