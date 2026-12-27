@@ -235,18 +235,18 @@ def main(upstream, tag, commit):
 
     out = Path(__file__).resolve().parent.parent / "crates/openide"
     assets = out / "assets/material-icons"
-    shutil.rmtree(assets, ignore_errors=True)
-    assets.mkdir(parents=True)
-    icons = {}
+    icons, svgs = {}, {}
 
     def add(name, svg):
+        # It becomes the name of a file here.
+        if not re.fullmatch(r"[\w.-]+", name):
+            sys.exit(f"{name!r}: not a name for an icon")
         if svg is None or not COLORS.search(svg):
             sys.exit(f"{name}: no such icon, or one without a colour")
         if name not in icons:
-            icons[name] = len(icons)
-        elif (assets / f"{name}.svg").read_text("utf-8") != svg:
+            icons[name], svgs[name] = len(icons), svg
+        elif svgs[name] != svg:
             sys.exit(f"{name}: two icons of one name")
-        (assets / f"{name}.svg").write_text(svg, "utf-8", newline="\n")
         return icons[name]
 
     def add_folder(icon, light=False):
@@ -303,9 +303,15 @@ def main(upstream, tag, commit):
         )
         text += "];\n"
         print(f"{name}: {len(rows)}, left out for the folder in them: {len(below)}")
+    licence = (upstream / "LICENSE").read_bytes()
+    # Nothing is touched before all of the input is known to be good.
+    shutil.rmtree(assets, ignore_errors=True)
+    assets.mkdir(parents=True)
+    for name, svg in svgs.items():
+        (assets / f"{name}.svg").write_text(svg, "utf-8", newline="\n")
     (out / "src/icons").mkdir(exist_ok=True)
     (out / "src/icons/table.rs").write_text(text, "utf-8", newline="\n")
-    shutil.copyfile(upstream / "LICENSE", assets / "LICENSE")
+    (assets / "LICENSE").write_bytes(licence)
     (assets / "README.md").write_text(
         "File icons of [Material Icon Theme]"
         "(https://github.com/material-extensions/vscode-material-icon-theme), tag "
