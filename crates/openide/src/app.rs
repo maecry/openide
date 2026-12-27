@@ -1788,7 +1788,10 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
 /// they are looked at when the user comes back.
 pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
     if focused {
-        s.reload_clean_docs();
+        // A job may be in the middle of a file. It has them read again as it ends.
+        if !s.rewriting() {
+            s.reload_clean_docs();
+        }
         // It may not see all of `.git` either.
         s.refresh_scm();
     } else {

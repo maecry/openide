@@ -1470,6 +1470,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_not_read_again_while_a_job_writes_it() {
+        let Some(mut f) = fixture() else { return };
+        f.ide.open_file(&f.dir.path().join("a.txt"));
+        f.write("a.txt", "half");
+        let read = |f: &mut Fix| {
+            crate::app::on_focus(&mut f.ide, true, &mut rune::Tx::default());
+            f.ide.docs[0].text.text.clone()
+        };
+        f.ide.scm.began = Some(Instant::now());
+        assert_eq!(read(&mut f), "one\ntwo\n");
+        f.ide.scm.began = None;
+        assert_eq!(read(&mut f), "half");
+    }
+
+    #[test]
     fn a_covered_document_is_neither_told_to_the_agent_nor_described() {
         let Some(mut f) = fixture() else { return };
         f.write("a.txt", "changed\n");

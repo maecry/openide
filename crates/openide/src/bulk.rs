@@ -996,7 +996,7 @@ impl Ide {
     }
 
     /// Whether a job writes files that were there before, so that a save meanwhile could be lost.
-    fn rewriting(&self) -> bool {
+    pub(crate) fn rewriting(&self) -> bool {
         self.bulk.running() || self.scm.writing()
     }
 
