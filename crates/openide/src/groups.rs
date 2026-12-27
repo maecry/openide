@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use rune_kit::shell::TabDragState;
 
-use crate::app::Ide;
+use crate::app::{Effect, Ide, Overlay};
 use crate::doc::Doc;
+use crate::editor;
 
 pub struct Groups {
     /// 0 or 1. If the keyboard is in an editor, it is in the one of this group.
@@ -37,6 +38,7 @@ impl Groups {
 pub fn key(group: usize, key: &'static str) -> &'static str {
     match (group, key) {
         (0, _) => key,
+        (_, "editor/group") => "editor2/group",
         (_, "editor/code") => "editor2/code",
         (_, "editor/body") => "editor2/body",
         (_, "editor/top") => "editor2/top",
@@ -45,6 +47,35 @@ pub fn key(group: usize, key: &'static str) -> &'static str {
         (_, "tabs") => "tabs2",
         (_, "tabs-scroll") => "tabs2-scroll",
         _ => key,
+    }
+}
+
+/// Where a tab lands that was pulled out of its strip and let go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Landing {
+    /// In the other group, as its tab number `at` or its last.
+    Group { group: usize, at: Option<usize> },
+    /// In a second group, which there is not yet.
+    Split,
+    /// Where it was.
+    Back,
+}
+
+/// Whether a point is in a rectangle: x, y, width, height.
+pub fn within([x, y]: [f32; 2], [left, top, w, h]: [f32; 4]) -> bool {
+    (left..left + w).contains(&x) && (top..top + h).contains(&y)
+}
+
+/// `panes` are the groups there are, one or two, in window points. `from` is the group of the tab,
+/// and `slot` its place in the strip of the other if it is over that.
+pub fn landing(point: [f32; 2], panes: &[[f32; 4]], from: usize, slot: Option<usize>) -> Landing {
+    match panes {
+        [one] if within(point, *one) && point[0] >= one[0] + one[2] / 2.0 => Landing::Split,
+        [_, _] if within(point, panes[1 - from]) => Landing::Group {
+            group: 1 - from,
+            at: slot,
+        },
+        _ => Landing::Back,
     }
 }
 
@@ -96,6 +127,8 @@ impl Ide {
         self.groups.split = true;
         // The editor that shows it comes up anew, as does that of the next tab.
         self.unfocus_docs();
+        let was = editor::scroll_key(self, &self.docs[i]);
+        self.effects.push(Effect::KeepScroll(was));
         let doc = self.take_doc(i);
         let at = self.place_in(group, at.unwrap_or(usize::MAX));
         self.active = self.active.map(|a| a + usize::from(a >= at));
@@ -109,6 +142,29 @@ impl Ide {
         self.show_tab(at);
         self.close_if_empty(from);
         self.brought_up(at);
+    }
+
+    /// The user has let go of tab `i`, which was out of its strip.
+    pub fn drop_tab(&mut self, i: usize, to: Landing) {
+        // What came up meanwhile may be about the document or its place.
+        if self.scm.shown.is_some() || !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        match to {
+            Landing::Group { group, at } => self.move_to_group(i, group, at),
+            // The only tab would leave an empty group behind.
+            Landing::Split if self.docs.len() > 1 => self.move_to_group(i, 1, None),
+            Landing::Split | Landing::Back => {}
+        }
+    }
+
+    /// Closes the gap in a strip once the tab of the other that was over it is let go, also by Escape.
+    pub fn close_gaps(&mut self) {
+        for group in [0, 1] {
+            if !self.groups.drags[1 - group].torn_out() {
+                self.groups.drags[group].set_incoming(None);
+            }
+        }
     }
 
     /// Moves the tab in front to a group, if it is not there.
@@ -186,13 +242,15 @@ impl Ide {
         self.groups.split = false;
         self.groups.focused = 0;
         self.groups.other_front = None;
+        // A strip that is gone does not hear how its drag ends.
+        self.groups.drags = [TabDragState::new(), TabDragState::new()];
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{EDITOR, Effect, Overlay, name, run_command};
+    use crate::app::{EDITOR, name, run_command};
     use crate::commands::Place;
     use crate::testing::{Fixture, click, live_window};
     use rune::{Key, KeyEvent, Mods, Runtime};
@@ -260,7 +318,7 @@ mod tests {
         f.ide.docs[0].text.focused = true; // as if it had been left behind
         f.run(SPLIT);
         assert_eq!(shown(&f.ide), "*a | [*b]");
-        assert_eq!(f.ide.effects, [Effect::Focus(EDITOR)]);
+        assert_eq!(f.ide.effects.last(), Some(&Effect::Focus(EDITOR)));
         // The editor of the other tab comes up, and must not take the keyboard.
         assert!(f.ide.docs.iter().all(|d| !d.text.focused));
         // There are two at most.
@@ -505,6 +563,215 @@ mod tests {
         assert_eq!(shown(&rt.state), "a *b");
         ctrl(&mut rt, '\\');
         assert_eq!(shown(&rt.state), "*a | [*b]");
+    }
+
+    #[test]
+    fn landing_cases() {
+        let two = [[0.0, 0.0, 400.0, 600.0], [400.0, 0.0, 400.0, 600.0]];
+        let group = |group, at| Landing::Group { group, at };
+        assert_eq!(landing([500.0, 300.0], &two, 0, None), group(1, None));
+        assert_eq!(landing([500.0, 300.0], &two, 0, Some(2)), group(1, Some(2)));
+        assert_eq!(landing([100.0, 300.0], &two, 0, None), Landing::Back);
+        assert_eq!(landing([900.0, 300.0], &two, 0, None), Landing::Back);
+        assert_eq!(landing([100.0, 300.0], &two, 1, None), group(0, None));
+        assert_eq!(landing([500.0, 300.0], &two, 1, None), Landing::Back);
+        let one = [[0.0, 0.0, 800.0, 600.0]];
+        assert_eq!(landing([700.0, 300.0], &one, 0, None), Landing::Split);
+        assert_eq!(landing([100.0, 300.0], &one, 0, None), Landing::Back);
+        assert_eq!(landing([700.0, 700.0], &one, 0, None), Landing::Back);
+        assert_eq!(landing([700.0, 300.0], &[], 0, None), Landing::Back);
+    }
+
+    #[test]
+    fn dropping_moves_and_keeps_unsaved_text() {
+        let mut f = two();
+        f.ide.docs[0].text.set_caret(0);
+        f.ide.docs[0].text.replace_text_recorded("new\ntext\n");
+        f.ide.docs[0].text.set_caret(2);
+        let to = Landing::Group {
+            group: 1,
+            at: Some(1),
+        };
+        f.ide.drop_tab(0, to);
+        assert_eq!(shown(&f.ide), "*b | [c *a d]");
+        let i = f.ide.active.unwrap();
+        let doc = &mut f.ide.docs[i];
+        assert!(doc.dirty() && doc.text.text == "new\ntext\n");
+        assert_eq!(doc.text.focus, 2);
+        doc.text.undo();
+        assert!(!doc.dirty() && doc.text.text == "text\n");
+        assert!(matches!(f.ide.overlay, Overlay::None) && f.ide.notice.is_none());
+        assert_eq!(f.names().len(), 4);
+
+        // One that goes back stays as it is, a preview too.
+        f.ide.docs[1].preview = true;
+        let was = shown(&f.ide);
+        f.ide.drop_tab(1, Landing::Back);
+        assert_eq!(shown(&f.ide), was);
+        // So does one that is dropped after something came over the editors.
+        let to = Landing::Group { group: 0, at: None };
+        f.ide.overlay = Overlay::Menu("menu/file");
+        f.ide.drop_tab(1, to);
+        assert_eq!(shown(&f.ide), was);
+    }
+
+    #[test]
+    fn dropping_the_last_tab_closes_the_group() {
+        let mut f = two();
+        f.ide.drop_tab(1, Landing::Group { group: 1, at: None });
+        f.ide.drop_tab(
+            0,
+            Landing::Group {
+                group: 1,
+                at: Some(0),
+            },
+        );
+        assert_eq!(shown(&f.ide), "*a c d b");
+        // With one group a tab goes into a second.
+        f.ide.drop_tab(1, Landing::Split);
+        assert_eq!(shown(&f.ide), "*a d b | [*c]");
+        // The only tab stays.
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.docs[0].preview = true;
+        f.ide.drop_tab(0, Landing::Split);
+        assert_eq!(shown(&f.ide), "*a?");
+    }
+
+    /// Pulls a tab out of its strip and takes it to a point, without letting go.
+    fn pull(rt: &mut Runtime<Ide>, tab: &str, to: (f32, f32)) {
+        let (x, y) = rt.find(tab).unwrap();
+        rt.pointer_down(x, y);
+        for (x, y) in [(x, y + 60.0), to] {
+            rt.pointer_move(x, y);
+            rt.frame(0.05);
+        }
+        rt.frame(0.2);
+    }
+
+    fn drop_at(rt: &mut Runtime<Ide>, tab: &str, to: (f32, f32)) {
+        pull(rt, tab, to);
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.05);
+        rt.frame(0.4);
+    }
+
+    #[test]
+    fn a_tab_is_dragged_across() {
+        let mut rt = live_window(two().ide);
+        let c = rt.find("t-c.txt").unwrap();
+        // Its place in the other strip shows while it is over that, and no more once Escape ends it.
+        pull(&mut rt, "t-a.txt", (c.0 - 20.0, c.1));
+        assert_eq!(rt.state.groups.drags[1].incoming_slot(), Some(0));
+        press(&mut rt, Key::Escape, Mods::NONE);
+        assert_eq!(rt.state.groups.drags[1].incoming_slot(), None);
+        rt.pointer_up(c.0, c.1);
+        rt.frame(0.4);
+        assert_eq!(shown(&rt.state), "[*a b] | c *d");
+
+        drop_at(&mut rt, "t-a.txt", (c.0 - 20.0, c.1));
+        assert_eq!(shown(&rt.state), "*b | [*a c d]");
+        assert_eq!(rt.state.groups.drags[1].incoming_slot(), None);
+        assert!(in_group(&mut rt, 1));
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt).concat(), "x");
+
+        // Onto its own editor it goes back.
+        let body = rt.find("editor2/body").unwrap();
+        drop_at(&mut rt, "t-c.txt", body);
+        assert_eq!(shown(&rt.state), "*b | [a *c d]");
+        // The last tab of the left group, which closes. The keyboard was elsewhere and stays there.
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.3);
+        drop_at(&mut rt, "t-b.txt", body);
+        assert_eq!(shown(&rt.state), "a c d *b");
+        assert_eq!(crate::testing::place(&mut rt), Place::Elsewhere);
+
+        // With one group: the right half.
+        let (x, y) = rt.find("editor/body").unwrap();
+        drop_at(&mut rt, "t-b.txt", (x - 40.0, y));
+        assert_eq!(shown(&rt.state), "a c d *b");
+        drop_at(&mut rt, "t-b.txt", (x + 40.0, y));
+        assert_eq!(shown(&rt.state), "a c *d | [*b]");
+    }
+
+    #[test]
+    fn an_empty_group_takes_a_tab() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        f.run(SPLIT);
+        f.run(FIRST);
+        f.open("b.txt");
+        assert_eq!(shown(&f.ide), "[a *b] | ");
+        let mut rt = live_window(f.ide);
+        let to = rt.find("editor/empty").unwrap();
+        drop_at(&mut rt, "t-a.txt", to);
+        assert_eq!(shown(&rt.state), "*b | [*a]");
+    }
+
+    #[test]
+    fn what_happens_during_a_drag_is_seen_at_the_drop() {
+        // Source Control shows a change over both groups.
+        let mut rt = live_window(two().ide);
+        let to = rt.find("editor2/body").unwrap();
+        pull(&mut rt, "t-a.txt", to);
+        rt.update(|s, _| {
+            s.scm.shown = Some(crate::scm::Shown {
+                path: "a.txt".into(),
+                staged: false,
+                note: None,
+            });
+        });
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.4);
+        rt.update(|s, _| s.scm.shown = None);
+        assert_eq!(shown(&rt.state), "[*a b] | c *d");
+
+        // The other group closes, and what was in front of it is one of this group's tabs.
+        let to = (to.0 - 20.0, to.1);
+        pull(&mut rt, "t-a.txt", to);
+        rt.update(|s, _| s.close_tabs(|d| d.group == 1));
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.4);
+        assert_eq!(shown(&rt.state), "*a b");
+
+        // The first group closes, with the drag: nothing of it is left.
+        let mut rt = live_window(two().ide);
+        pull(&mut rt, "t-a.txt", to);
+        rt.update(|s, _| s.close_tabs(|d| d.group == 0));
+        assert!(rt.state.groups.drags.iter().all(|d| !d.torn_out()));
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.4);
+        assert_eq!(shown(&rt.state), "c *d");
+    }
+
+    #[test]
+    fn a_moved_tab_shows_the_same_lines() {
+        let mut f = two();
+        f.ide.docs[1].text = rune::TextEdit::new("line\n".repeat(400));
+        f.ide.docs[1].text.set_caret(0);
+        let mut rt = live_window(f.ide);
+        let (x, y) = rt.find("editor/body").unwrap();
+        for _ in 0..5 {
+            rt.wheel(x, y, -200.0);
+            rt.frame(0.3);
+        }
+        let scrolled = |rt: &Runtime<Ide>, i: usize| {
+            let key = editor::scroll_key(&rt.state, &rt.state.docs[i]);
+            rt.scroll_offset_f64(&key).unwrap().1
+        };
+        let was = scrolled(&rt, 1);
+        assert!(was > 500.0);
+        let to = rt.find("editor2/body").unwrap();
+        drop_at(&mut rt, "t-b.txt", to);
+        for id in rt.core_mut().take_after_presented() {
+            let shown = rune::PresentedOutcome::Presented(None);
+            rt.core_mut().answer_after_presented(id, shown);
+        }
+        rt.frame(0.4);
+        assert!(in_group(&mut rt, 1));
+        let i = rt.state.active.unwrap();
+        assert_eq!(scrolled(&rt, i), was);
     }
 
     const CTRL: Mods = Mods {

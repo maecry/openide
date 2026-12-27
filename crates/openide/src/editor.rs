@@ -8,12 +8,13 @@ use rune::{
 };
 use rune_kit::shell::{
     SplitPane, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
+    TabTearMove, TabTearOut, TearOutSpec,
 };
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Ide, name, run_command};
+use crate::app::{EDITOR, Effect, Ide, name, run_command};
 use crate::commands::{KEEP, SPLIT};
 use crate::doc::Doc;
 use crate::icons::for_file;
@@ -36,7 +37,13 @@ pub fn doc_key(s: &Ide, doc: &Doc) -> String {
     format!("{key}/{}", s.tab_id(&doc.path))
 }
 
-pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit) -> El {
+/// What scrolls a document's editor up and down. The end of it is Rune's.
+pub fn scroll_key(s: &Ide, doc: &Doc) -> String {
+    let code = groups::key(doc.group, EDITOR);
+    format!("{}/{code}/scroll-scroll-area/scroll", doc_key(s, doc))
+}
+
+pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut bars = Vec::new();
     if let Some(notice) = &s.notice {
         let id = "notifications.clearAll";
@@ -75,9 +82,9 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit) -> El {
         0 => (marks, Vec::new()),
         _ => (Vec::new(), marks),
     };
-    let first = group(s, cx, 0, within, first, k);
+    let first = group(s, cx, 0, within, first, k, layer);
     let second = match split {
-        true => group(s, cx, 1, Vec::new(), second, k),
+        true => group(s, cx, 1, Vec::new(), second, k, layer),
         false => el(),
     };
     // There also with one group, or its editor would lose its place as the second comes.
@@ -137,14 +144,14 @@ fn group(
     bars: Vec<El>,
     mut marks: Vec<TextHighlight>,
     k: &Kit,
+    layer: &mut Vec<El>,
 ) -> El {
     let key = |key| groups::key(n, key);
     let front = s.front_of(n);
     let focused = s.groups.focused == n;
     let mut parts = Vec::new();
     if s.in_group(n).next().is_some() {
-        let width = cx.layout_size(key("tabs")).map(|z| z[0]);
-        parts.push(tabs(s, n, front, width, k));
+        parts.push(tabs(s, cx, n, front, k, layer));
     }
     if let Some(doc) = front {
         parts.push(breadcrumbs(s, doc, k));
@@ -269,7 +276,28 @@ fn group(
             .min_h(0.0)
             .child(body),
     );
-    col().w_full().h_full().min_w(0.0).clip_x().children(parts)
+    col()
+        .key(key("editor/group"))
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .clip_x()
+        .children(parts)
+}
+
+/// A tab is let go outside its strip. `panes` are the groups as they were drawn last.
+fn drop_tab(s: &mut Ide, panes: &[[f32; 4]], out: TabTearOut, tx: &mut Tx) {
+    let (Some(i), Some(point)) = (s.tab_index(&out.id), out.window_point) else {
+        return;
+    };
+    let group = s.docs[i].group;
+    let slot = s.groups.drags[1 - group].incoming_slot();
+    let typing = [0, 1].map(|g| tx.focus_within(groups::key(g, EDITOR))) != [false; 2];
+    s.drop_tab(i, groups::landing(point, panes, group, slot));
+    if !typing {
+        (s.effects).retain(|e| !matches!(e, Effect::Focus(EDITOR) | Effect::Blur));
+    }
+    s.run_effects(tx);
 }
 
 /// The least width of a group, if there is room for two.
@@ -306,7 +334,25 @@ fn slanted(mut part: El, len: usize) -> El {
     }
 }
 
-fn tabs(s: &Ide, group: usize, active: Option<&Doc>, width: Option<f32>, k: &Kit) -> El {
+fn tabs(
+    s: &Ide,
+    cx: &Cx<Ide>,
+    group: usize,
+    active: Option<&Doc>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    // Where a tab can be dropped. Splitting is for the text only: a tab let go beside the others of
+    // its strip is not meant for a second group.
+    let panes: Option<Vec<_>> = match s.groups.split {
+        true => (0..2)
+            .map(|g| cx.window_layout(groups::key(g, "editor/group")))
+            .collect(),
+        false => cx.window_layout("editor/body").map(|pane| vec![pane]),
+    };
+    let panes = panes.unwrap_or_default();
+    let other_strip = cx.window_layout(groups::key(1 - group, "tabs"));
+    let width = cx.layout_size(groups::key(group, "tabs")).map(|z| z[0]);
     let focused = s.groups.focused == group;
     let active = active.map(|d| s.tab_id(&d.path));
     // `TabStrip` lays this over the active tab.
@@ -327,7 +373,13 @@ fn tabs(s: &Ide, group: usize, active: Option<&Doc>, width: Option<f32>, k: &Kit
         let (front, unsaved) = (active.as_ref() == Some(&id), d.dirty());
         let (preview, len) = (d.is_preview(), name.len());
         let tab = tab.decorate(move |tab, _| {
-            let tab = if preview { slanted(tab, len) } else { tab };
+            let mut tab = if preview { slanted(tab, len) } else { tab };
+            for part in &mut tab.children {
+                // Dragging a tab leaves the keyboard where it is.
+                if part.key_ref() == Some("pill") {
+                    *part = std::mem::replace(part, el()).preserve_focus_on_press(true);
+                }
+            }
             match front {
                 true => active_tab(tab, unsaved, focused, k),
                 false => tab,
@@ -379,7 +431,18 @@ fn tabs(s: &Ide, group: usize, active: Option<&Doc>, width: Option<f32>, k: &Kit
             enter(s, group);
             s.move_tab(r.from, r.to);
         })
-        .build(&look)
+        .tear_out(Some(TearOutSpec {
+            detach_distance: 36.0,
+            reattach_distance: 24.0,
+            lone: true,
+        }))
+        .on_tear_move(move |s: &mut Ide, tab: TabTearMove, _| {
+            let over = |strip: &[f32; 4]| tab.torn && groups::within(tab.window_point, *strip);
+            let point = other_strip.filter(over).map(|_| tab.window_point);
+            s.groups.drags[1 - group].set_incoming(point);
+        })
+        .on_tear_out(move |s: &mut Ide, tab, tx| drop_tab(s, &panes, tab, tx))
+        .build_layered(&look, layer)
         // Closing a tab with its button leaves the keyboard in the file tree.
         .preserve_focus_on_press(true);
     let split = (!s.groups.split).then(|| {

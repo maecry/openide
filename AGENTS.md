@@ -145,6 +145,10 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - The `SplitPane` `editor/split` is there also with one group, or the first editor would lose its scroll position. An editor that comes up with `TextEdit::focused` takes the keyboard: `unfocus_docs()` before a
   move, as the tab behind the one that moves comes up.
 
+- A tab leaves its strip after 36 points across it (`TabStrip::tear_out`), and only then `groups::landing` decides at the drop, over the `editor/group` of each. The drag carries the tab's id: look up its index and group
+  at the drop, a group may have closed. `close_gaps` (`timers`) takes away the gap in the other strip, as Escape calls neither `on_tear_move` nor `on_tear_out`. The `pill` of a tab keeps the keyboard where it is on a press.
+- A tab in another group gets another editor, at the top: `Effect::KeepScroll(editor::scroll_key(..))`, before it moves, keeps the lines that show (up and down only).
+
 ## Menu bar and window parts
 - A menu row is a command's id in `menu_bar::MENUS`, nothing else: title and key come from `Commands`. Only a command with a title, that works in `Place::Elsewhere` or `Place::Editor`. What
   it needs (a document, a folder) goes into `menu_bar::enabled`. Keys: a menu is `menu/file`, its row `menu/<command id>`.

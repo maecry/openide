@@ -1,9 +1,11 @@
 //! The app's state, the window around the panes, and how commands reach both.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -251,6 +253,9 @@ pub enum Effect {
     ShowCaret,
     /// Scroll the editor to the first line of the change that follow mode shows.
     ShowFollowed,
+    /// Scroll the editor in front to where the one with this `editor::scroll_key` is, whose place it
+    /// takes.
+    KeepScroll(String),
     /// Scroll the agent panel to the newest message.
     ShowChatEnd,
     /// Scroll the notice to its end.
@@ -1454,6 +1459,28 @@ impl Ide {
                     self.front_key(),
                     self.editor_key(follow::FIRST_LINE),
                 ),
+                Effect::KeepScroll(was) => {
+                    // Both are read before the old editor goes.
+                    let top = Rc::new(Cell::new(0.0));
+                    let seen = top.clone();
+                    let text = format!("{was}/body");
+                    tx.read_layout(was, move |_: &mut Ide, pane, _| {
+                        seen.set(pane.map_or(0.0, |r| r[1]));
+                    });
+                    tx.read_layout(text, move |_: &mut Ide, text, tx| {
+                        let Some([_, y, ..]) = text else { return };
+                        // After the focus, which scrolls to the caret.
+                        tx.after_presented(move |s: &mut Ide, _, tx| {
+                            if let Some(doc) = s.active_doc() {
+                                tx.scroll_to_instant(
+                                    editor::scroll_key(s, doc),
+                                    0.0,
+                                    top.get() - y,
+                                );
+                            }
+                        });
+                    });
+                }
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
                 Effect::ShowNoticeEnd => tx.scroll_to_bottom("editor/notice-text"),
                 Effect::Copy(text) => tx.copy(text),
@@ -1590,6 +1617,7 @@ pub fn poll(ide: &mut Ide) -> bool {
 pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let now = Instant::now();
     s.note_back(tx);
+    s.close_gaps();
     let moved = s.check_chord(tx);
     let front = s.active_doc().map(|d| d.path.clone());
     let front = (s.groups.focused, front);
@@ -1749,7 +1777,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let k = rune_theme_opencode::kit(dark);
     crate::icons::set_look(s.cfg.icon_theme.is_on().then_some(dark));
     let mut layer = Vec::new();
-    let editor = editor::view(s, cx, k);
+    let editor = editor::view(s, cx, k, &mut layer);
     // There also while the panel is closed: the editor would lose its place if it moved in the tree.
     let main = SplitPane::vertical(
         if s.panel_open { s.panel_split } else { 1.0 },
