@@ -260,7 +260,7 @@ impl Ide {
             Then::Stay => {}
             Then::CloseTab => self.remove_tab(i),
             Then::All { close } => self.save_all(close),
-            Then::Quit => self.save_all_and_quit(),
+            Then::Quit => self.go_on_quitting(),
         }
         // Not where the next question follows.
         if matches!(then, Then::Stay | Then::CloseTab) {
@@ -1216,6 +1216,18 @@ mod tests {
         assert!(!f.ide.docs[0].dirty() && !effects(&mut f).contains(&Effect::CloseWindow));
         f.ide.save_all_and_quit();
         assert!(effects(&mut f).contains(&Effect::CloseWindow));
+    }
+
+    #[test]
+    fn it_stays_also_if_a_dialog_came_between() {
+        let (mut f, _) = auto(AutoSave::Off, &["a.txt"]);
+        f.ide.docs[0].kept.push("left".to_owned());
+        let doc = untitled(&mut f);
+        f.run("openide.quit.saveAll");
+        assert_eq!(effects(&mut f), [asked("Untitled-1", Then::Quit)]);
+        f.ide.save_as(&doc, &f.path("n.txt"), Then::Quit);
+        assert!(f.ide.docs.iter().all(|d| !d.dirty()) && f.ide.kept == ["left"]);
+        assert!(!effects(&mut f).contains(&Effect::CloseWindow));
     }
 
     fn effects(f: &mut Fixture) -> Vec<Effect> {

@@ -109,6 +109,8 @@ pub struct Ide {
     /// Files that a save or a Replace All left beside the real ones. The app hides them, so this
     /// stays until the user takes it away.
     pub kept: Vec<String>,
+    /// How many there were as the window was to save all and close.
+    kept_before: usize,
     /// The last notice about files that could not be saved, and which those are.
     not_saved: Option<(String, Vec<PathBuf>)>,
     pub overlay: Overlay,
@@ -301,6 +303,7 @@ impl Ide {
             notice: cfg_error.clone(),
             key_problems: None,
             kept: Vec::new(),
+            kept_before: 0,
             not_saved: None,
             cfg_error,
             overlay: Overlay::None,
@@ -1334,7 +1337,12 @@ impl Ide {
     }
 
     pub fn save_all_and_quit(&mut self) {
-        let kept = self.kept.len();
+        self.kept_before = self.kept.len();
+        self.go_on_quitting();
+    }
+
+    /// The same after a question about one of the documents.
+    pub fn go_on_quitting(&mut self) {
         for i in 0..self.docs.len() {
             if self.docs[i].dirty() {
                 self.bring_to_front(i);
@@ -1346,7 +1354,7 @@ impl Ide {
             }
         }
         // Nobody would read of a file that stayed.
-        if self.kept.len() == kept {
+        if self.kept.len() == self.kept_before {
             self.effects.push(Effect::CloseWindow);
         }
     }
