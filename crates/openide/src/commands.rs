@@ -15,6 +15,9 @@ use crate::{lines, problems};
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
+const FIRST_GROUP: &str = "workbench.action.focusFirstEditorGroup";
+const SECOND_GROUP: &str = "workbench.action.focusSecondEditorGroup";
+pub const SPLIT: &str = "workbench.action.splitEditor";
 const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
 const SUGGEST: &str = "editor.action.triggerSuggest";
@@ -54,6 +57,8 @@ pub fn applies(id: &str, place: Place) -> bool {
         // VS Code's `terminal.integrated.commandsToSkipShell`, as far as there are such commands.
         TOGGLE_TERMINAL
         | FOCUS_EDITOR
+        | FIRST_GROUP
+        | SECOND_GROUP
         | "workbench.action.showCommands"
         | "workbench.action.quickOpen"
         | "workbench.action.terminal.new"
@@ -263,12 +268,15 @@ impl Commands {
             Ide::close_folder,
         );
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
-            if let Some(i) = s.take_target_or_active() {
-                s.close_tab(i);
-                // Elsewhere the next Delete is for a file, not for text.
-                if matches!(s.overlay, Overlay::None) && s.keyboard == EDITOR {
-                    s.effects.push(Effect::Focus(EDITOR));
-                }
+            match s.take_target_or_active() {
+                Some(i) => s.close_tab(i),
+                // An empty group goes with the key that closes its tabs.
+                None if s.groups.split => s.close_if_empty(s.groups.focused),
+                None => return,
+            }
+            // Elsewhere the next Delete is for a file, not for text.
+            if matches!(s.overlay, Overlay::None) && s.keyboard == EDITOR {
+                s.effects.push(Effect::Focus(EDITOR));
             }
         });
         add(
@@ -305,52 +313,55 @@ impl Commands {
         add(
             "workbench.action.openEditorAtIndex1",
             "Open Editor 1",
-            |s| s.go_to_tab(0),
+            |s| s.go_to_nth_tab(0),
         );
         add(
             "workbench.action.openEditorAtIndex2",
             "Open Editor 2",
-            |s| s.go_to_tab(1),
+            |s| s.go_to_nth_tab(1),
         );
         add(
             "workbench.action.openEditorAtIndex3",
             "Open Editor 3",
-            |s| s.go_to_tab(2),
+            |s| s.go_to_nth_tab(2),
         );
         add(
             "workbench.action.openEditorAtIndex4",
             "Open Editor 4",
-            |s| s.go_to_tab(3),
+            |s| s.go_to_nth_tab(3),
         );
         add(
             "workbench.action.openEditorAtIndex5",
             "Open Editor 5",
-            |s| s.go_to_tab(4),
+            |s| s.go_to_nth_tab(4),
         );
         add(
             "workbench.action.openEditorAtIndex6",
             "Open Editor 6",
-            |s| s.go_to_tab(5),
+            |s| s.go_to_nth_tab(5),
         );
         add(
             "workbench.action.openEditorAtIndex7",
             "Open Editor 7",
-            |s| s.go_to_tab(6),
+            |s| s.go_to_nth_tab(6),
         );
         add(
             "workbench.action.openEditorAtIndex8",
             "Open Editor 8",
-            |s| s.go_to_tab(7),
+            |s| s.go_to_nth_tab(7),
         );
         add(
             "workbench.action.openEditorAtIndex9",
             "Open Editor 9",
-            |s| s.go_to_tab(8),
+            |s| s.go_to_nth_tab(8),
         );
         add(
             "workbench.action.lastEditorInGroup",
             "Open Last Editor",
-            |s| s.go_to_tab(s.docs.len().saturating_sub(1)),
+            |s| {
+                let last = s.in_group(s.groups.focused).last();
+                s.go_to_tab(last.unwrap_or(s.docs.len()));
+            },
         );
         add(
             "workbench.action.closeWindow",
@@ -725,6 +736,36 @@ impl Commands {
         add(COPY, "", Ide::copy_terminal_selection);
         add(PASTE, "", Ide::paste_into_terminal);
         add(FOCUS_EDITOR, "Focus Editor", Ide::focus_editor);
+        add(SPLIT, "Split Editor", Ide::split_editor);
+        add(FIRST_GROUP, "Focus First Editor Group", |s| {
+            s.go_to_group(0)
+        });
+        add(SECOND_GROUP, "Focus Second Editor Group", |s| {
+            match s.groups.split {
+                true => s.go_to_group(1),
+                false => s.split_editor(),
+            }
+        });
+        add(
+            "workbench.action.focusLeftGroup",
+            "Focus Left Editor Group",
+            |s| s.go_to_group(0),
+        );
+        add(
+            "workbench.action.focusRightGroup",
+            "Focus Right Editor Group",
+            |s| s.go_to_group(1),
+        );
+        add(
+            "workbench.action.moveEditorToPreviousGroup",
+            "Move Editor into Previous Group",
+            |s| s.move_front(0),
+        );
+        add(
+            "workbench.action.moveEditorToNextGroup",
+            "Move Editor into Next Group",
+            |s| s.move_front(1),
+        );
 
         // VS Code's on Windows. The first key of a command is the one that shows.
         for (keys, id) in [
@@ -781,7 +822,13 @@ impl Commands {
             ("mod+shift+g", "workbench.view.scm"),
             ("mod+shift+m", problems::SHOW),
             ("mod+0", "workbench.action.focusSideBar"),
-            ("mod+1", FOCUS_EDITOR),
+            ("mod+1", FIRST_GROUP),
+            ("mod+2", SECOND_GROUP),
+            ("mod+\\", SPLIT),
+            ("mod+k mod+left", "workbench.action.focusLeftGroup"),
+            ("mod+k mod+right", "workbench.action.focusRightGroup"),
+            ("mod+alt+left", "workbench.action.moveEditorToPreviousGroup"),
+            ("mod+alt+right", "workbench.action.moveEditorToNextGroup"),
             ("mod+alt+i", "workbench.action.chat.open"),
             ("alt+z", "editor.action.toggleWordWrap"),
             ("mod+=", "editor.action.fontZoomIn"),
@@ -1125,7 +1172,13 @@ mod tests {
             ("alt+9", "workbench.action.openEditorAtIndex9"),
             ("alt+0", "workbench.action.lastEditorInGroup"),
             ("mod+0", "workbench.action.focusSideBar"),
-            ("mod+1", FOCUS_EDITOR),
+            ("mod+1", "workbench.action.focusFirstEditorGroup"),
+            ("mod+2", "workbench.action.focusSecondEditorGroup"),
+            ("mod+\\", "workbench.action.splitEditor"),
+            ("mod+k mod+left", "workbench.action.focusLeftGroup"),
+            ("mod+k mod+right", "workbench.action.focusRightGroup"),
+            ("mod+alt+left", "workbench.action.moveEditorToPreviousGroup"),
+            ("mod+alt+right", "workbench.action.moveEditorToNextGroup"),
             ("mod+f", "actions.find"),
             ("mod+h", "editor.action.startFindReplaceAction"),
             ("f3", "editor.action.nextMatchFindAction"),
@@ -1207,11 +1260,7 @@ mod tests {
             "alt+f12",
             "ctrl+.",
             "ctrl+k ctrl+f",
-            "ctrl+\\",
-            "ctrl+2",
             "ctrl+3",
-            "ctrl+k ctrl+left",
-            "ctrl+k ctrl+right",
             "f5",
             "f9",
             "alt+right",
@@ -1416,6 +1465,8 @@ mod tests {
             let few = [
                 TOGGLE_TERMINAL,
                 FOCUS_EDITOR,
+                FIRST_GROUP,
+                SECOND_GROUP,
                 "workbench.action.showCommands",
                 "workbench.action.quickOpen",
                 "workbench.action.terminal.new",

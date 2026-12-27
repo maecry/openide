@@ -1149,17 +1149,23 @@ impl Ide {
 
     /// Brings the file to the front under its diff. The keyboard stays where it is.
     fn show_change(&mut self, diff: PreparedDiff, change: &Change, now: Instant) {
+        let group = self.groups.focused;
         let front = self.active_doc().map(|d| d.path.clone());
         let i = match self.docs.iter().position(|d| d.path == change.path) {
             // The text in it is the user's.
             Some(i) if self.docs[i].dirty() => return,
+            // Nor does the focus go to the other group for it. The list has it.
+            Some(i) if self.docs[i].group != group => return,
             Some(i) => i,
             None => {
                 let Ok(Opened::Doc(doc)) = Doc::open(&change.path) else {
                     return;
                 };
+                let doc = Doc { group, ..doc };
                 let preview = self.following.preview.replace(change.path.clone());
-                let old = |d: &Doc| Some(&d.path) == preview.as_ref() && !d.dirty();
+                // One in the other group stays there, as a tab like others.
+                let old =
+                    |d: &Doc| Some(&d.path) == preview.as_ref() && !d.dirty() && d.group == group;
                 if let Some(i) = self.docs.iter().position(old) {
                     self.docs[i] = doc;
                     i
@@ -1174,7 +1180,7 @@ impl Ide {
             self.agent.include_selection = None;
         }
         self.unfocus_docs();
-        self.active = Some(i);
+        self.bring_to_front(i);
         self.following.shown += 1;
         self.following.diff.adopt_prepared(diff);
         self.following.diff.set_wrap(self.cfg.editor.word_wrap);
@@ -2755,6 +2761,62 @@ mod tests {
         git(&["commit", "-m", "two"]);
         let head = git_head(&repo, &f.root.join("big"), None);
         assert_eq!(head.unwrap(), None);
+    }
+
+    /// `a.txt` and `b.txt` side by side, the second with the focus.
+    fn split() -> Fixture {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        for file in ["a.txt", "b.txt"] {
+            f.ide.open_file(&f.root.join(file));
+        }
+        f.ide.split_editor();
+        f.ide.effects.clear();
+        f
+    }
+
+    #[test]
+    fn follow_mode_stays_out_of_the_group_with_the_keyboard() {
+        let mut f = split();
+        f.write("c.txt", "c\n");
+        f.until(true, |s| s.follow.session().len() == 1);
+        for _ in 0..100 {
+            crate::app::poll(&mut f.ide);
+            f.ide.follow_step(Instant::now(), true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.tabs(), ["a.txt", "b.txt"]);
+        assert_eq!((f.ide.active, f.ide.groups.focused), (Some(1), 1));
+        assert_eq!(
+            f.ide.groups.other_front.as_ref(),
+            Some(&f.root.join("a.txt"))
+        );
+        // Once the keyboard is elsewhere it comes up in the group that has the focus.
+        f.until(false, showing("c.txt"));
+        assert_eq!(f.tabs(), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(f.ide.docs[2].group, 1);
+        assert_eq!((f.ide.active, f.ide.groups.focused), (Some(2), 1));
+        // Its tab stays where it is when the user goes to the other group.
+        f.ide.focus_group(0);
+        f.write("d.txt", "d\n");
+        f.until(false, showing("d.txt"));
+        assert_eq!(f.tabs(), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        assert_eq!(f.ide.docs[3].group, 0);
+    }
+
+    #[test]
+    fn a_change_in_the_other_group_is_only_listed() {
+        let mut f = split();
+        f.write("a.txt", "one\nTWO\n");
+        f.until(false, |s| s.follow.session().len() == 1);
+        f.sync(false);
+        assert_eq!(f.listed(), ["a.txt"]);
+        assert_eq!((f.ide.active, f.ide.groups.focused), (Some(1), 1));
+        assert_eq!(
+            f.ide.groups.other_front.as_ref(),
+            Some(&f.root.join("a.txt"))
+        );
+        // It is read again all the same.
+        assert_eq!(f.ide.docs[0].text.text, "one\nTWO\n");
     }
 
     #[test]

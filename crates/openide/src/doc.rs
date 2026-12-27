@@ -47,6 +47,8 @@ pub struct Doc {
     pub edited: Option<Instant>,
     /// Opened only to be looked at: see `is_preview`.
     pub preview: bool,
+    /// Which editor group it is in, 0 or 1.
+    pub group: usize,
     /// What the last saves left beside the file, for `Ide::kept`.
     pub kept: Vec<String>,
 }
@@ -63,6 +65,7 @@ impl Doc {
             disk_len: 0,
             edited: None,
             preview: false,
+            group: 0,
             kept: Vec::new(),
         }
     }
@@ -93,6 +96,7 @@ impl Doc {
             disk_len: meta.len(),
             edited: None,
             preview: false,
+            group: 0,
             kept: Vec::new(),
         }))
     }
@@ -194,6 +198,7 @@ impl Doc {
         self.replace_recorded(new.saved.clone(), self.text.focus);
         *self = Doc {
             preview,
+            group: self.group,
             text: std::mem::take(&mut self.text),
             ..new
         };

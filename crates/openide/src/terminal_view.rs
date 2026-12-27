@@ -763,6 +763,7 @@ mod tests {
         for keys in [
             "mod+`",
             "mod+1",
+            "mod+2",
             "mod+b",
             "mod+p",
             "mod+j",

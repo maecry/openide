@@ -2,18 +2,23 @@
 
 use std::time::Instant;
 
-use rune::{El, MultiCaretClick, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
+use rune::{
+    Cx, El, InputPress, MultiCaretClick, ScrollSpec, Span, TextHighlight, TextStyle, Tx, col, el,
+    icon, row, text,
+};
+use rune_kit::shell::{
+    SplitPane, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip,
+};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
-use crate::commands::KEEP;
+use crate::commands::{KEEP, SPLIT};
 use crate::doc::Doc;
 use crate::icons::for_file;
 use crate::lsp::{jump, typing};
-use crate::{find, follow, lines, problems, scm, scm_view, search_view};
+use crate::{find, follow, groups, lines, problems, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
 pub fn font(size: f32, k: &Kit) -> TextStyle {
@@ -27,11 +32,11 @@ pub fn font(size: f32, k: &Kit) -> TextStyle {
 /// The key of the element around a document's editor. By file, so that one file's scroll position is
 /// not used for another.
 pub fn doc_key(s: &Ide, doc: &Doc) -> String {
-    format!("editor/doc/{}", s.tab_id(&doc.path))
+    let key = groups::key(doc.group, "editor/doc");
+    format!("{key}/{}", s.tab_id(&doc.path))
 }
 
-/// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
-pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> El {
+pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit) -> El {
     let mut bars = Vec::new();
     if let Some(notice) = &s.notice {
         let id = "notifications.clearAll";
@@ -50,31 +55,114 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
         let id = "openide.keys.dismissProblems";
         bars.push(notice_bar(said, "editor/key-problems", id, k));
     }
-    let mut parts = Vec::new();
-    if !s.docs.is_empty() {
-        parts.push(tabs(s, &s.docs, s.active_doc(), strip_width, k));
+    let covered = s.scm.shown.is_some();
+    let mut above = Vec::new();
+    if !covered {
+        above.append(&mut bars);
     }
-    if let Some(doc) = s.active_doc() {
+    let width = cx.layout_size("editor/pane").map(|z| z[0]);
+    let (bar, marks) = find::view(s, width, k).unzip();
+    above.extend(bar);
+    let marks = marks.unwrap_or_default();
+    // Over both groups: in one of them they would move the text under a press that gives that group
+    // the focus.
+    let split = s.groups.split;
+    let (over, within) = match split {
+        true => (above, Vec::new()),
+        false => (Vec::new(), above),
+    };
+    let (first, second) = match s.groups.focused {
+        0 => (marks, Vec::new()),
+        _ => (Vec::new(), marks),
+    };
+    let first = group(s, cx, 0, within, first, k);
+    let second = match split {
+        true => group(s, cx, 1, Vec::new(), second, k),
+        false => el(),
+    };
+    // There also with one group, or its editor would lose its place as the second comes.
+    let groups = SplitPane::horizontal(if split { s.groups.ratio } else { 1.0 }, first, second)
+        .key("editor/split")
+        .handle_key("editor/split-handle")
+        .label("Resize the editor groups")
+        .disabled(!split)
+        .divider_width(if split { 1.0 } else { 0.0 })
+        // Without room for both of these each gets half.
+        .min_sizes(
+            if split { MIN_GROUP } else { 0.0 },
+            if split { MIN_GROUP } else { 0.0 },
+        )
+        .on_change(|s: &mut Ide, ratio| s.groups.ratio = ratio)
+        .build(k);
+    let groups = col()
+        .key("editor/groups")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(groups);
+    let mut parts = over;
+    parts.push(groups);
+    if covered {
+        // They stay, for their place, but nothing typed or pressed may reach them.
+        parts = (parts.into_iter())
+            .map(|part| part.inert().a11y_hidden())
+            .collect();
+    }
+    col()
+        .key("editor/pane")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        // The find bar needs more room than a narrow window has for it.
+        .clip_x()
+        // The find bar is in here too, so going there and back leaves nothing.
+        .on_focus_within_change(|s: &mut Ide, within, _: &mut Tx| s.left = !within)
+        .fill(k.c.bg_base)
+        .children(parts)
+        .children(scm_view::change_view(s, bars, k))
+}
+
+/// The user is in this group now, by the pointer.
+fn enter(s: &mut Ide, group: usize) {
+    if s.groups.focused != group {
+        s.go_to_group(group);
+    }
+}
+
+/// One editor group: its tabs, `bars`, and the document in front with these marks.
+fn group(
+    s: &Ide,
+    cx: &Cx<Ide>,
+    n: usize,
+    bars: Vec<El>,
+    mut marks: Vec<TextHighlight>,
+    k: &Kit,
+) -> El {
+    let key = |key| groups::key(n, key);
+    let front = s.front_of(n);
+    let focused = s.groups.focused == n;
+    let mut parts = Vec::new();
+    if s.in_group(n).next().is_some() {
+        let width = cx.layout_size(key("tabs")).map(|z| z[0]);
+        parts.push(tabs(s, n, front, width, k));
+    }
+    if let Some(doc) = front {
         parts.push(breadcrumbs(s, doc, k));
     }
-    let covered = s.scm.shown.is_some();
-    if !covered {
-        parts.append(&mut bars);
-    }
-    let mut marks = Vec::new();
-    if let Some((bar, found)) = find::view(s, strip_width, k) {
-        parts.push(bar);
-        marks = found;
-    }
-    let body = match s.active_doc() {
+    parts.extend(bars);
+    let height = cx.layout_size(key("editor/body")).map(|z| z[1]);
+    let body = match front {
         Some(doc) => {
             let (path, changed) = (doc.path.clone(), doc.path.clone());
             let e = &s.cfg.editor;
-            marks.extend(follow::first_line(s, doc, k));
-            marks.extend(jump::anchor(s, doc));
-            if s.reveal {
-                marks.push(search_view::reveal_mark(&doc.text));
-                marks.push(lines::caret_mark(&doc.text));
+            // Each of these keys is there once.
+            if focused {
+                marks.extend(follow::first_line(s, doc, k));
+                marks.extend(jump::anchor(s, doc));
+                if s.reveal {
+                    marks.push(search_view::reveal_mark(&doc.text));
+                    marks.push(lines::caret_mark(&doc.text));
+                }
             }
             col()
                 .key(doc_key(s, doc))
@@ -82,8 +170,8 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                 .h_full()
                 .child(
                     CodeEditor::new(&doc.text)
-                        .key("editor/code")
-                        .label("Editor")
+                        .key(key("editor/code"))
+                        .label(["Editor", "Second editor"][n])
                         .plain()
                         .language(doc.language())
                         .scroll_bar(true)
@@ -115,13 +203,27 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                         .on_key(typing::on_key)
                         // Ctrl is for the definition.
                         .multi_caret_click(MultiCaretClick::Alt)
-                        .on_input_press(jump::on_press)
-                        .on_hover_offset(jump::on_hover)
+                        .on_focus_change(move |s: &mut Ide, on, _: &mut Tx| {
+                            if on {
+                                enter(s, n);
+                            }
+                        })
+                        .on_input_press(move |s: &mut Ide, press: &InputPress, tx: &mut Tx| {
+                            // With Ctrl the press gives no focus.
+                            enter(s, n);
+                            jump::on_press(s, press, tx)
+                        })
+                        .on_hover_offset(move |s: &mut Ide, at, tx: &mut Tx| {
+                            // The card is for the group with the focus.
+                            if s.groups.focused == n {
+                                jump::on_hover(s, at, tx);
+                            }
+                        })
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))
         }
-        None if s.folder.is_none() => {
+        None if s.folder.is_none() && n == 0 => {
             let button = |id: &'static str, key: &str| {
                 Button::new(s.commands.title(id))
                     .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
@@ -142,55 +244,54 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                     "editor/open-file",
                 ))
         }
-        None => col().w_full().h_full().center().child(
-            text("Select a file to edit it")
-                .font(k.ty.ui)
-                .color(k.c.text_faint),
-        ),
+        None => {
+            let empty = col().w_full().h_full().center().child(
+                text("Select a file to edit it")
+                    .font(k.ty.ui)
+                    .color(k.c.text_faint),
+            );
+            match s.groups.split {
+                true => empty
+                    .key("editor/empty")
+                    .on_press(move |s: &mut Ide| s.go_to_group(n))
+                    .focusable(false),
+                false => empty,
+            }
+        }
     };
     // What the inline edit hangs from.
-    parts.push(el().key("editor/top").w_full().h(0.0));
+    parts.push(el().key(key("editor/top")).w_full().h(0.0));
     parts.push(
         col()
-            .key("editor/body")
+            .key(key("editor/body"))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .child(body),
     );
-    if covered {
-        // They stay, for their place, but nothing typed or pressed may reach them.
-        parts = (parts.into_iter())
-            .map(|part| part.inert().a11y_hidden())
-            .collect();
-    }
-    col()
-        .key("editor/pane")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        // The find bar needs more room than a narrow window has for it.
-        .clip_x()
-        // The find bar is in here too, so going there and back leaves nothing.
-        .on_focus_within_change(|s: &mut Ide, within, _: &mut Tx| s.left = !within)
-        .fill(k.c.bg_base)
-        .children(parts)
-        .children(scm_view::change_view(s, bars, k))
+    col().w_full().h_full().min_w(0.0).clip_x().children(parts)
 }
+
+/// The least width of a group, if there is room for two.
+const MIN_GROUP: f32 = 120.0;
 
 /// Height of a tab.
 const TAB: f32 = 35.0;
 
-/// The active tab goes on into the editor below it: its background, and a line at the top. Its close
-/// button always shows.
-fn active_tab(mut tab: El, unsaved: bool, k: &Kit) -> El {
+/// The active tab goes on into the editor below it: its background, and a line at the top if its
+/// group has the focus. Its close button always shows.
+fn active_tab(mut tab: El, unsaved: bool, focused: bool, k: &Kit) -> El {
     for part in &mut tab.children {
         // A dot has the place of the button until the pointer comes.
         if part.key_ref() == Some("close") && !unsaved {
             *part = std::mem::replace(part, el()).group_opacity(1.0, 1.0);
         }
     }
-    let line = el().key("tab-line").h(1.0).fill(k.c.text_accent);
+    let color = match focused {
+        true => k.c.text_accent,
+        false => k.c.border_muted,
+    };
+    let line = el().key("tab-line").h(1.0).fill(color);
     tab.child(line.pin(Some(0.0), Some(0.0), Some(0.0), None))
 }
 
@@ -205,12 +306,14 @@ fn slanted(mut part: El, len: usize) -> El {
     }
 }
 
-fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit) -> El {
+fn tabs(s: &Ide, group: usize, active: Option<&Doc>, width: Option<f32>, k: &Kit) -> El {
+    let focused = s.groups.focused == group;
     let active = active.map(|d| s.tab_id(&d.path));
     // `TabStrip` lays this over the active tab.
     let mut look = k.clone();
     look.c.pressed = k.c.bg_base;
-    let items = docs.iter().map(|d| {
+    let docs = s.in_group(group).map(|i| &s.docs[i]);
+    let items = docs.map(|d| {
         let id = s.tab_id(&d.path);
         let name = d
             .path
@@ -226,7 +329,7 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
         let tab = tab.decorate(move |tab, _| {
             let tab = if preview { slanted(tab, len) } else { tab };
             match front {
-                true => active_tab(tab, unsaved, k),
+                true => active_tab(tab, unsaved, focused, k),
                 false => tab,
             }
         });
@@ -242,7 +345,7 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
             tab
         }
     });
-    let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
+    let strip = TabStrip::new(groups::key(group, "tabs"), TabOrientation::Horizontal)
         .tabs(items)
         .active(active.as_deref())
         .viewport_width(width)
@@ -252,8 +355,10 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
         .row_height(TAB)
         .tab_radius(0.0)
         .gap(0.0)
-        .label("Open files")
-        .drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
+        .label(["Open files", "Open files of the second group"][group])
+        .drag_state(&s.groups.drags[group], move |s: &mut Ide| {
+            &mut s.groups.drags[group]
+        })
         .on_select(|s: &mut Ide, id, tx| {
             if let Some(i) = s.tab_index(id) {
                 s.go_to_tab(i);
@@ -270,11 +375,30 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
             s.target = s.tab_index(id).map(|i| s.docs[i].path.clone());
             run_command(s, "workbench.action.closeActiveEditor", tx);
         })
-        .on_reorder(|s: &mut Ide, r: TabReorder, _| s.move_tab(r.from, r.to))
+        .on_reorder(move |s: &mut Ide, r: TabReorder, _| {
+            enter(s, group);
+            s.move_tab(r.from, r.to);
+        })
         .build(&look)
         // Closing a tab with its button leaves the keyboard in the file tree.
         .preserve_focus_on_press(true);
-    row().w_full().h(TAB).fill(k.c.bg_deep).child(strip)
+    let split = (!s.groups.split).then(|| {
+        IconButton::new(&icons::SPLIT)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(s.commands.title(SPLIT))
+            .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, SPLIT, tx))
+            .build(k)
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
+            .key("editor/split-button")
+    });
+    row()
+        .w_full()
+        .h(TAB)
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(strip.grow(1.0).shrink().min_w(0.0))
+        .children(split)
 }
 
 /// Where the document is in the open folder. A file outside it and one without a file have a name
@@ -296,7 +420,7 @@ fn breadcrumbs(s: &Ide, doc: &Doc, k: &Kit) -> El {
         .color(k.c.icon_muted)
         .a11y_hidden();
     row()
-        .key("editor/breadcrumbs")
+        .key(groups::key(doc.group, "editor/breadcrumbs"))
         .w_full()
         .h(22.0)
         .px(12.0)

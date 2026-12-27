@@ -16,7 +16,7 @@ use rune::{
     Mods, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
 };
 use rune_kit::diff::{DiffState, DiffView};
-use rune_kit::shell::{PaneState, SplitPane, SplitView, TabDragState};
+use rune_kit::shell::{PaneState, SplitPane, SplitView};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
@@ -28,6 +28,7 @@ use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
+use crate::groups::{self, Groups};
 use crate::inline_edit::{self, InlineEdit};
 use crate::lsp::Lsp;
 use crate::lsp::client::Client;
@@ -90,7 +91,9 @@ pub struct Ide {
     pub folder: Option<PathBuf>,
     pub files: explorer::Files,
     pub docs: Vec<Doc>,
+    /// The document in front, of the editor group that has the focus if there are two.
     pub active: Option<usize>,
+    pub groups: Groups,
     /// The document a tab command or an open question is about, if not the active one.
     pub target: Option<PathBuf>,
     /// The question about a file that changed on disk came from `save_all`, with this `close`.
@@ -119,8 +122,8 @@ pub struct Ide {
     closed: Vec<PathBuf>,
     /// The documents and carets that jumps left, in bytes, for Go Back. The last one last.
     pub places_back: Vec<(PathBuf, Spot)>,
-    /// The tab that `timers` last brought into view.
-    tab_in_view: Option<PathBuf>,
+    /// The tab that `timers` last brought into view, and its group.
+    tab_in_view: (usize, Option<PathBuf>),
     /// What commands asked of the window, until `run_effects`.
     pub effects: Vec<Effect>,
     pub sidebar: PaneState,
@@ -129,7 +132,6 @@ pub struct Ide {
     /// Whether the explorer's section with the files is closed.
     pub files_closed: bool,
     pub right: PaneState,
-    pub tab_drag: TabDragState,
     /// Where the context menu of the side bar's view is open.
     pub menu: Option<PointerPress>,
     /// The find bar, while it is open.
@@ -285,6 +287,7 @@ impl Ide {
             files: explorer::Files::new(),
             docs: Vec::new(),
             active: None,
+            groups: Groups::new(),
             target: None,
             saving_all: None,
             notice: cfg_error.clone(),
@@ -299,14 +302,13 @@ impl Ide {
             sent: None,
             closed: Vec::new(),
             places_back: Vec::new(),
-            tab_in_view: None,
+            tab_in_view: (0, None),
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
             side: Side::default(),
             files_closed: false,
             back_at: None,
             right: PaneState::new(320.0).range(240.0, 560.0),
-            tab_drag: TabDragState::new(),
             menu: None,
             find: None,
             search: Search::default(),
@@ -683,21 +685,34 @@ impl Ide {
         }
         let problem = match Doc::open(&path) {
             Ok(Opened::Doc(doc)) => {
-                let mut at = self.docs.len();
+                let group = self.groups.focused;
+                let mut old = None;
                 if preview {
                     // Not one whose text is no longer on the disk: it may be the only copy.
                     let taken = |d: &Doc| d.is_preview() && d.same_on_disk();
-                    if let Some(old) = self.docs.iter().position(taken) {
-                        let closed = self.closed.len();
-                        self.remove_tab(old);
-                        // The user did not close it.
-                        self.closed.truncate(closed);
-                        at = old;
+                    old = self.in_group(group).find(|i| taken(&self.docs[*i]));
+                    for doc in self.docs.iter_mut().filter(|d| d.group == group) {
+                        doc.preview = false;
                     }
-                    self.keep_tabs();
                 }
-                self.docs.insert(at, Doc { preview, ..doc });
-                return self.show_tab(at);
+                let at = old.map_or(self.docs.len(), |old| old + 1);
+                self.docs.insert(
+                    at,
+                    Doc {
+                        preview,
+                        group,
+                        ..doc
+                    },
+                );
+                self.show_tab(at);
+                // Not before the new one is there: a group without tabs closes.
+                if let Some(old) = old {
+                    let closed = self.closed.len();
+                    self.remove_tab(old);
+                    // The user did not close it.
+                    self.closed.truncate(closed);
+                }
+                return;
             }
             Ok(Opened::TooLarge) => "it is larger than 5 MB".to_owned(),
             Ok(Opened::Binary) => "it is a binary file".to_owned(),
@@ -741,7 +756,7 @@ impl Ide {
     }
 
     /// The user came to tab `i`, which is in front now, to work in it.
-    fn brought_up(&mut self, i: usize) {
+    pub fn brought_up(&mut self, i: usize) {
         let path = self.docs[i].path.clone();
         self.following.keep(&path);
         self.want_server(&path);
@@ -762,8 +777,14 @@ impl Ide {
         }
     }
 
-    pub fn show_tab(&mut self, i: usize) {
+    /// Puts document `i` in front in its group, which gets the focus.
+    pub fn bring_to_front(&mut self, i: usize) {
+        self.focus_group(self.docs[i].group);
         self.active = Some(i);
+    }
+
+    pub fn show_tab(&mut self, i: usize) {
+        self.bring_to_front(i);
         self.reveal = false;
         self.notice = None;
         self.following.leave();
@@ -778,11 +799,16 @@ impl Ide {
         }
     }
 
+    /// Moves a tab of the group with the focus. Both numbers count the tabs of that group.
     pub fn move_tab(&mut self, from: usize, to: usize) {
+        let group = self.groups.focused;
+        let Some(from) = self.in_group(group).nth(from) else {
+            return;
+        };
         let active = self.active_doc().map(|d| d.path.clone());
         let mut doc = self.docs.remove(from);
         doc.preview = false;
-        self.docs.insert(to, doc);
+        self.docs.insert(self.place_in(group, to), doc);
         self.active = active.and_then(|p| self.docs.iter().position(|d| d.path == p));
     }
 
@@ -794,11 +820,20 @@ impl Ide {
         }
     }
 
-    /// The tab beside the one in front, and around at the end.
+    /// Tab number `n` of the group with the focus, or nothing if it has fewer.
+    pub fn go_to_nth_tab(&mut self, n: usize) {
+        let i = self.in_group(self.groups.focused).nth(n);
+        if let Some(i) = i {
+            self.go_to_tab(i);
+        }
+    }
+
+    /// The tab beside the one in front. After the last of a group comes the other group, and after
+    /// the last of all the first.
     pub fn step_tab(&mut self, by: isize) {
-        if let Some(i) = self.active {
-            let n = self.docs.len() as isize;
-            self.go_to_tab((i as isize + by).rem_euclid(n) as usize);
+        let all: Vec<_> = self.in_group(0).chain(self.in_group(1)).collect();
+        if let Some(n) = all.iter().position(|i| Some(*i) == self.active) {
+            self.go_to_tab(all[(n as isize + by).rem_euclid(all.len() as isize) as usize]);
         }
     }
 
@@ -907,7 +942,7 @@ impl Ide {
 
     /// The key as the focused editor has it. Every place that reads a key of the editor asks here.
     pub fn editor_key(&self, key: &'static str) -> &'static str {
-        key
+        groups::key(self.groups.focused, key)
     }
 
     /// The element of the document in front. To scroll in "editor/body" is not enough: the editor of
@@ -921,7 +956,7 @@ impl Ide {
     pub fn place(&self, focus_within: impl Fn(&str) -> bool) -> Place {
         if focus_within(terminal_view::VIEW) {
             Place::Terminal
-        } else if focus_within(self.editor_key("editor/code")) {
+        } else if [0, 1].map(|g| focus_within(groups::key(g, EDITOR))) != [false; 2] {
             Place::Editor
         } else if focus_within("find/bar") || focus_within("find/replace") {
             Place::Find
@@ -1099,15 +1134,11 @@ impl Ide {
             self.scm.shown = None;
             self.unfocus_docs();
         }
-        let doc = self.docs.remove(i);
+        let doc = self.take_doc(i);
+        self.close_if_empty(doc.group);
         if !doc.untitled && !self.following.is_preview(&doc.path) {
             self.closed.push(doc.path);
         }
-        self.active = match self.active {
-            Some(a) if a > i => Some(a - 1),
-            Some(a) if a == i => self.docs.len().checked_sub(1).map(|last| i.min(last)),
-            other => other,
-        };
     }
 
     /// Closes these without a question.
@@ -1215,7 +1246,7 @@ impl Ide {
 
     pub fn save_and_close(&mut self) {
         let Some(i) = self.take_target() else { return };
-        self.active = Some(i);
+        self.bring_to_front(i);
         self.scm.shown = None;
         self.save(i, Then::CloseTab);
         // Still unsaved after an error, a conflict or without a file, all of which show now.
@@ -1271,7 +1302,7 @@ impl Ide {
         let kept = self.kept.len();
         for i in 0..self.docs.len() {
             if self.docs[i].dirty() {
-                self.active = Some(i);
+                self.bring_to_front(i);
                 self.scm.shown = None;
                 self.save(i, Then::Quit);
                 if self.docs[i].dirty() {
@@ -1388,6 +1419,8 @@ impl Ide {
                 Effect::Focus(EDITOR) if self.scm.shown.is_some() => {
                     tx.focus(scm_view::CLOSE, false);
                 }
+                // An empty group has nothing to take it, and it must not stay in the other's text.
+                Effect::Focus(EDITOR) if self.groups.split && self.active.is_none() => tx.blur(),
                 Effect::Focus(key) => {
                     if key == terminal_view::VIEW {
                         // The tree would take the name as it loses the keyboard.
@@ -1559,9 +1592,11 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     s.note_back(tx);
     let moved = s.check_chord(tx);
     let front = s.active_doc().map(|d| d.path.clone());
+    let front = (s.groups.focused, front);
     if front != s.tab_in_view {
-        if let Some(path) = &front {
-            tx.scroll_into_view_in("tabs-scroll", format!("t-{}", s.tab_id(path)));
+        if let Some(path) = &front.1 {
+            let tab = format!("t-{}", s.tab_id(path));
+            tx.scroll_into_view_in(s.editor_key("tabs-scroll"), tab);
         }
         s.tab_in_view = front;
     }
@@ -1714,12 +1749,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let k = rune_theme_opencode::kit(dark);
     crate::icons::set_look(s.cfg.icon_theme.is_on().then_some(dark));
     let mut layer = Vec::new();
-    let editor = editor::view(
-        s,
-        cx.layout_size("tabs").map(|z| z[0]),
-        cx.layout_size("editor/body").map(|z| z[1]),
-        k,
-    );
+    let editor = editor::view(s, cx, k);
     // There also while the panel is closed: the editor would lose its place if it moved in the tree.
     let main = SplitPane::vertical(
         if s.panel_open { s.panel_split } else { 1.0 },

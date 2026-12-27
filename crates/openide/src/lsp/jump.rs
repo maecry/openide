@@ -952,6 +952,39 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_in_the_other_group_focuses_it() {
+        let files = [("a.rs", "main"), ("b.rs", "x\nname")];
+        let (mut f, log) = open(&files, DEFINE, at("b.rs", range(1, 0, 4)));
+        f.open("b.rs");
+        f.ide.split_editor();
+        f.ide.go_to_group(0);
+        f.ide.effects.clear();
+        f.run(DEFINITION);
+        settle(&mut f.ide, &log, DEFINE);
+        assert_eq!(front(&f.ide), ("b.rs".into(), "name"));
+        assert_eq!((f.ide.groups.focused, f.ide.docs.len()), (1, 2));
+        assert_eq!(f.ide.editor_key(EDITOR), "editor2/code");
+        assert!(f.ide.effects.contains(&Effect::Focus(EDITOR)));
+        // And back.
+        f.run(BACK);
+        assert_eq!(front(&f.ide).0, "a.rs");
+        assert_eq!(f.ide.groups.focused, 0);
+        // An answer that comes after the user went to the other group takes nobody away.
+        f.run(DEFINITION);
+        f.ide.focus_group(1);
+        f.ide.focus_group(0);
+        settle(&mut f.ide, &log, DEFINE);
+        assert_eq!(f.ide.groups.focused, 0);
+        // The card and the lists go with the group.
+        f.run(SHOW);
+        problem(&mut f.ide, "a.rs", range(0, 0, 4), "wrong");
+        f.run(SHOW);
+        assert!(f.ide.lsp.hover.is_some());
+        f.ide.focus_group(1);
+        assert!(f.ide.lsp.hover.is_none());
+    }
+
+    #[test]
     fn several_definitions_are_listed() {
         let there = || at("b.rs", range(1, 2, 5));
         let reply = json!([

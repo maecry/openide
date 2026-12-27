@@ -16,6 +16,7 @@ mod file_ops;
 mod find;
 mod follow;
 mod git;
+mod groups;
 mod icons;
 mod inline_edit;
 mod keymap;

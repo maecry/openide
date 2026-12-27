@@ -430,7 +430,14 @@ impl Ide {
     // shortcut: only the first of several carets, which a click with Alt makes; go through
     // `TextEdit::carets` when the app is to work with several.
     pub fn edit_text(&mut self, change: impl FnOnce(&Before) -> Option<After>) {
-        let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
+        if let Some(i) = self.active {
+            self.edit_doc(i, change);
+        }
+    }
+
+    /// The same for document `i`, which may be in front in the other group.
+    pub fn edit_doc(&mut self, i: usize, change: impl FnOnce(&Before) -> Option<After>) {
+        let Some(doc) = self.docs.get_mut(i) else {
             return;
         };
         // Follow mode's diff covers the text: it goes first, and the user sees what a command is about.
@@ -450,8 +457,10 @@ impl Ide {
             doc.edited = Some(Instant::now());
         }
         doc.text.set_selection(new.anchor, new.focus);
-        self.reveal = true;
-        self.effects.push(Effect::ShowCaret);
+        if self.active == Some(i) {
+            self.reveal = true;
+            self.effects.push(Effect::ShowCaret);
+        }
     }
 
     fn comments(&self) -> (Option<&'static str>, Option<(&'static str, &'static str)>) {

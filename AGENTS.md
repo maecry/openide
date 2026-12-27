@@ -79,9 +79,9 @@ App::new(AppSpec {
 - A document's identity is `Doc::path`: the real path, or the relative `Untitled-1` while `Doc::untitled`, which must not reach the disk. Ask
   `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for
   untitled documents and for files from outside, which only the user gets to. For names use `tab_id`; a path outside is never told to the agent.
-- **Preview tab:** `Doc::preview`, at most one in `Ide::docs`; ask `Doc::is_preview`, which is false with any edit in it, whoever made that. `Ide::preview_file` and `preview_for_user` set it, for what
+- **Preview tab:** `Doc::preview`, at most one in each editor group; ask `Doc::is_preview`, which is false with any edit in it, whoever made that. `Ide::preview_file` and `preview_for_user` set it, for what
   the user only looks at, and take the place of the last one through `remove_tab`, which then does not count as closed, unless the disk no longer holds its text; `open_file` and `open_for_user` open a tab to stay, also one that was a preview. It is cleared by `Doc::put` (every
-  save), `ask_save_as`, `move_tab`, `workbench.action.keepEditor`, `keep_tabs`, and by `tick` after an edit. A path that changes takes it along.
+  save), `ask_save_as`, `move_tab`, `move_to_group`, `workbench.action.keepEditor`, `keep_tabs`, and by `tick` after an edit. A path that changes takes it along.
   Follow mode's preview (`Following::preview`) is another tab, not in italics: neither takes the other's. A file the user comes to is no longer follow mode's (`Following::keep`), and a
   change in the user's preview shows in that tab, which stays the user's.
 - The italic name of a tab: `TabItem::decorate` puts a `Span` on the texts keyed `label-rest` and `label` in it (at rest, and under the pointer). The strip measures the upright name.
@@ -115,8 +115,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
   `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
   Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
-- Kept free for commands to come, as in VS Code: Alt+F12, `Ctrl+.`, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
-  Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
+- Kept free for commands to come, as in VS Code: Alt+F12, `Ctrl+.`, Ctrl+K Ctrl+F, Ctrl+3,
+  F5, F9, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
 - A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited`, scrolls to the caret, and under follow mode's diff only takes that away. Add its id to `commands::edits`.
@@ -128,6 +128,22 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   keyboard was as a command began (`app::KEEPS`, else the editor): what closes a tab or asks a question (`Confirm::focus`) gives it back to that. A press on what has no focus of its own takes the keyboard from a field, unless an element around
   it has `.preserve_focus_on_press(true)`.
 - Focus: `tx.focus("editor/code", false)`. Ask `tx.focus_within("editor/code")`; `tx.focused()` gives the inner key, `"input"`, for every field.
+
+## Editor groups
+- Two at most, side by side (`groups.rs`). `Ide::docs` is one list with the tabs of both, `Doc::group` says which. A file is open once: opening it again goes to the group that has it. For the tabs of a
+  group, in order, use `Ide::in_group`: a place in `docs` is no place in a tab strip. `move_tab` and `go_to_nth_tab` count within the group with the focus.
+- **"In front" means the group with the focus**: `Ide::active`, `active_doc`, `front_key`, `editor_key`. `Groups::other_front` is the path in front of the other one, and has to follow a path that changes.
+  `active` is `None` in an empty second group while `docs` is not empty. Ask `Ide::in_front(path)` for "in front in its own group", as the answers to rename and format do.
+- Put a document in front with `show_tab` or `bring_to_front`, never with `active = Some(i)`: its group has to get the focus. A new `Doc` gets `group: self.groups.focused`. Take one out with `remove_tab`
+  or `take_doc`, which stay within the group; a group closes with its last tab, and the second then is the first, so **no group number is good after that**.
+- If the keyboard is in an editor, it is in the one of `Groups::focused`. `focus_group` moves only the state, `go_to_group` the keyboard too. `editor::enter` follows a press. `focus_group` closes the list,
+  the hint and the card, drops a jump on its way, and takes away follow mode's diff and Source Control's change.
+- `groups::key` is the one table of keys that the second group has another name for: `editor2/code`, `/body`, `/top`, `/doc/<id>`, `/breadcrumbs`, `tabs2`, `tabs2-scroll`. What is drawn once for each group goes in there. What is
+  only for the group with the focus does not: `editor/match`, `editor/caret`, `lsp/hover-anchor`, the find bar and all popups; the view gives it to that group alone. `editor/pane` is around both.
+- With two groups the notices and the find bar are above both. In one group they would go to the other with the focus, and move the text under the press that gave it.
+- Follow mode and the bars beside lines know only the document in front, so the other group shows no bars. Follow mode only lists a change to a file that is open in the other group.
+- The `SplitPane` `editor/split` is there also with one group, or the first editor would lose its scroll position. An editor that comes up with `TextEdit::focused` takes the keyboard: `unfocus_docs()` before a
+  move, as the tab behind the one that moves comes up.
 
 ## Menu bar and window parts
 - A menu row is a command's id in `menu_bar::MENUS`, nothing else: title and key come from `Commands`. Only a command with a title, that works in `Place::Elsewhere` or `Place::Editor`. What

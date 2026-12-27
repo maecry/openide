@@ -308,13 +308,13 @@ impl Ide {
         self.lsp.clients.iter().any(|c| c.is_waiting(is_edit))
     }
 
-    /// Drops what is awaited for a document that is no longer in front, and says so if no answer
+    /// Drops what is awaited for a document that is no longer in front in its group, and says so if no answer
     /// can come any more: the limit has passed, or the server ended.
     pub fn check_edits(&mut self) -> bool {
         let Some(path) = &self.lsp.edits_for else {
             return false;
         };
-        if self.active_doc().is_none_or(|d| d.path != *path) {
+        if self.in_front(path).is_none() {
             self.forget_edits(is_edit);
             return false;
         }
@@ -326,19 +326,19 @@ impl Ide {
         true
     }
 
-    /// The answer to a rename or format.
+    /// The answer to a rename or format. It is about the document that was asked about, also if the
+    /// user has gone to the other group since.
     pub fn take_edits(&mut self, ask: Ask, reply: Result<Value, String>) {
         self.lsp.edits_for = None;
         let (Ask::Rename { path, .. } | Ask::Format { path, .. }) = &ask else {
             return;
         };
-        let is_it = |d: &Doc| d.path == *path;
-        if !self.active_doc().is_some_and(is_it) {
+        let Some(i) = self.in_front(path) else {
             return;
-        }
+        };
         let done = match reply {
             Err(why) => Err(format!("The language server refused: {why}")),
-            Ok(_) if !self.shown_doc().is_some_and(is_it) => Err(COVERED.to_owned()),
+            Ok(_) if !self.is_uncovered(&self.docs[i]) => Err(COVERED.to_owned()),
             Ok(reply) => match ask {
                 Ask::Rename {
                     path,
@@ -347,9 +347,9 @@ impl Ide {
                     asked,
                 } => {
                     self.bulk.new_name = name;
-                    self.take_rename(&path, &docs, asked, reply)
+                    self.take_rename(i, &path, &docs, asked, reply)
                 }
-                Ask::Format { sent, .. } => self.take_format(&sent, reply),
+                Ask::Format { sent, .. } => self.take_format(i, &sent, reply),
                 _ => return,
             },
         };
@@ -361,6 +361,7 @@ impl Ide {
     /// `docs` is what the server had of the open documents at `asked`, which the answer is about.
     fn take_rename(
         &mut self,
+        i: usize,
         front: &Path,
         docs: &[(PathBuf, i32, String)],
         asked: SystemTime,
@@ -423,14 +424,20 @@ impl Ide {
             });
         }
         match &edits[..] {
-            [one] if one.path == front => self.edit_front(&one.changes, apply_exact)?,
-            _ => self.bulk_edit(RENAME, edits, true),
+            [one] if one.path == front => self.change_doc(i, &one.changes, apply_exact)?,
+            _ => {
+                self.bulk_edit(RENAME, edits, true);
+                // The question gives the keyboard to the group that asked.
+                if matches!(self.overlay, Overlay::Confirm(_)) {
+                    self.focus_group(self.docs[i].group);
+                }
+            }
         }
         Ok(())
     }
 
-    fn take_format(&mut self, sent: &str, reply: Value) -> Result<(), String> {
-        if self.active_doc().is_none_or(|d| d.text.text != sent) {
+    fn take_format(&mut self, i: usize, sent: &str, reply: Value) -> Result<(), String> {
+        if self.docs[i].text.text != sent {
             return Err("The file changed while it was being formatted.".to_owned());
         }
         let edits: Option<Vec<TextEdit>> = serde_json::from_value(reply).map_err(|_| ODD)?;
@@ -441,20 +448,18 @@ impl Ide {
         if changes.iter().any(|c| c.end < c.start) {
             return Err(NO_FIT.to_owned());
         }
-        self.edit_front(&changes, apply)
+        self.change_doc(i, &changes, apply)
     }
 
-    /// Changes the document in front as one step. The caret stays on its line and column as far as
-    /// there are such.
-    fn edit_front(&mut self, changes: &[Change], make: Make) -> Result<(), String> {
-        let Some(doc) = self.active_doc() else {
-            return Ok(());
-        };
+    /// Changes document `i` as one step. The caret stays on its line and column as far as there are
+    /// such.
+    fn change_doc(&mut self, i: usize, changes: &[Change], make: Make) -> Result<(), String> {
+        let doc = &self.docs[i];
         let new = changed(&doc.text.text, changes, make)?;
         if new == doc.text.text {
             return Ok(());
         }
-        self.edit_text(|before| {
+        self.edit_doc(i, |before| {
             let at = Lines::new(before.text).spot(before.focus, Unit::Utf16);
             let caret = Lines::new(&new).offset(at, Unit::Utf16);
             Some(Part {
@@ -805,6 +810,65 @@ mod tests {
         let mut f = start();
         wait(&mut f);
         assert!(message(&f).contains("3 places in 3 files"));
+    }
+
+    #[test]
+    fn a_rename_answer_changes_the_document_it_was_asked_about() {
+        // `a.rs` on the right asks, and the user goes to `b.rs` on the left before the answer.
+        let start = |all: Value| {
+            let reply = json!({"changes": all});
+            let (mut f, _) = open(&[("a.rs", "x"), ("b.rs", "x")], ASK, reply);
+            f.open("b.rs");
+            f.ide.show_tab(0);
+            f.ide.split_editor();
+            ask(&mut f, "total");
+            f.ide.effects.clear();
+            f.ide.focus_group(0);
+            f
+        };
+        let here = || json!({"$ROOT/a.rs": [total(0, 0, 1)]});
+        let texts = |f: &Fixture| (text(f, 0).to_owned(), text(f, 1).to_owned());
+        let mut f = start(here());
+        assert_eq!(f.names(), ["b.rs", "a.rs"]);
+        wait(&mut f);
+        assert_eq!(texts(&f), ("x".into(), "total".into()));
+        assert_eq!((f.ide.groups.focused, f.ide.effects.len()), (0, 0));
+        // It has other text by now.
+        let mut f = start(here());
+        f.ide.docs[1].text.insert("y");
+        wait(&mut f);
+        assert_eq!(texts(&f), ("x".into(), "yx".into()));
+        assert_eq!(notice(&f), CHANGED);
+        // Another tab is in front in its group.
+        let mut f = start(here());
+        f.ide.focus_group(1);
+        f.ide.new_untitled();
+        f.ide.focus_group(0);
+        wait(&mut f);
+        assert_eq!(texts(&f), ("x".into(), "x".into()));
+        // The question goes back to where the rename came from.
+        let mut f = start(json!({
+            "$ROOT/a.rs": [total(0, 0, 1)], "$ROOT/b.rs": [total(0, 0, 1)]
+        }));
+        wait(&mut f);
+        assert!(message(&f).contains("2 places in 2 files"));
+        assert_eq!(f.ide.editor_key("editor/code"), "editor2/code");
+        agree(&mut f);
+        assert_eq!(texts(&f), ("total".into(), "total".into()));
+
+        // A format too.
+        let (mut f, _) = open(
+            &[("a.rs", "x"), ("b.rs", "x")],
+            TIDY,
+            json!([total(0, 0, 1)]),
+        );
+        f.open("b.rs");
+        f.ide.show_tab(0);
+        f.ide.split_editor();
+        f.run(FORMAT);
+        f.ide.focus_group(0);
+        wait(&mut f);
+        assert_eq!(texts(&f), ("x".into(), "total".into()));
     }
 
     /// What changes while the question is open.

@@ -428,6 +428,7 @@ impl Ide {
         }
         self.follow.moved(&from, &to);
         let places = self.places_back.iter_mut().map(|place| &mut place.0);
+        let places = places.chain(&mut self.groups.other_front);
         for old in self.docs.iter_mut().map(|d| &mut d.path).chain(places) {
             if let Some(path) = moved_path(old, &from, &to) {
                 *old = path;

@@ -414,13 +414,15 @@ fn line_of(doc: &Doc) -> usize {
 impl Ide {
     /// The document in front, if the user sees its text and nothing lies over that.
     pub(super) fn shown_doc(&self) -> Option<&Doc> {
-        let hidden = |doc: &&Doc| {
-            self.has_overlay()
-                || self.scm.shown.is_some()
-                || self.following.covers(&doc.path)
-                || doc.text.is_composing()
-        };
-        self.active_doc().filter(|doc| !hidden(doc))
+        self.active_doc().filter(|doc| self.is_uncovered(doc))
+    }
+
+    /// Whether nothing lies over the text of a document in front.
+    pub(super) fn is_uncovered(&self, doc: &Doc) -> bool {
+        !self.has_overlay()
+            && self.scm.shown.is_none()
+            && !self.following.covers(&doc.path)
+            && !doc.text.is_composing()
     }
 
     /// The same, if a list or a hint may come up at its one caret.

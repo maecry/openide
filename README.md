@@ -48,9 +48,13 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+K F | Close the folder |
 | Ctrl+K Enter | Keep the tab, if it is a preview |
 | Ctrl+Shift+T | Open the tab again that was closed last |
-| Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
-| Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
-| Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
+| Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs, first those of the left group and then those of the right |
+| Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab, of the group you are in |
+| Ctrl+\ | Split the editor: the tab in front moves to a second group on the right |
+| Ctrl+1, Ctrl+2 | Go to the first editor group, to the second (splits the editor if there is only one) |
+| Ctrl+K Ctrl+Left, Ctrl+K Ctrl+Right | Go to the left group, to the right one |
+| Ctrl+Alt+Left, Ctrl+Alt+Right | Move the tab to the left group, to the right one |
+| Ctrl+0 | Go to the side bar |
 | F12, Ctrl+click | Go to the definition of the name at the caret, or of the one clicked |
 | Shift+F12 | List the places that use the name at the caret |
 | F2 | In the editor: rename the symbol at the caret, in all files |
@@ -78,7 +82,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+Shift+` | New terminal |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in the terminal |
 
-**In the terminal** the program gets every key, also Ctrl+K, but for these, which stay OpenIDE's as in VS Code: Ctrl+P, F1, Ctrl+Shift+P, Ctrl+B, Ctrl+J, Ctrl+1, Ctrl+Shift+E, F and G, Ctrl+Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+` and Ctrl+Shift+`. So Ctrl+P and Ctrl+B no longer reach a shell; Up and Left do the same there.
+**In the terminal** the program gets every key, also Ctrl+K, but for these, which stay OpenIDE's as in VS Code: Ctrl+P, F1, Ctrl+Shift+P, Ctrl+B, Ctrl+J, Ctrl+1, Ctrl+2, Ctrl+Shift+E, F and G, Ctrl+Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+` and Ctrl+Shift+`. So Ctrl+P and Ctrl+B no longer reach a shell; Up and Left do the same there.
 
 **Window:** the parts are where VS Code has them.
 
@@ -118,6 +122,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. Comments and a comma after the last entry are allowed. The first 1,000 entries count, and a file over 1 MB is not read.
 
 **Preview tabs:** a file that you only look at (one click in the file tree, a search result, a problem, a definition or reference, Go Back, a file named in the terminal) opens in a tab with its name in italics, and the next such file takes that tab. The tab stays once you edit or save the file, double-click it in the tree or on its tab, open it with Enter, drag the tab, or press Ctrl+K Enter. A file with unsaved changes never loses its tab, nor does one that was deleted or can no longer be read. A tab that another file took does not come back with Ctrl+Shift+T. `"workbench.editor.enablePreview": false` in `config.json` turns this off; `"workbench.editor.enablePreviewFromQuickOpen": true` also makes files from Ctrl+P open that way.
+
+**Two editors side by side:** Ctrl+\, View > Split Editor or the button at the right of the tabs moves the tab in front into a second group. If it is the only tab, it stays, and the next file opens beside it. New files open in the group you are in; a file that is open in the other group is shown there, as a file is open only once. Each group has its own preview tab. A group closes with its last tab, an empty one with Ctrl+W. Drag the line between the groups to give one more room. Find, Go to Line, the language server and the status bar are about the group you are in.
 
 **File icons:** they are those of Material Icon Theme. For plain ones put `"workbench.iconTheme": null` into `config.json`; without that line, or with `"material-icon-theme"`, you have the coloured ones.
 
@@ -185,10 +191,10 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - **Suggestions** come up as you type a word or a character such as `.`, or with Ctrl+Space. The first 2,000 of a server are looked at, and the best 100 show. One is put in only while the text around the word is still the one the server was asked about; with several carets or a selection there are none.
 - **Parameter hints** come up with the bracket of a call and go with its end, another line, or Escape.
 - **The card about a word** comes when the pointer rests on it for half a second: first the problems there, then what the server says, cut at 200 lines or 20,000 bytes. It goes with a key, a click, scrolling, or when the pointer leaves both. Its links do nothing and its pictures are not loaded. It does not come while suggestions or a parameter hint show.
-- **Go to Definition** opens the place, or lists the places if there are several. **Go to References** always lists them: the first 200, and of the first 1,000 those that go with what you type. The line's text shows for open files only. An answer that comes after you pressed another key, changed the text or went to another tab is dropped.
+- **Go to Definition** opens the place, or lists the places if there are several. **Go to References** always lists them: the first 200, and of the first 1,000 those that go with what you type. The line's text shows for open files only. An answer that comes after you pressed another key, changed the text or went to another tab or to the other editor group is dropped.
 - A definition outside the folder, such as in a library, opens as a file from outside: no server works there, so go back with Alt+Left. One on another computer (`\\server\share`) or in no file is not opened, and OpenIDE says so. A mapped network drive counts as a local path. A link inside the folder that leads to a share is followed.
 - **Go Back** remembers the last 50 places that you left through a definition, a reference, a problem, a search result, Go to File or Go to Line, until another folder opens. There is no Go Forward, and also no peek view, no Go to Declaration, Type Definition or Implementation, and no list of the symbols in a file.
-- **Rename Symbol** asks for the new name and sends it with Enter. If only the file in front changes, the change is made in the editor and not saved. If other files change too, OpenIDE asks first, with the number of places and files and the names of the first three files: files without unsaved edits are then written to disk, those with unsaved edits are changed and not saved. All of it is refused, and nothing changes, if a file was edited since the request, a place does not fit its text exactly, a file that is not open begins with a byte order mark and has a place in its first line, or the server names a file outside the folder, behind a link, in `.git` or of OpenIDE's settings, or wants to make, rename or delete files. A changed file that is not open cannot be undone here. There is no preview of the places. Another tab before the answer drops it.
+- **Rename Symbol** asks for the new name and sends it with Enter. If only the file in front changes, the change is made in the editor and not saved. If other files change too, OpenIDE asks first, with the number of places and files and the names of the first three files: files without unsaved edits are then written to disk, those with unsaved edits are changed and not saved. All of it is refused, and nothing changes, if a file was edited since the request, a place does not fit its text exactly, a file that is not open begins with a byte order mark and has a place in its first line, or the server names a file outside the folder, behind a link, in `.git` or of OpenIDE's settings, or wants to make, rename or delete files. A changed file that is not open cannot be undone here. There is no preview of the places. Another tab in the same editor group before the answer drops it; going to the other group does not.
 - **Format Document** formats the file in front as one undo step and saves nothing. A place that the server puts past the end of a line or of the file counts as that end. The server gets the tab size and spaces or tabs from the settings. There is no formatting of a selection, on save or while typing.
 - One answer may change at most 2,000 files with 50,000 places, and a server has 30 seconds for it.
 - Not supported in suggestions: taking one by typing a character such as `(` or `;` (commit characters), places to fill in (snippets go in as plain text), documentation, and what a server only says about a single one when asked again, which for some servers is the import that goes with it.
@@ -204,6 +210,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - A search shows the first 10,000 results and only finds matches within one line. It skips what `.gitignore` names, binary files, files over 5 MB and files that are not UTF-8.
 - Find in the open file also finds matches within one line only. It counts and steps through the first 100,000; Replace All replaces all of them.
 - The window does not get smaller than 640 by 400 points. At that width both side panels at their usual size leave only a strip of the editor: close one of them (Ctrl+B is the left one) or make them narrower.
+- There are at most two editor groups, side by side: none below another, and no file in both. Tabs move between them with Ctrl+Alt+Left and Ctrl+Alt+Right, not by dragging. In a window without room for two groups of 120 points each gets half of what there is.
+- The bars beside changed lines show only in the group you are in. Follow mode brings changes up in that group too, and a change to a file that is open in the other group shows only in the list of changes.
+- After a restart all tabs are in one group.
 - Replace All in the Search view asks first and changes the files on disk. A file with unsaved edits is changed in the editor only and not saved, except by auto save if that is on, and a file that changed since the search is left alone. A file that has to be written in place (see "Saving" below) can be damaged if that breaks off, for example because the network goes or the disk is full: the message then names it first and says so. Its old text is gone from the disk, so get it back from Git or a backup. There is no undo for all files at once; a file that was open can be undone in its tab. It is off when a search found more than 10,000 results, and works on at most 2,000 files.
 - A file changed by Replace All keeps its access rights, but is no longer the same file as its hard links: those keep the old text. On Windows it also keeps its attributes, creation time and alternate data streams.
 - What another program writes into a file in the instant between Replace's last look at it and its own write is lost.

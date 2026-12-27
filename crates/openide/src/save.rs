@@ -175,7 +175,7 @@ impl Ide {
         }
         let next = next.and_then(|path| self.docs.iter().position(|d| d.path == path));
         if let Some(i) = next {
-            self.active = Some(i);
+            self.bring_to_front(i);
             self.scm.shown = None;
             if self.docs[i].untitled && self.keyboard == EDITOR {
                 self.effects.push(Effect::Focus(EDITOR));
@@ -190,7 +190,10 @@ impl Ide {
             self.docs.iter().any(|d| d.path == doc.path)
         };
         let n = (1..).find(|n| !taken(n)).unwrap_or(1);
-        self.docs.push(Doc::new_untitled(n));
+        self.docs.push(Doc {
+            group: self.groups.focused,
+            ..Doc::new_untitled(n)
+        });
         self.show_tab(self.docs.len() - 1);
         self.effects.push(Effect::Focus("editor/code"));
     }
@@ -250,7 +253,7 @@ impl Ide {
         self.file_list.stale = true;
         self.mark_stale(&to);
         // Follow mode may have brought another to the front, which must not get the keyboard.
-        self.active = Some(i);
+        self.bring_to_front(i);
         self.scm.shown = None;
         let at = self.effects.len();
         match then {
@@ -872,6 +875,36 @@ mod tests {
         std::mem::forget(f.dir); // it outlives the window; the system clears it
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn moving_between_groups_is_not_leaving_the_editor() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("b.txt");
+        let path = f.path("a.txt");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let mut rt = leaving(f);
+        command(&mut rt, "workbench.action.splitEditor");
+        press(&mut rt, rune::Key::Text("x".into()));
+        let at = [
+            "workbench.action.focusFirstEditorGroup",
+            "workbench.action.focusSecondEditorGroup",
+            "workbench.action.moveEditorToPreviousGroup",
+            "workbench.action.splitEditor",
+        ];
+        for id in at {
+            command(&mut rt, id);
+            assert!(!rt.state.left, "{id}");
+            assert_eq!(read(), "text\n", "{id}");
+        }
+        for key in ["editor/code", "editor2/code"] {
+            crate::testing::click(&mut rt, key);
+            settle(&mut rt);
+            assert_eq!(read(), "text\n", "{key}");
+        }
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        settle(&mut rt);
+        assert_eq!(read(), "xtext\n");
     }
 
     fn settle(rt: &mut rune::Runtime<Ide>) {
