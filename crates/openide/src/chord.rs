@@ -51,6 +51,13 @@ impl Step {
         if ev.mods.ctrl && ev.mods.alt && matches!(&ev.key, Key::Text(t) if t != " ") {
             return false;
         }
+        // Shift types no other character with the space bar, so Ctrl+Space is not Ctrl+Shift+Space.
+        if self.chord.key() == ChordKey::Char(' ') {
+            let mods = self.chord.mods_on(KeyPlatform::current());
+            if mods.contains(&ChordMod::Shift) != ev.mods.shift {
+                return false;
+            }
+        }
         let code = tx.physical_key();
         // Alt and digits there are the code of a character: Alt+0233. With NumLock off the same keys
         // are arrows.

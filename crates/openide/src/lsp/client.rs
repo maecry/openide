@@ -36,6 +36,17 @@ pub enum State {
 /// What a request was for. It comes back with the reply.
 pub enum Ask {
     Initialize,
+    /// `sent` is the text that the server had, `at` the byte of the caret in it.
+    Completion {
+        path: PathBuf,
+        sent: String,
+        at: usize,
+    },
+    Signature {
+        path: PathBuf,
+        sent: String,
+        at: usize,
+    },
     #[cfg(test)]
     Test(u8),
 }
@@ -43,7 +54,6 @@ pub enum Ask {
 pub enum Event {
     Ready,
     /// None comes for a request that was cancelled, ran out of time, or was about an older text.
-    #[allow(dead_code)] // Task 19 uses what is in it
     Reply(Ask, Result<Value, String>),
     Notification(String, Value),
     Stopped,
@@ -125,7 +135,6 @@ impl Client {
     }
 
     /// Tells the server, and drops the answers should they come all the same.
-    #[allow(dead_code)] // Task 19 uses it
     pub fn cancel(&mut self, which: impl Fn(&Ask) -> bool) {
         // Without its limit a server that never gets ready would stay for good.
         self.forget(|ask, _| !matches!(ask, Ask::Initialize) && which(ask));
@@ -344,11 +353,12 @@ fn capabilities() -> Value {
                 "completionItem": {
                     "snippetSupport": false,
                     "insertReplaceSupport": true,
-                    "documentationFormat": ["markdown", "plaintext"]
+                    "preselectSupport": true
                 }
             },
             "hover": {"contentFormat": ["markdown", "plaintext"]},
-            "signatureHelp": {"signatureInformation": {
+            "signatureHelp": {"contextSupport": true, "signatureInformation": {
+                "documentationFormat": ["plaintext"],
                 "parameterInformation": {"labelOffsetSupport": true},
                 "activeParameterSupport": true
             }},
@@ -536,9 +546,9 @@ pub(crate) mod tests {
              "workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false, "workspaceEdit": {"documentChanges": true},
                "didChangeWatchedFiles": {"dynamicRegistration": true}},
              "textDocument": {"synchronization": {"didSave": true}, "publishDiagnostics": {"versionSupport": true},
-               "completion": {"contextSupport": true, "completionItem": {"snippetSupport": false, "insertReplaceSupport": true, "documentationFormat": ["markdown", "plaintext"]}},
+               "completion": {"contextSupport": true, "completionItem": {"snippetSupport": false, "insertReplaceSupport": true, "preselectSupport": true}},
                "hover": {"contentFormat": ["markdown", "plaintext"]},
-               "signatureHelp": {"signatureInformation": {"parameterInformation": {"labelOffsetSupport": true}, "activeParameterSupport": true}},
+               "signatureHelp": {"contextSupport": true, "signatureInformation": {"documentationFormat": ["plaintext"], "parameterInformation": {"labelOffsetSupport": true}, "activeParameterSupport": true}},
                "definition": {"linkSupport": true}, "references": {}, "rename": {}, "formatting": {}}}"#,
         )
         .unwrap();

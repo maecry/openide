@@ -17,6 +17,8 @@ const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
 const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
+const SUGGEST: &str = "editor.action.triggerSuggest";
+const PARAMETERS: &str = "editor.action.triggerParameterHints";
 
 /// What has the keyboard, as far as key bindings care.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +65,7 @@ pub fn applies(id: &str, place: Place) -> bool {
         "toggleFindCaseSensitive" | "toggleFindWholeWord" | "toggleFindRegex" => {
             place == Place::Find
         }
+        SUGGEST | PARAMETERS => place == Place::Editor,
         _ if edits(id) || is_field(id) => place == Place::Editor,
         _ => place != Place::Terminal,
     }
@@ -120,6 +123,8 @@ fn about_text(id: &str) -> bool {
             | "editor.action.marker.nextInFiles"
             | "editor.action.marker.prevInFiles"
             | "openide.inlineEdit.start"
+            | SUGGEST
+            | PARAMETERS
     )
 }
 
@@ -394,6 +399,8 @@ impl Commands {
         add("editor.action.jumpToBracket", "Go to Bracket", |s| {
             s.edit_text(lines::go_to_bracket)
         });
+        add(SUGGEST, "Suggest", Ide::suggest);
+        add(PARAMETERS, "Show Parameters", Ide::parameter_hints);
         add("editor.action.toggleWordWrap", "Toggle Word Wrap", |s| {
             s.set_editor(|e| e.word_wrap ^= true)
         });
@@ -772,6 +779,8 @@ impl Commands {
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
             // Editing.
+            ("ctrl+space", SUGGEST),
+            ("ctrl+shift+space", PARAMETERS),
             ("mod+i", "openide.inlineEdit.start"),
             ("mod+/", "editor.action.commentLine"),
             ("shift+alt+a", "editor.action.blockComment"),
@@ -1094,6 +1103,8 @@ mod tests {
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
+            ("ctrl+space", SUGGEST),
+            ("ctrl+shift+space", PARAMETERS),
             ("mod+i", "openide.inlineEdit.start"),
             ("mod+/", "editor.action.commentLine"),
             ("shift+alt+a", "editor.action.blockComment"),
@@ -1159,8 +1170,6 @@ mod tests {
             "f12",
             "alt+f12",
             "shift+f12",
-            "ctrl+space",
-            "ctrl+shift+space",
             "ctrl+.",
             "shift+alt+f",
             "ctrl+k ctrl+f",

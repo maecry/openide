@@ -10,6 +10,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
 use crate::doc::Doc;
+use crate::lsp::typing;
 use crate::{find, follow, lines, problems, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
@@ -101,7 +102,9 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                             if let Some(d) = s.docs.iter_mut().find(|d| d.path == changed) {
                                 d.edited = Some(Instant::now());
                             }
+                            s.text_changed();
                         })
+                        .on_key(typing::on_key)
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))

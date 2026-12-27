@@ -5,6 +5,7 @@ pub mod client;
 #[cfg(test)]
 mod fake;
 pub mod transport;
+pub mod typing;
 pub mod uri;
 
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,7 @@ use crate::doc::Doc;
 use crate::explorer::id_of;
 use client::{Client, Event, State};
 use transport::{Conn, Launch, find_program};
+use typing::{Completion, Signature, Typing};
 use uri::uri_of;
 
 /// How often a server starts again by itself in `RESTART_TIME`.
@@ -126,6 +128,9 @@ pub struct Lsp {
     told: HashSet<String>,
     /// Threads that end a server.
     pub ending: Vec<JoinHandle<()>>,
+    pub completion: Option<Completion>,
+    pub signature: Option<Signature>,
+    typing: Option<Typing>,
 }
 
 impl Lsp {
@@ -528,7 +533,7 @@ impl Ide {
         let lsp = &mut self.lsp;
         lsp.ending.retain(|t| !t.is_finished());
         let (mut hit, mut more, mut stopped) = (false, false, Vec::new());
-        let (mut ready, mut found) = (false, Vec::new());
+        let (mut ready, mut found, mut answers) = (false, Vec::new(), Vec::new());
         for client in &mut lsp.clients {
             let (events, rest) = client.pump(now);
             more |= rest;
@@ -549,12 +554,15 @@ impl Ide {
                     {
                         found.push((client.name.clone(), params));
                     }
-                    // Task 19 and later take these in.
+                    Event::Reply(ask, Ok(reply)) => answers.push((ask, reply)),
                     Event::Reply(..) | Event::Notification(..) => {}
                 }
             }
         }
-        hit |= self.take_diagnostics(found);
+        hit |= self.take_diagnostics(found) | !answers.is_empty();
+        for (ask, reply) in answers {
+            self.take_typing_answer(ask, reply);
+        }
         for name in stopped {
             self.server_stopped(name, now);
         }
@@ -603,6 +611,8 @@ impl Ide {
             self.forget_problems(&client.name);
             self.lsp.runs.remove(&client.name);
             self.lsp.ending.push(client.stop());
+            self.close_completion();
+            self.close_signature();
         }
     }
 

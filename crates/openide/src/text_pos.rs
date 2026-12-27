@@ -109,7 +109,6 @@ impl<'a> Lines<'a> {
     }
 
     /// The reverse of `offset`, with the same rounding.
-    #[allow(dead_code)] // Task 19 uses it
     pub fn spot(&self, offset: usize, unit: Unit) -> Spot {
         let offset = self.text.floor_char_boundary(offset);
         let line = self.starts.partition_point(|&s| s <= offset) - 1;

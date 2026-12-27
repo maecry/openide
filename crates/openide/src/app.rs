@@ -31,6 +31,7 @@ use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::lsp::Lsp;
 use crate::lsp::client::Client;
+use crate::lsp::typing;
 use crate::problems::{self, Problems};
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
@@ -1516,12 +1517,13 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
         s.left = false;
         s.left_editor();
     }
+    let closed = s.check_typing(tx.focus_within(s.editor_key(EDITOR)));
     let (hit, next) = s.tick(now);
     match next {
         Some(at) => tx.wake_after_key(TIMERS, at.saturating_duration_since(now)),
         None => tx.cancel_wake(TIMERS),
     }
-    hit | left | moved
+    hit | left | moved | closed
 }
 
 /// What the side bar shows, at its top.
@@ -1609,6 +1611,7 @@ pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
         s.refresh_scm();
     } else {
         s.chord.end();
+        s.close_completion();
         s.left_editor();
     }
 }
@@ -1702,6 +1705,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .min_h(0.0)
         .child(activity_bar(s, k))
         .child(col().grow(1.0).min_w(0.0).h_full().child(panes));
+    typing::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
         confirm(c, k, &mut layer);
     }

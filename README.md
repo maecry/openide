@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, suggestions, parameter hints and problems from language servers, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -28,6 +28,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+], Ctrl+[ | Indent, outdent the line |
 | Ctrl+L | Select the line, and then the next |
 | Ctrl+Shift+\ | Go to the other bracket |
+| Ctrl+Space | Suggestions from the language server: Up and Down choose, Enter or Tab takes one, Escape closes the list |
+| Ctrl+Shift+Space | Show the parameters of the call around the caret |
 | Ctrl+/, Shift+Alt+A | Line comment, block comment on or off |
 | Alt+Z | Word wrap |
 | Ctrl+I | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
@@ -113,7 +115,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** what language servers can do besides finding problems, extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers can do besides problems, suggestions and parameter hints, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -168,6 +170,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - `command` is a name on the `PATH` or an absolute path. A server that runs already stays as it is until Restart Language Server or the next start. Nothing in the open folder, such as `.vscode/settings.json`, can name a server.
 - Servers run with your rights, but without the variables that hold the keys of your providers.
 - **Problems** that a server finds are underlined in the editor, red for errors, yellow for warnings, blue for information, dotted for hints, and listed under Problems in the panel. Hints are not listed or counted. After an edit the lines may stand a little off until the server has looked again.
+- **Suggestions** come up as you type a word or a character such as `.`, or with Ctrl+Space. The first 2,000 of a server are looked at, and the best 100 show. One is put in only while the text around the word is still the one the server was asked about; with several carets or a selection there are none.
+- **Parameter hints** come up with the bracket of a call and go with its end, another line, or Escape.
+- Not supported in suggestions: taking one by typing a character such as `(` or `;` (commit characters), places to fill in (snippets go in as plain text), documentation, and what a server only says about a single one when asked again, which for some servers is the import that goes with it.
 - A server is told what is in the open files of its kind, also unsaved text and files that an agent changed, 200 milliseconds after the last key. Files over 1 MiB, untitled ones and those outside the folder are not told about.
 - Problems outside the open folder are left out. At most 1,000 for a file (errors first), 10,000 in all and 2,000 files are kept; what comes after that is left out until a server reports the file again. A message is cut at 2,000 bytes. When a server ends, its problems go.
 - A server that asks for it hears of changes on disk, but not in `.git`, `target` and `node_modules`, and of at most 5,000 files at a time. After a larger change, such as a switch of the branch, it may need Restart Language Server.

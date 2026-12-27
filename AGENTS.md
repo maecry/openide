@@ -107,7 +107,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
   `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
   Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
-- Kept free for commands to come, as in VS Code: F12, Alt+F12, Shift+F12, Ctrl+Space, Ctrl+Shift+Space, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
+- Kept free for commands to come, as in VS Code: F12, Alt+F12, Shift+F12, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
   Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
@@ -376,6 +376,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `Launch::program` is absolute, from `find_program`. Never build a `cmd /c` line for a `.cmd` server: Rust quotes for it, and refuses what it cannot quote.
 - End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread, so use `Ide::stop_servers`.
   A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
+- A request (`Ide::ask` in `typing.rs` is the pattern): `sync_docs(now, true)`, `server_for(&doc.path)`, and only if `client.docs[path].sent` is the editor's text, since a server without change sync still
+  gives a client. `cancel` the older one of its kind, and put path, `sent` and `at` into the `Ask`. The answer counts only against them: compare with the document as it is now, never just take it.
+- `typing::accept` is where a server's edit is refused: any place that is not exactly in the text, or a text around the word that changed, gives `None`. `Lines::offset` goes to the nearest place, so for an edit
+  check that `Lines::spot` gives the same back. Text to insert does not go through `fit`, which is for the screen.
+- The list and the hint never take the keyboard: `typing::on_key` gets the keys in the editor's `on_key`, and `check_typing` (each `timers`) closes both. What may only follow the user's typing hangs on `Lsp::typing`, set there:
+  the editor's `on_change` also runs for a paste and an undo.
 - Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages or 64 MB read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
   through `transport::short` or `fit`.
 - `lsp_types::Uri` has no paths: use `uri::uri_of` and `uri::path_of`. A `\\?\UNC\..` folder comes back as `\\server\share\..`.
