@@ -12,7 +12,7 @@
 
 ### The editor
 
-Everything is where VS Code has it: menu bar, activity bar, side bar, tabs, panel and status bar.
+Everything is where VS Code has it: menu bar, activity bar, side bar, tabs, panel and status bar. Pull the bottom edge of the editor up to open the panel, and down to close it.
 
 - Tabs, preview tabs, and two editor groups side by side
 - Find and replace in a file, and search and replace across the folder, with regular expressions

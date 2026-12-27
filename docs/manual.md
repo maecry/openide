@@ -128,7 +128,7 @@ The parts are where VS Code has them.
 - The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
-- The panel at the bottom, with the tabs Problems and Terminal. Several terminals have a list of their own beside them.
+- The panel at the bottom, with the tabs Problems and Terminal. Several terminals have a list of their own beside them. Drag the bottom edge of the editor up to open the panel, and its top edge down to close it; the side bar and the agent panel open and close by their edges too.
 - The status bar: the branch, the number of errors and warnings (a click opens Problems), then the line and column (a click asks for a line), indent, encoding, line endings, the state of the language server and language, follow mode and the agent.
 
 ## Build and run

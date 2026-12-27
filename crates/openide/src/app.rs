@@ -14,8 +14,8 @@ use openide_agent::config::Config;
 use openide_agent::tools::no_rules_by;
 use openide_agent::workspace::Workspace;
 use rune::{
-    ClipboardContent, CloseResponse, Color, Cx, El, FileDialogOptions, FileDialogResult, Key,
-    KeyEvent, Mods, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
+    ClipboardContent, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, FileDialogResult,
+    Key, KeyEvent, Mods, Phase, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView};
@@ -182,6 +182,8 @@ pub struct Ide {
     pub panel_open: bool,
     /// The editor's share of the height, while the panel shows.
     pub panel_split: f32,
+    /// The edge of a closed side bar or agent panel is being pulled: its grip must stay for that.
+    pub pulling: bool,
     /// Columns and rows that fit the panel.
     pub terminal_size: (u16, u16),
     pub terminal_focused: bool,
@@ -349,6 +351,7 @@ impl Ide {
             panel: Panel::default(),
             panel_open: false,
             panel_split: 0.62,
+            pulling: false,
             terminal_size: (80, 24),
             terminal_focused: false,
             wheel_rest: 0.0,
@@ -1877,6 +1880,45 @@ fn card(section: El, k: &Kit) -> El {
         .child(section.grow(1.0).min_h(0.0))
 }
 
+/// The least height of the panel. As with the side panes, half of it is where a drag closes it.
+const MIN_PANEL: f32 = 100.0;
+
+/// The edge above the panel was dragged to this share of `room`, open or not.
+fn drag_panel(s: &mut Ide, share: f32, room: f32, tx: &mut Tx) {
+    if (1.0 - share) * room < MIN_PANEL / 2.0 {
+        if s.panel_open {
+            run_command(s, "workbench.action.closePanel", tx);
+        }
+        return;
+    }
+    s.panel_split = share.min(1.0 - MIN_PANEL / room);
+    if !s.panel_open {
+        s.toggle_panel();
+        // Only a command takes the keyboard along.
+        s.effects.retain(|e| !matches!(e, Effect::Focus(_)));
+    }
+}
+
+/// Pulls a closed side pane out of the window's edge: `SplitView` has a grip for open ones only.
+/// `way` is where the pane grows to.
+fn edge_grip(key: &'static str, pane: fn(&mut Ide) -> &mut PaneState, way: f32) -> El {
+    el().key(key)
+        .w(GAP)
+        .cursor(Cursor::ResizeColumn)
+        .fill(Color::TRANSPARENT)
+        .a11y_hidden()
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .on_drag(move |s: &mut Ide, d, _| {
+            s.pulling = d.phase != Phase::Up;
+            match d.phase {
+                Phase::Move => pane(s).drag_to(d.dx * way),
+                Phase::Up if d.cancelled() => pane(s).set_open(false),
+                _ => {}
+            }
+        })
+}
+
 pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let dark = s.cfg.dark.unwrap_or(cx.system_dark());
     let k = kit(dark);
@@ -1889,7 +1931,12 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         true => col().pb(GAP).child(card(panel, k)),
         false => panel,
     };
-    let share = if s.panel_open { s.panel_split } else { 1.0 };
+    let room = cx.layout_size("panel/split").map_or(0.0, |z| z[1] - GAP);
+    let share = match s.panel_open {
+        true if room > MIN_PANEL => s.panel_split.min(1.0 - MIN_PANEL / room),
+        true => s.panel_split,
+        false => 1.0,
+    };
     let mut main = SplitPane::vertical(share, card(editor, k), panel)
         .key("panel/split")
         .handle_key("panel/resize")
@@ -1899,9 +1946,9 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .handle_size(GAP)
         .divider_color(Color::TRANSPARENT)
         .active_color(Color::TRANSPARENT)
-        .disabled(!s.panel_open)
-        .min_sizes(120.0, if s.panel_open { 100.0 + GAP } else { 0.0 })
-        .on_change(|s: &mut Ide, share| s.panel_split = share)
+        // The panel's own minimum would keep a drag from closing it: `drag_panel` sees to that.
+        .min_first(120.0)
+        .on_change_tx(move |s: &mut Ide, share, tx| drag_panel(s, share, room, tx))
         .build(k);
     editor::leaves_keyboard(&mut main, "panel/resize");
     let menus = menu_bar::view(s, k, &mut layer);
@@ -1943,7 +1990,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let mut plain = k.clone();
     plain.c.bg_base = k.c.bg_deep;
     plain.c.border_muted = Color::TRANSPARENT;
-    let panes = SplitView::new(main)
+    let mut panes = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side)
         .inspector(&s.right, |s: &mut Ide| &mut s.right, agent)
         .titlebar(false)
@@ -1951,12 +1998,26 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .sidebar_padding(0.0, 0.0)
         .region_labels(side_label, "Agent")
         .build(&plain);
+    for grip in ["sidebar-grip", "inspector-grip"] {
+        editor::leaves_keyboard(&mut panes, grip);
+    }
+    // Beside the activity bar's buttons, and in the gap at the window's edge.
+    let left = (!s.sidebar.is_open() || s.pulling).then(|| {
+        let grip = edge_grip("side/pull", |s| &mut s.sidebar, 1.0);
+        grip.pin(Some(ACTIVITY - GAP), Some(0.0), None, Some(0.0))
+    });
+    let right = (!s.right.is_open() || s.pulling).then(|| {
+        let grip = edge_grip("agent/pull", |s| &mut s.right, -1.0);
+        grip.pin(None, Some(0.0), Some(0.0), Some(0.0))
+    });
     let middle = row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(activity_bar(s, k))
-        .child(col().grow(1.0).min_w(0.0).h_full().child(panes));
+        .child(col().grow(1.0).min_w(0.0).h_full().child(panes))
+        .children(left)
+        .children(right);
     typing::view(s, cx, k, &mut layer);
     jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
@@ -1993,6 +2054,9 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     .overlay_target("window")
 }
 
+/// Width of the activity bar.
+const ACTIVITY: f32 = 48.0;
+
 fn activity_bar(s: &Ide, k: &Kit) -> El {
     // `title` is the command that gives the label: an answer such as `openide.side.explorer` has none.
     // Not `IconButton::expanded`, which fills the button.
@@ -2026,7 +2090,7 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
         row().w_full().center().child(button).children(bar)
     };
     col()
-        .w(48.0)
+        .w(ACTIVITY)
         .h_full()
         .py(8.0)
         .gap(6.0)
@@ -3836,12 +3900,87 @@ mod tests {
         assert_eq!(marked(&f.ide), ["a.txt", "config.json", "b.txt", "c.txt"]);
     }
 
+    /// Drags what has this key by this much, and lets go.
+    fn pull(rt: &mut rune::Runtime<Ide>, key: &str, dx: f32, dy: f32) {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        for i in 1..=10 {
+            let part = i as f32 / 10.0;
+            rt.pointer_move(x + dx * part, y + dy * part);
+            rt.frame(0.05);
+        }
+        rt.pointer_up(x + dx, y + dy);
+        rt.frame(0.5);
+    }
+
     fn rect(rt: &rune::Runtime<Ide>, key: &str) -> [f32; 4] {
         let all = rt.elements();
         all.iter()
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap()
             .rect
+    }
+
+    #[test]
+    fn the_panel_opens_and_closes_by_its_edge() {
+        use crate::testing::{live_window, place};
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let mut rt = live_window(f.ide);
+        // A little is not meant.
+        pull(&mut rt, "panel/resize", 0.0, -40.0);
+        assert!(!rt.state.panel_open && rt.state.terminals.is_empty());
+        for closed_by in [160.0, 400.0] {
+            pull(&mut rt, "panel/resize", 0.0, -200.0);
+            assert!(rt.state.panel_open && rt.state.terminals.len() == 1);
+            assert_eq!(place(&mut rt), Place::Editor);
+            let [_, y, _, h] = rect(&rt, "terminal/panel");
+            assert!((h + GAP - 200.0).abs() < 1.0, "{h}");
+            // The gap is the grip, and there is one below too.
+            let [_, top, _, height] = rect(&rt, "editor/pane");
+            assert!((top + height + GAP - y).abs() < 1.0);
+            // Below its least height it stays at that until half of it.
+            pull(&mut rt, "panel/resize", 0.0, 130.0);
+            let low = rect(&rt, "terminal/panel")[3];
+            assert!((low + GAP - MIN_PANEL).abs() < 1.0, "{low}");
+            pull(&mut rt, "panel/resize", 0.0, -100.0);
+            pull(&mut rt, "panel/resize", 0.0, closed_by);
+            assert!(!rt.state.panel_open && rt.state.terminals.len() == 1);
+            assert_eq!(place(&mut rt), Place::Editor);
+        }
+        // With the keyboard in the panel it goes where the command puts it.
+        rt.update(|s, tx| run_command(s, "workbench.action.togglePanel", tx));
+        assert_eq!(place(&mut rt), Place::Terminal);
+        pull(&mut rt, "panel/resize", 0.0, 400.0);
+        assert!(!rt.state.panel_open);
+        assert_eq!(place(&mut rt), Place::Editor);
+    }
+
+    #[test]
+    fn the_side_panes_open_and_close_by_their_edges() {
+        use crate::testing::{live_window, place};
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let mut rt = live_window(f.ide);
+        for (open, closed, way) in [
+            ("sidebar-grip", "side/pull", 1.0),
+            ("inspector-grip", "agent/pull", -1.0),
+        ] {
+            let pane = move |s: &Ide| if way > 0.0 { s.sidebar } else { s.right };
+            pull(&mut rt, open, -350.0 * way, 0.0);
+            assert!(!pane(&rt.state).is_open(), "{open}");
+            assert_eq!(place(&mut rt), Place::Editor);
+            pull(&mut rt, closed, 40.0 * way, 0.0);
+            assert!(!pane(&rt.state).is_open() && !rt.state.pulling);
+            pull(&mut rt, closed, 300.0 * way, 0.0);
+            assert!(pane(&rt.state).is_open() && !rt.state.pulling);
+            assert_eq!(pane(&rt.state).width(), 300.0);
+            assert!(rt.find(closed).is_none());
+            assert_eq!(place(&mut rt), Place::Editor);
+        }
+        // What the question about a command goes by.
+        let panel = rect(&rt, "agent/panel")[2];
+        assert_eq!(panel, rt.state.right.width() - 2.0 * GAP);
     }
 
     #[test]

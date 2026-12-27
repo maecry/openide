@@ -166,6 +166,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - `side/title` is there once, for the view that shows: `app::side_title(name, k)`. The explorer behind another view has none.
 - Each section is a card (`app::card`) with `app::GAP` around it, all in `app::view`. The gaps are in the panes: a side bar's content is `GAP` and 8 points of padding narrower than
   `PaneState::width()`, the agent panel's `2 * GAP`. So ask `layout_size` for a width. The card's border covers the first point at its edges.
+- The gap above the panel, or below the editor while it is closed, is the grip `panel/resize`; `drag_panel` opens and closes. A closed side pane has a grip of ours at the window's
+  edge, `side/pull` and `agent/pull` (`edge_grip`), an open one `SplitView`'s `sidebar-grip` and `inspector-grip`. No drag moves the keyboard into what it opens.
 - `Ide::files_closed`: the tree is hidden then, but still there. `show_side(Side::Explorer)` opens it, so go through that before the focus goes to `explorer/tree`.
 - Another view of the bottom panel is another entry of `views` in `terminal_view::header`, keyed `panel/tab-<name>`.
 - The editor's `TabStrip` gets a `Kit` of its own with `pressed` as the editor's background: it lays that over the active tab. `TabItem::decorate` gets the finished `t-<id>`, with `pill`
