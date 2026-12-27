@@ -347,6 +347,21 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - The agent's `write_file` is refused for a file not read whole since it last changed (`Agent::seen`), before any question.
 - Follow mode may read a file between two saves and take that in after the second: `Follow::is_past_save` knows the first.
 
+## Language servers
+- `lsp/transport.rs` is the program and its pipes, `lsp/client.rs` one server. `Conn::start(Launch { .. }, ide.wake_handle())` returns at once, `Client::new(name, conn, root, now)`
+  sends `initialize`. Send nothing else until `Event::Ready`: the client does not hold it back.
+- `Client::pump(now)` is the only place where anything happens, limits too, and nothing wakes for a limit: whoever has requests open needs a timer. `true` means there
+  may be more: call `wake_handle()`. A request carries an `Ask` that comes back in `Event::Reply`: put the path and text it was about into it. No event at all comes
+  for a request that ran out of time, was cancelled or outdated, or was open as the server stopped.
+- `Launch::program` is absolute, from `find_program`. Never build a `cmd /c` line for a `.cmd` server: Rust quotes for it, and refuses what it cannot quote.
+- End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread.
+  A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
+- Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
+  through `transport::short`.
+- `lsp_types::Uri` has no paths: use `uri::uri_of` and `uri::path_of`. A `\\?\UNC\..` folder comes back as `\\server\share\..`.
+- The fake server: `lsp/fake.rs` (its script is described there) on a thread over `std::io::pipe()`, or the example `fake_lsp <script.json>`, whose script also takes
+  `log` and `child`. `cargo test <name>` does not build examples: get the program from a function like `fake_lsp()` in `client.rs`, never from a guessed path.
+
 ## Follow mode
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
   open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write

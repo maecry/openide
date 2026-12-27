@@ -1,0 +1,634 @@
+//! The pipes to a language server: frames, the program, and the threads that read and write.
+
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use openide_agent::tools::{self, Group, prepare};
+use regex::Regex;
+use serde_json::Value;
+
+use crate::agent_panel::visible;
+use crate::app::Wake;
+
+/// Of one message, in bytes.
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const MAX_HEADER: usize = 8 * 1024;
+/// Messages read and not yet taken. Then the reader waits, and so the server.
+// shortcut: counts messages, not bytes, so 256 huge ones still fit; count bytes if that ever matters.
+const MAX_UNREAD: usize = 256;
+/// Of the end of what the server says on stderr.
+const MAX_STDERR: usize = 8 * 1024;
+/// Of a text from a server that is shown, in bytes.
+const MAX_ERROR: usize = 200;
+const RUSTUP_LIMIT: Duration = Duration::from_secs(10);
+const TURN: Duration = Duration::from_millis(20);
+/// How often a quiet server is looked at, whether it still runs.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// Cuts what a server writes into messages.
+#[derive(Default)]
+pub struct Frames {
+    buffer: Vec<u8>,
+    /// Of the body that comes next, once its header is read.
+    length: Option<usize>,
+}
+
+impl Frames {
+    /// After an error there is no telling where the next message starts.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Value>, String> {
+        self.buffer.extend_from_slice(bytes);
+        let mut messages = Vec::new();
+        let mut at = 0;
+        loop {
+            let rest = &self.buffer[at..];
+            if let Some(length) = self.length {
+                let Some(body) = rest.get(..length) else {
+                    break;
+                };
+                let message = serde_json::from_slice(body);
+                messages.push(message.map_err(|e| format!("It sent a broken message: {e}"))?);
+                self.length = None;
+                at += length;
+            } else {
+                let end = rest
+                    .windows(4)
+                    .take(MAX_HEADER)
+                    .position(|w| w == b"\r\n\r\n");
+                let Some(end) = end else {
+                    if rest.len() > MAX_HEADER {
+                        return Err("It sent a header that is too long.".into());
+                    }
+                    break;
+                };
+                self.length = Some(length_in(&rest[..end])?);
+                at += end + 4;
+            }
+        }
+        self.buffer.drain(..at);
+        Ok(messages)
+    }
+}
+
+fn length_in(header: &[u8]) -> Result<usize, String> {
+    let header = String::from_utf8_lossy(header);
+    let length = header.split("\r\n").find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let is_it = name.trim().eq_ignore_ascii_case("content-length");
+        is_it.then(|| value.trim().parse::<usize>().ok())?
+    });
+    match length {
+        Some(n) if n <= MAX_FRAME => Ok(n),
+        Some(_) => Err("It sent a message that is too long.".into()),
+        None => Err("It sent a message without a length.".into()),
+    }
+}
+
+pub enum Incoming {
+    Message(Value),
+    /// The last one: why there are no more. Fit to be shown.
+    Closed(String),
+}
+
+pub struct Launch {
+    /// An absolute path.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub root: PathBuf,
+    /// Variables that hold API keys.
+    pub scrub_env: Vec<String>,
+}
+
+enum Process {
+    Starting,
+    Running(Child, Group),
+    /// Ended by us, or there never was one. What is about to start must not.
+    Over,
+}
+
+/// The two pipes to a server, and its program if `start` made it. Dropping it ends the program and
+/// all that it started.
+pub struct Conn {
+    pub incoming: Receiver<Incoming>,
+    outgoing: Sender<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+    process: Arc<Mutex<Process>>,
+}
+
+/// What the threads have of a `Conn`.
+struct Ends {
+    to_app: ToApp,
+    from_app: Receiver<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+    process: Arc<Mutex<Process>>,
+}
+
+#[derive(Clone)]
+struct ToApp(SyncSender<Incoming>, Wake);
+
+impl ToApp {
+    /// False if nobody listens any more. Wakes for each message: with the channel full, a wake
+    /// after several would never come.
+    fn send(&self, incoming: Incoming) -> bool {
+        let sent = self.0.send(incoming).is_ok();
+        (self.1)();
+        sent
+    }
+}
+
+impl Conn {
+    /// Returns at once: a thread starts the program. If that fails, `Closed` says so.
+    pub fn start(l: Launch, wake: Wake) -> Conn {
+        let (conn, ends) = Conn::new(Process::Starting, wake);
+        thread::spawn(move || {
+            let to_app = ends.to_app.clone();
+            let why = run(&l, ends);
+            to_app.send(Incoming::Closed(why));
+        });
+        conn
+    }
+
+    pub fn over(
+        read: impl Read + Send + 'static,
+        write: impl Write + Send + 'static,
+        wake: Wake,
+    ) -> Conn {
+        let (conn, ends) = Conn::new(Process::Over, wake);
+        let to_app = ends.to_app.clone();
+        thread::spawn(move || write_all(write, ends));
+        thread::spawn(move || {
+            let why = read_all(read, &to_app).unwrap_or_else(|| ENDED.into());
+            to_app.send(Incoming::Closed(why));
+        });
+        conn
+    }
+
+    fn new(process: Process, wake: Wake) -> (Conn, Ends) {
+        let (to_app, incoming) = sync_channel(MAX_UNREAD);
+        let (outgoing, from_app) = channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let process = Arc::new(Mutex::new(process));
+        let ends = Ends {
+            to_app: ToApp(to_app, wake),
+            from_app,
+            waiting: waiting.clone(),
+            process: process.clone(),
+        };
+        let conn = Conn {
+            incoming,
+            outgoing,
+            waiting,
+            process,
+        };
+        (conn, ends)
+    }
+
+    /// Never waits. What is sent before the program runs goes to it once it does.
+    pub fn send(&self, message: &Value) {
+        let body = message.to_string();
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        self.waiting.fetch_add(frame.len(), Ordering::Relaxed);
+        // Fails only once the pipe is closed, and then `Closed` comes.
+        let _ = self.outgoing.send(frame);
+    }
+
+    /// Bytes that are not written yet.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the program has ended by itself, or for `limit`.
+    pub fn wait(&self, limit: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < limit
+            && let Process::Running(child, _) = &mut *lock(&self.process)
+            && let Ok(None) = child.try_wait()
+        {
+            thread::sleep(TURN);
+        }
+    }
+}
+
+impl Drop for Conn {
+    /// Blocks for as long as ending a process takes.
+    fn drop(&mut self) {
+        end(&mut lock(&self.process));
+    }
+}
+
+/// Also for a program that has ended by itself: what it started may still run. With the lock held,
+/// so that whoever comes next finds nothing left.
+fn end(process: &mut Process) {
+    if let Process::Running(mut child, group) = std::mem::replace(process, Process::Over) {
+        group.kill(&mut child);
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const ENDED: &str = "It ended.";
+
+/// Starts the program and reads from it until it ends. Gives the reason.
+fn run(l: &Launch, ends: Ends) -> String {
+    let failed =
+        |e: std::io::Error| format!("It could not be started: {}", filter_stderr(&e.to_string()));
+    let over = || matches!(*lock(&ends.process), Process::Over);
+    // A relative one could be a program that lies in the folder.
+    if !l.program.is_absolute() {
+        return "It could not be started: its path is not absolute.".into();
+    }
+    if let Some(rustup) = rustup_beside(&l.program)
+        && !rustup_has_it(&rustup, l, over)
+    {
+        return "rustup has no rust-analyzer for this folder. To add it, run: rustup component add rust-analyzer".into();
+    }
+    if over() {
+        return ENDED.into();
+    }
+    let mut server = command(&l.program, l);
+    server
+        .args(&l.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, group) = match tools::start(&mut server) {
+        Ok(started) => started,
+        Err(e) => return failed(e),
+    };
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let mut process = lock(&ends.process);
+    if matches!(*process, Process::Over) {
+        // Dropped in the meantime.
+        drop(process);
+        group.kill(&mut child);
+        return ENDED.into();
+    }
+    *process = Process::Running(child, group);
+    drop(process);
+    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+        return ENDED.into();
+    };
+
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done) = channel::<()>();
+    let tail = said.clone();
+    thread::spawn(move || {
+        let _done_tx = done_tx;
+        keep_tail(stderr, &tail);
+    });
+    let to_app = ends.to_app.clone();
+    thread::spawn(move || write_all(stdin, ends));
+    if let Some(why) = read_all(stdout, &to_app) {
+        return why;
+    }
+    // Bounded: what the server started may keep the pipe open.
+    let _ = done.recv_timeout(Duration::from_millis(500));
+    let said = filter_stderr(&String::from_utf8_lossy(&lock(&said)));
+    if said.is_empty() { ENDED.into() } else { said }
+}
+
+/// `program` in the folder, with the environment every server gets.
+fn command(program: &Path, l: &Launch) -> Command {
+    let mut command = Command::new(program);
+    prepare(&mut command, &l.scrub_env);
+    command
+        .current_dir(&l.root)
+        // Else a `.cmd` wrapper runs a `node.exe` that lies in the (untrusted) folder.
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    command
+}
+
+/// The rustup for which `program` is only a stand-in.
+fn rustup_beside(program: &Path) -> Option<PathBuf> {
+    let is_it = program.file_stem()?.eq_ignore_ascii_case("rust-analyzer");
+    is_it.then(|| program_in(program.parent()?, "rustup"))?
+}
+
+/// Whether the toolchain of the folder has a rust-analyzer. The stand-in might install a toolchain
+/// that the folder names.
+fn rustup_has_it(rustup: &Path, l: &Launch, over: impl Fn() -> bool) -> bool {
+    let mut which = command(rustup, l);
+    which
+        .args(["which", "rust-analyzer"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok((mut child, group)) = tools::start(&mut which) else {
+        return false;
+    };
+    let start = Instant::now();
+    while start.elapsed() < RUSTUP_LIMIT && !over() {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => thread::sleep(TURN),
+            Err(_) => break,
+        }
+    }
+    group.kill(&mut child);
+    false
+}
+
+/// Gives the reason if the server broke the rules, `None` if the pipe is closed.
+fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
+    let mut frames = Frames::default();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let n = match read.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        match frames.feed(&chunk[..n]) {
+            Ok(messages) => {
+                for message in messages {
+                    if !to_app.send(Incoming::Message(message)) {
+                        return None;
+                    }
+                }
+            }
+            Err(why) => return Some(why),
+        }
+    }
+}
+
+/// Ends once the `Conn` is dropped, which closes the server's input. Sees to it, too, that the
+/// pipes of a program that has ended close: what it started may hold them open.
+fn write_all(mut write: impl Write, ends: Ends) {
+    loop {
+        let frame = match ends.from_app.recv_timeout(LOOK) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => {
+                let process = &mut *lock(&ends.process);
+                if let Process::Running(child, _) = process
+                    && let Ok(Some(_)) = child.try_wait()
+                {
+                    end(process);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if write
+            .write_all(&frame)
+            .and_then(|()| write.flush())
+            .is_err()
+        {
+            // If it has ended, the reader has the better reason, and its `Closed` comes first.
+            thread::sleep(Duration::from_secs(1));
+            let why = "It does not read any more.".to_owned();
+            ends.to_app.send(Incoming::Closed(why));
+            return;
+        }
+        ends.waiting.fetch_sub(frame.len(), Ordering::Relaxed);
+    }
+}
+
+fn keep_tail(mut read: impl Read, tail: &Mutex<Vec<u8>>) {
+    let mut chunk = [0; 4096];
+    while let Ok(n @ 1..) = read.read(&mut chunk) {
+        let mut tail = lock(tail);
+        tail.extend_from_slice(&chunk[..n]);
+        let extra = tail.len().saturating_sub(MAX_STDERR);
+        tail.drain(..extra);
+    }
+}
+
+/// Looks only in the absolute folders of `path`, so never in the working directory.
+pub fn find_program(name: &str, path: &OsStr) -> Option<PathBuf> {
+    // Joined to a folder, a path would lead out of it.
+    if Path::new(name).file_name() != Some(name.as_ref()) {
+        return None;
+    }
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| program_in(&dir, name))
+}
+
+fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let ends: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    let mut files = ends.iter().map(|end| dir.join(format!("{name}{end}")));
+    files.find(|file| file.is_file())
+}
+
+/// What of a server's stderr may be shown: the last line that is not empty, without colours and
+/// control characters, the home folder as `~`, at most 200 bytes.
+pub fn filter_stderr(text: &str) -> String {
+    let escapes = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\n]*(?:\x07|\x1b\\)?|.)?";
+    let escapes = Regex::new(escapes).expect("a valid pattern");
+    let text = escapes.replace_all(text, "");
+    let lines = text.split(['\n', '\r']).rev().map(|line| {
+        let line = line.replace('\t', " ").replace(char::is_control, "");
+        line.trim().to_owned()
+    });
+    let line = lines.into_iter().find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    match std::env::home_dir().and_then(|home| home_pattern(&home)) {
+        Some(home) => short(&home.replace_all(&line, "~")),
+        None => short(&line),
+    }
+}
+
+/// The folder with either kind of separator, also doubled as in a text in quotes.
+fn home_pattern(home: &Path) -> Option<Regex> {
+    let home = home.to_str()?.trim_end_matches(['/', '\\']);
+    let parts: Vec<_> = home.split(['/', '\\']).map(regex::escape).collect();
+    let case = if cfg!(windows) { "(?i)" } else { "" };
+    let pattern = format!("{case}{}", parts.join(r"[/\\]+"));
+    (parts.len() > 1).then(|| Regex::new(&pattern).ok())?
+}
+
+/// A text from a server, fit to be shown.
+pub fn short(text: &str) -> String {
+    let cut = |text: &str| text[..text.floor_char_boundary(MAX_ERROR)].to_owned();
+    // First too, as it may be long.
+    cut(&visible(&cut(text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn frame(header: &str, body: &str) -> Vec<u8> {
+        format!("{header}\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn frames_split_and_join() {
+        let one = frame("Content-Length: 7", r#"{"a":1}"#);
+        let mut frames = Frames::default();
+        for (i, b) in one.iter().enumerate() {
+            let got = frames.feed(&[*b]).unwrap();
+            assert_eq!(got.len(), usize::from(i + 1 == one.len()));
+        }
+        let other = "content-LENGTH:2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8";
+        let two = [one, frame(other, "[]"), b"Content-".to_vec()].concat();
+        assert_eq!(frames.feed(&two).unwrap(), [json!({"a": 1}), json!([])]);
+        let rest = frames.feed(b"Length: 1\r\n\r\n3").unwrap();
+        assert_eq!(rest, [json!(3)]);
+    }
+
+    #[test]
+    fn bad_frames_are_errors() {
+        for bad in [
+            frame("Content-Type: x", "{}"),
+            frame("Content-Length: x", "{}"),
+            frame("Content-Length: -1", "{}"),
+            frame("Content-Length: 99999999999", "{}"),
+            frame(&format!("Content-Length: {}", MAX_FRAME + 1), "{}"),
+            vec![b'x'; 9 * 1024],
+            frame(
+                &format!("Content-Length: 2\r\nx: {}", "x".repeat(9 * 1024)),
+                "{}",
+            ),
+            frame("Content-Length: 3", "{a}"),
+            frame("Content-Length: 1", "\u{1}"),
+        ] {
+            let start = String::from_utf8_lossy(&bad[..bad.len().min(40)]).into_owned();
+            assert!(Frames::default().feed(&bad).is_err(), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_length_counts_bytes() {
+        let two = [
+            frame("Content-Length: 4", "\"é\""),
+            frame("Content-Length: 1", "1"),
+        ];
+        let got = Frames::default().feed(&two.concat()).unwrap();
+        assert_eq!(got, [json!("é"), json!(1)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn find_program_ignores_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // The working directory of a test is the crate's: a folder below it can be named from there.
+        let here = tempfile::tempdir_in(".").unwrap();
+        for d in [dir.path(), here.path()] {
+            fs::write(d.join("x.cmd"), "").unwrap();
+        }
+        let relative = Path::new(".").join(here.path().file_name().unwrap());
+        assert!(relative.join("x.cmd").is_file());
+        let path = std::env::join_paths([Path::new("."), &relative, dir.path()]).unwrap();
+        assert_eq!(find_program("x", &path), Some(dir.path().join("x.cmd")));
+        fs::write(dir.path().join("x.exe"), "").unwrap();
+        assert_eq!(find_program("x", &path), Some(dir.path().join("x.exe")));
+        assert_eq!(find_program("y", &path), None);
+        assert_eq!(find_program(r"..\x", &path), None);
+        assert_eq!(
+            find_program("x", std::env::join_paths([relative]).unwrap().as_ref()),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_stderr_cases() {
+        assert_eq!(filter_stderr("\x1b[31mbad\x1b[0m\n\n"), "bad");
+        assert_eq!(
+            filter_stderr("first\r\nbad\u{7}\tone\u{202e}\r\n\x1b[0m\n"),
+            "bad one<U+202E>"
+        );
+        assert_eq!(filter_stderr("\x1b]0;title\x07bad"), "bad");
+        assert_eq!(filter_stderr(" \n\n"), "");
+        assert_eq!(filter_stderr(&"x".repeat(300)).len(), 200);
+        let home = std::env::home_dir().unwrap();
+        let home = home.to_str().unwrap();
+        for shown in [
+            home.to_owned(),
+            home.replace('\\', "/"),
+            home.replace('\\', r"\\"),
+        ] {
+            let text = filter_stderr(&format!("no file {shown}/a.rs"));
+            assert_eq!(text, "no file ~/a.rs");
+        }
+        // Replaced before the text is cut.
+        let text = filter_stderr(&format!("{}{home}", "x".repeat(195)));
+        assert_eq!(text, format!("{}~", "x".repeat(195)));
+    }
+
+    #[test]
+    fn only_the_end_of_stderr_is_kept() {
+        let text = format!("{}end", "x".repeat(100_000));
+        let tail = Mutex::new(Vec::new());
+        keep_tail(text.as_bytes(), &tail);
+        let tail = tail.into_inner().unwrap();
+        assert!(tail.len() == MAX_STDERR && tail.ends_with(b"end"));
+    }
+
+    #[test]
+    fn each_message_wakes_the_app() {
+        let (woke, wakes) = channel();
+        let two = frame("Content-Length: 1", "1").repeat(2);
+        let wake = Arc::new(move || woke.send(()).unwrap_or_default());
+        let conn = Conn::over(std::io::Cursor::new(two), std::io::sink(), wake);
+        for last in [false, false, true] {
+            wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+            let got = conn.incoming.try_recv().unwrap();
+            assert_eq!(matches!(got, Incoming::Closed(_)), last);
+        }
+    }
+
+    fn closed(program: PathBuf, root: &Path) -> String {
+        let launch = Launch {
+            program,
+            args: Vec::new(),
+            root: root.to_owned(),
+            scrub_env: Vec::new(),
+        };
+        let conn = Conn::start(launch, Arc::new(|| ()));
+        match conn.incoming.recv_timeout(Duration::from_secs(20)) {
+            Ok(Incoming::Closed(why)) => why,
+            _ => panic!("not closed"),
+        }
+    }
+
+    #[test]
+    fn a_program_that_does_not_run_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let why = closed(dir.path().join("none.exe"), dir.path());
+        assert!(why.starts_with("It could not be started: "), "{why}");
+        assert!(closed("none.exe".into(), dir.path()).contains("not absolute"));
+        if cfg!(windows) {
+            let program = dir.path().join("a.cmd");
+            fs::write(
+                &program,
+                "@echo first>&2\r\n@echo no toolchain>&2\r\n@exit /b 1\r\n",
+            )
+            .unwrap();
+            assert_eq!(closed(program, dir.path()), "no toolchain");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_rustup_proxy_without_the_server_is_not_started() {
+        for (code, runs) in [(1, false), (0, true)] {
+            let (bin, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let rustup = format!("@>asked echo %* %RUSTUP_AUTO_INSTALL%\r\n@exit /b {code}\r\n");
+            fs::write(bin.path().join("rustup.cmd"), rustup).unwrap();
+            let server = bin.path().join("rust-analyzer.cmd");
+            fs::write(&server, "@echo x>started\r\n").unwrap();
+            let why = closed(server, root.path());
+            assert_eq!(why.contains("rustup component add"), !runs, "{why}");
+            assert_eq!(root.path().join("started").exists(), runs);
+            let asked = fs::read_to_string(root.path().join("asked")).unwrap();
+            assert_eq!(asked.trim(), "which rust-analyzer 0");
+        }
+    }
+}
