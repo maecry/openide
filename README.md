@@ -1,4 +1,4 @@
-# OpenIDE
+# <img src="crates/openide/assets/icon/icon.png" width="36" alt=""> OpenIDE
 
 **A native code editor laid out like VS Code, with an AI agent built in.** It is written in Rust, drawn on the GPU by [Rune](https://github.com/anomalyco/rune), Anomaly's UI library, and wears the opencode theme. There is no browser engine inside.
 

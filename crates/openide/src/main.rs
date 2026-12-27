@@ -55,6 +55,8 @@ fn init() -> app::Ide {
 
 fn main() {
     rune::fast_exit(openide_agent::tools::start_no_more);
+    // The window's and the taskbar's icon; the file's own icon in Explorer needs a resource.
+    rune::set_app_icon(&include_bytes!("../assets/icon/icon.png")[..]).ok();
     App::new(AppSpec {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
