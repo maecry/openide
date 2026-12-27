@@ -16,16 +16,20 @@ pub use openide_agent::workspace::TEMP;
 use openide_agent::workspace::Workspace;
 
 use crate::agent_panel::visible;
-use crate::app::{Confirm, Effect, Ide, Overlay, name};
+use crate::app::{Confirm, EDITOR, Effect, Ide, Overlay, name};
 use crate::doc::{Eol, MAX_LEN, normalise};
 use crate::file_ops::rename_new;
 #[cfg(windows)]
 use crate::file_ops::wide;
 use crate::follow::text_hash;
+use crate::lsp::transport::short;
+use crate::save::same_file;
 use crate::search::{Hit, Matcher, Stamp};
-use crate::text_pos::{Change, Unit, apply};
+use crate::text_pos::{Change, Unit, apply, apply_exact};
 
 const MAX_FILES: usize = 2_000;
+/// What `bulk_edit` is told for a new name of a symbol: all files are changed or none.
+pub const RENAME: &str = "Rename";
 pub const BUSY: &str = "Still writing files. Try again in a moment.";
 pub const COMMITTING: &str = "Git is still committing. Try again in a moment.";
 
@@ -39,6 +43,7 @@ pub struct FileEdit {
     pub unit: Unit,
     /// If set, each change is for a match of this, in bytes, and its `new` is what the user typed.
     /// `$1` in that is filled in as the change is made, and a match that is gone is passed over.
+    /// If not, each place must be in the text exactly.
     pub matcher: Option<Matcher>,
 }
 
@@ -49,8 +54,15 @@ pub struct Bulk {
     pub asked: Option<(Vec<FileEdit>, usize)>,
     /// "Replace": what the last job was started for.
     what: &'static str,
+    /// The name that the user typed, for the question of a `RENAME`. A server may put in more.
+    pub new_name: String,
+    /// A `RENAME` that the user has agreed to, while its files are looked at.
+    checking: Option<Receiver<Checked>>,
     job: Option<Job>,
 }
+
+/// The edits, and the file that cannot be changed if there is one.
+type Checked = (Vec<FileEdit>, Option<(PathBuf, Left)>);
 
 struct Job {
     done: Receiver<(PathBuf, Outcome, Vec<String>)>,
@@ -137,7 +149,10 @@ impl Tally {
             out += &format!(" {files} left alone because {they} changed: {names}.");
         }
         if self.skipped > 0 || !self.changed.is_empty() {
-            out += " Search again.";
+            out += match what {
+                RENAME => " The old name is still there.",
+                _ => " Search again.",
+            };
         }
         if !self.failed.is_empty() {
             let files = count(self.failed.len(), "file");
@@ -570,23 +585,27 @@ pub fn change(text: &str, edit: &FileEdit) -> Result<(String, usize, usize), Lef
     if changes.is_empty() {
         return Err(Left::Changed);
     }
-    let new = apply(text, changes, edit.unit).map_err(|e| Left::Failed(e.to_owned()))?;
+    let make = if edit.matcher.is_some() {
+        apply
+    } else {
+        apply_exact
+    };
+    let new = make(text, changes, edit.unit).map_err(|e| Left::Failed(e.to_owned()))?;
     if new.len() as u64 > MAX_LEN {
         return Err(Left::Failed("it would be larger than 5 MB".to_owned()));
     }
     Ok((new, changes.len(), edit.changes.len() - changes.len()))
 }
 
-fn change_file(
-    system: &System,
-    ws: &Workspace,
-    edit: &FileEdit,
-    kept: &mut Vec<String>,
-) -> Outcome {
-    let failed = |e: io::Error| match damage(&e) {
+fn failed(e: io::Error) -> Left {
+    match damage(&e) {
         Some(why) => Left::Damaged(why.to_string()),
         None => Left::Failed(e.to_string()),
-    };
+    }
+}
+
+/// The real path of a file, and what `change` makes of it. Fails if the file may not be written.
+fn change_read(ws: &Workspace, edit: &FileEdit) -> Result<(PathBuf, (String, usize, usize)), Left> {
     let path = ws.resolve(&edit.path.to_string_lossy()).map_err(|e| {
         let entry = edit.path.symlink_metadata();
         match entry.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
@@ -604,7 +623,24 @@ fn change_file(
     File::options().write(true).open(&path).map_err(failed)?;
     let bytes = fs::read(&path).map_err(failed)?;
     let text = String::from_utf8(bytes).map_err(|_| Left::Changed)?;
-    let (new, places, skipped) = change(&text, edit)?;
+    // A server that reads the file itself may take the mark off, and count that line without it.
+    let on_first = |c: &Change| c.start.line == 0;
+    let by_server = edit.matcher.is_none() && edit.buffer.is_none();
+    if by_server && text.starts_with('\u{feff}') && edit.changes.iter().any(on_first) {
+        let why =
+            "it begins with a byte order mark, so the places in its first line are not certain";
+        return Err(Left::Failed(why.to_owned()));
+    }
+    Ok((path, change(&text, edit)?))
+}
+
+fn change_file(
+    system: &System,
+    ws: &Workspace,
+    edit: &FileEdit,
+    kept: &mut Vec<String>,
+) -> Outcome {
+    let (path, (new, places, skipped)) = change_read(ws, edit)?;
     if !write_over(system, &path, new.as_bytes(), edit.stamp, kept).map_err(failed)? {
         return Err(Left::Changed);
     }
@@ -617,6 +653,32 @@ fn change_file(
         places,
         skipped,
     })
+}
+
+/// Whether a part of `path` below `root` is a link. Goes down from the root, so that nothing is
+/// looked at that lies behind one: that may be on another computer.
+pub fn is_behind_link(root: &Path, path: &Path) -> bool {
+    let mut at = root.to_owned();
+    path.strip_prefix(root).is_ok_and(|rest| {
+        rest.iter().any(|part| {
+            at.push(part);
+            at.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+        })
+    })
+}
+
+/// Whether this file on disk can be changed as the edit says. Changes nothing.
+fn check(root: &Path, edit: &FileEdit) -> Result<(), Left> {
+    if is_behind_link(root, &edit.path) {
+        return Err(Left::Failed("it is behind a link".to_owned()));
+    }
+    let ws = Workspace::new(root).map_err(failed)?;
+    let (real, _) = change_read(&ws, edit)?;
+    match same_file(&real, &edit.path) {
+        true => Ok(()),
+        // Such as `GIT~1`, which was not taken for `.git`.
+        false => Err(Left::Failed("it has another name on disk".to_owned())),
+    }
 }
 
 /// Changes the files one by one. Stops only between two of them.
@@ -660,11 +722,12 @@ impl Bulk {
     }
 
     pub fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.checking.is_some()
     }
 
     /// For when the window goes: ends the job after the file it is at, and waits for that.
     pub fn stop(&mut self) {
+        self.checking = None;
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
             job.thread.join().ok();
@@ -691,16 +754,20 @@ impl Ide {
         if !ask {
             return self.start_bulk(edits);
         }
-        let mut new = visible(&first.new);
+        let mut new = visible(match what {
+            RENAME => &self.bulk.new_name,
+            _ => &first.new,
+        });
         if let Some((cut, _)) = new.char_indices().nth(60) {
             new.truncate(cut);
             new += "...";
         }
         let (mut places, mut files, mut unsaved) = (0, 0, 0);
-        let mut changed = Vec::new();
+        let (mut changed, mut named) = (Vec::new(), Vec::new());
         for edit in &edits {
             match self.find_target(edit) {
                 Ok(target) => {
+                    named.push(visible(&self.tab_id(&edit.path)));
                     places += edit.changes.len();
                     files += 1;
                     unsaved += usize::from(target.is_some());
@@ -713,7 +780,14 @@ impl Ide {
             return self.start_bulk(edits);
         }
         let (n, files) = (count(places, "place"), count(files, "file"));
-        let mut message = format!("{what} {n} in {files} with \"{new}\"?");
+        let (with, focus) = match what {
+            RENAME => ("to", EDITOR),
+            _ => ("with", "search/replace"),
+        };
+        let mut message = format!("{what} {n} in {files} {with} \"{new}\"?");
+        if what == RENAME {
+            message += &format!(" Files: {}.", list(&named));
+        }
         if !changed.is_empty() {
             let are = if changed.len() == 1 { "is" } else { "are" };
             message += &format!(
@@ -737,7 +811,7 @@ impl Ide {
                 (what, "openide.bulk.confirm"),
                 ("Cancel", "openide.confirm.cancel"),
             ],
-            focus: "search/replace",
+            focus,
         });
         // On the answer that changes nothing; Rune would take the cross in the corner.
         self.effects
@@ -750,8 +824,44 @@ impl Ide {
             return;
         }
         if let Some((edits, _)) = self.bulk.asked.take() {
-            self.start_bulk(edits);
+            match self.bulk.what {
+                RENAME => self.check_bulk(edits),
+                _ => self.start_bulk(edits),
+            }
         }
+    }
+
+    /// Looks at all the files on a thread before the first is changed.
+    fn check_bulk(&mut self, edits: Vec<FileEdit>) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        let on_disk = |edit| !matches!(self.find_target(edit), Ok(Some(_)));
+        let on_disk: Vec<_> = edits.iter().map(on_disk).collect();
+        let (tx, checked) = channel();
+        self.bulk.checking = Some(checked);
+        let wake = self.wake_handle();
+        std::thread::spawn(move || {
+            let mut on_disk = edits.iter().zip(on_disk).filter(|(_, on_disk)| *on_disk);
+            let bad =
+                on_disk.find_map(|(edit, _)| Some((edit.path.clone(), check(&root, edit).err()?)));
+            tx.send((edits, bad)).ok();
+            wake();
+        });
+    }
+
+    /// Changes the files if all of them can be, and those in the editor are still as they were.
+    fn take_checked(&mut self, (edits, bad): Checked) {
+        let gone = |edit: &FileEdit| Some((edit.path.clone(), self.find_target(edit).err()?));
+        let Some((path, why)) = bad.or_else(|| edits.iter().find_map(gone)) else {
+            return self.start_bulk(edits);
+        };
+        let why = match why {
+            Left::Changed => "it changed".to_owned(),
+            Left::Failed(why) | Left::Damaged(why) => short(&why),
+        };
+        let file = visible(&self.tab_id(&path));
+        self.notice = Some(format!("Nothing was renamed because of {file}: {why}."));
     }
 
     /// The unsaved document to change, or `None` to change the file on disk.
@@ -823,6 +933,20 @@ impl Ide {
     }
 
     pub fn pump_bulk(&mut self) -> bool {
+        if let Some(checked) = &self.bulk.checking {
+            let got = checked.try_recv();
+            if let Err(TryRecvError::Empty) = got {
+                return false;
+            }
+            self.bulk.checking = None;
+            match got {
+                Ok(got) => self.take_checked(got),
+                Err(_) => {
+                    self.notice = Some("Nothing was renamed: an error in OpenIDE.".to_owned());
+                }
+            }
+            return true;
+        }
         let Some(mut job) = self.bulk.job.take() else {
             return false;
         };

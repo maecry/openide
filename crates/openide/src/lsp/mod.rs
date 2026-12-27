@@ -2,6 +2,7 @@
 //! way is in `client.rs`.
 
 pub mod client;
+pub mod edits;
 #[cfg(test)]
 mod fake;
 pub mod jump;
@@ -142,6 +143,10 @@ pub struct Lsp {
     place_rows: Vec<(String, String)>,
     /// How many more the server named.
     more_places: usize,
+    /// The document that a rename or format is awaited for.
+    edits_for: Option<PathBuf>,
+    /// The document that the box for a new name is about, and the old name with its byte there.
+    renaming: Option<(PathBuf, usize, String)>,
 }
 
 impl Lsp {
@@ -553,6 +558,7 @@ impl Ide {
         lsp.ending.retain(|t| !t.is_finished());
         let (mut hit, mut more, mut stopped) = (false, false, Vec::new());
         let (mut ready, mut found, mut answers) = (false, Vec::new(), Vec::new());
+        let mut edits = Vec::new();
         for client in &mut lsp.clients {
             let (events, rest) = client.pump(now);
             more |= rest;
@@ -572,6 +578,9 @@ impl Ide {
                         if method == "textDocument/publishDiagnostics" =>
                     {
                         found.push((client.name.clone(), params));
+                    }
+                    Event::Reply(ask @ (Ask::Rename { .. } | Ask::Format { .. }), reply) => {
+                        edits.push((ask, reply));
                     }
                     Event::Reply(ask, Ok(reply)) => answers.push((ask, reply)),
                     // The user waits for these, and is told that there is nothing.
@@ -595,6 +604,11 @@ impl Ide {
                 _ => self.take_jump_answer(ask, &reply),
             }
         }
+        hit |= !edits.is_empty();
+        for (ask, reply) in edits {
+            self.take_edits(ask, reply);
+        }
+        hit |= self.check_edits();
         for name in stopped {
             self.server_stopped(name, now);
         }
@@ -1916,5 +1930,22 @@ mod tests {
             f.ide.cfg.language_servers[0].language.clear();
             assert_eq!(language(&f, &format!("a.{extension}")), is);
         }
+    }
+
+    #[test]
+    fn the_replaced_document_is_closed_for_its_server() {
+        let (mut f, log) = synced(&["a.rs", "b.rs"], json!(1));
+        let file = |f: &Fixture, name: &str| f.ide.folder.clone().unwrap().join(name);
+        f.ide.docs[0].preview = true;
+        f.ide.tick(Instant::now());
+        told(&mut f.ide, &log);
+        f.ide.preview_for_user(&file(&f, "b.rs"));
+        f.ide.tick(Instant::now());
+        assert_eq!(f.names(), ["b.rs"]);
+        assert_eq!(
+            short_of(&told(&mut f.ide, &log)),
+            ["didClose a.rs null", "didOpen b.rs 1"]
+        );
+        end(&mut f.ide);
     }
 }

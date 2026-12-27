@@ -134,8 +134,17 @@ fn is_jump(ask: &Ask) -> bool {
     matches!(ask, Ask::Definition { .. } | Ask::References { .. })
 }
 
+/// At the end of a word, the byte of its last letter: a caret there is about that word.
+pub(super) fn on_word(text: &str, at: usize) -> usize {
+    let before = text[..at].chars().next_back().filter(|c| is_word(*c));
+    match text[at..].starts_with(is_word) {
+        true => at,
+        false => at - before.map_or(0, char::len_utf8),
+    }
+}
+
 /// The word around a byte, or the sign there. `None` for a space.
-fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
+pub(super) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let rest = text.get(at..)?;
     let c = rest.chars().next().filter(|c| !c.is_whitespace())?;
     if !is_word(c) {
@@ -366,7 +375,7 @@ impl Ide {
     }
 
     /// But not in place of what says that a file was not saved.
-    fn say(&mut self, said: String) {
+    pub(super) fn say(&mut self, said: String) {
         if self.failed_save().is_none() {
             self.notice = Some(said);
         }
@@ -445,7 +454,7 @@ impl Ide {
         match self.docs.iter().position(|d| d.path == path) {
             // Also one without a file, or whose file is gone.
             Some(i) => self.go_to_tab(i),
-            None if self.open_for_user(path) => {}
+            None if self.preview_for_user(path) => {}
             None => return false,
         }
         self.notice = failed.or(self.notice.take());
@@ -520,12 +529,7 @@ impl Ide {
     pub fn show_hover(&mut self) {
         self.close_hover();
         let Some(doc) = self.shown_doc() else { return };
-        let (text, mut at) = (&doc.text.text, doc.text.focus);
-        // At the end of a word it is about that.
-        let before = text[..at].chars().next_back().filter(|c| is_word(*c));
-        if !text[at..].starts_with(is_word) {
-            at -= before.map_or(0, char::len_utf8);
-        }
+        let at = on_word(&doc.text.text, doc.text.focus);
         self.ask_hover(at, Instant::now());
     }
 
@@ -1899,5 +1903,21 @@ mod tests {
             println!("{:?} {:?}", &odd[..5], start.elapsed());
             assert!(start.elapsed().as_secs() < 10, "{}", &odd[..5]);
         }
+    }
+
+    #[test]
+    fn go_back_reopens_a_replaced_preview() {
+        let files = [("a.rs", "x\nname"), ("b.rs", "fn name")];
+        let (mut f, log) = open(&files, DEFINE, at("b.rs", range(0, 3, 7)));
+        f.ide.docs[0].preview = true;
+        f.ide.docs[0].text.set_caret(4);
+        f.run(DEFINITION);
+        settle(&mut f.ide, &log, DEFINE);
+        assert_eq!(f.names(), ["b.rs"]);
+        assert_eq!(front(&f.ide), ("b.rs".into(), "name"));
+        f.run(BACK);
+        assert_eq!(f.names(), ["a.rs"]);
+        assert_eq!(f.ide.docs[0].text.focus, 4);
+        assert!(f.ide.docs[0].is_preview());
     }
 }

@@ -45,6 +45,8 @@ pub struct Doc {
     /// The last edit, while auto save has yet to deal with it. A save that failed is not tried
     /// again before the next one.
     pub edited: Option<Instant>,
+    /// Opened only to be looked at: see `is_preview`.
+    pub preview: bool,
     /// What the last saves left beside the file, for `Ide::kept`.
     pub kept: Vec<String>,
 }
@@ -60,6 +62,7 @@ impl Doc {
             disk_mtime: None,
             disk_len: 0,
             edited: None,
+            preview: false,
             kept: Vec::new(),
         }
     }
@@ -89,12 +92,19 @@ impl Doc {
             disk_mtime: meta.modified().ok(),
             disk_len: meta.len(),
             edited: None,
+            preview: false,
             kept: Vec::new(),
         }))
     }
 
     pub fn dirty(&self) -> bool {
         self.text.text != self.saved
+    }
+
+    /// Whether the next file that is only looked at may take this one's tab. Never with an edit in
+    /// it, whoever made that.
+    pub fn is_preview(&self) -> bool {
+        self.preview && self.edited.is_none() && !self.dirty()
     }
 
     fn stamp(&self) -> Stamp {
@@ -167,6 +177,7 @@ impl Doc {
         self.disk_mtime = meta.modified().ok();
         self.disk_len = meta.len();
         self.edited = None;
+        self.preview = false;
         Ok(())
     }
 
@@ -179,8 +190,10 @@ impl Doc {
                 "it is no longer an editable text file",
             ));
         };
+        let preview = self.is_preview();
         self.replace_recorded(new.saved.clone(), self.text.focus);
         *self = Doc {
+            preview,
             text: std::mem::take(&mut self.text),
             ..new
         };

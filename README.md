@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, suggestions, parameter hints, problems, definitions and references from language servers, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, suggestions, parameter hints, problems, definitions, references, renaming and formatting from language servers, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -46,12 +46,15 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+W, Ctrl+F4 | Close the tab |
 | Ctrl+K Ctrl+W, Ctrl+K U | Close all tabs, close those without unsaved changes |
 | Ctrl+K F | Close the folder |
+| Ctrl+K Enter | Keep the tab, if it is a preview |
 | Ctrl+Shift+T | Open the tab again that was closed last |
 | Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
 | Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
 | Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
 | F12, Ctrl+click | Go to the definition of the name at the caret, or of the one clicked |
 | Shift+F12 | List the places that use the name at the caret |
+| F2 | In the editor: rename the symbol at the caret, in all files |
+| Shift+Alt+F | Format the file |
 | Alt+Left | Go back to where the last jump began |
 | F8, Shift+F8 | Next problem, previous problem: selects its place and shows the message above the editor. After the last one of a file it goes on to the next file that has any, in the order of the list, and after the last file to the first |
 | **Files** | |
@@ -114,6 +117,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - A key does not change where a command works. In the terminal only the commands listed above for it have keys, and none in two steps.
 - An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. Comments and a comma after the last entry are allowed. The first 1,000 entries count, and a file over 1 MB is not read.
 
+**Preview tabs:** a file that you only look at (one click in the file tree, a search result, a problem, a definition or reference, Go Back, a file named in the terminal) opens in a tab with its name in italics, and the next such file takes that tab. The tab stays once you edit or save the file, double-click it in the tree or on its tab, open it with Enter, drag the tab, or press Ctrl+K Enter. A file with unsaved changes never loses its tab, nor does one that was deleted or can no longer be read. A tab that another file took does not come back with Ctrl+Shift+T. `"workbench.editor.enablePreview": false` in `config.json` turns this off; `"workbench.editor.enablePreviewFromQuickOpen": true` also makes files from Ctrl+P open that way.
+
 **File icons:** they are those of Material Icon Theme. For plain ones put `"workbench.iconTheme": null` into `config.json`; without that line, or with `"material-icon-theme"`, you have the coloured ones.
 
 **Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one. For anything there that OpenIDE cannot use, such as text for a number, the default counts. The file keeps what you wrote until you change that setting in OpenIDE.
@@ -122,7 +127,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** what language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions and references, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions, references, renaming a symbol and formatting a file, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -183,6 +188,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - **Go to Definition** opens the place, or lists the places if there are several. **Go to References** always lists them: the first 200, and of the first 1,000 those that go with what you type. The line's text shows for open files only. An answer that comes after you pressed another key, changed the text or went to another tab is dropped.
 - A definition outside the folder, such as in a library, opens as a file from outside: no server works there, so go back with Alt+Left. One on another computer (`\\server\share`) or in no file is not opened, and OpenIDE says so. A mapped network drive counts as a local path. A link inside the folder that leads to a share is followed.
 - **Go Back** remembers the last 50 places that you left through a definition, a reference, a problem, a search result, Go to File or Go to Line, until another folder opens. There is no Go Forward, and also no peek view, no Go to Declaration, Type Definition or Implementation, and no list of the symbols in a file.
+- **Rename Symbol** asks for the new name and sends it with Enter. If only the file in front changes, the change is made in the editor and not saved. If other files change too, OpenIDE asks first, with the number of places and files and the names of the first three files: files without unsaved edits are then written to disk, those with unsaved edits are changed and not saved. All of it is refused, and nothing changes, if a file was edited since the request, a place does not fit its text exactly, a file that is not open begins with a byte order mark and has a place in its first line, or the server names a file outside the folder, behind a link, in `.git` or of OpenIDE's settings, or wants to make, rename or delete files. A changed file that is not open cannot be undone here. There is no preview of the places. Another tab before the answer drops it.
+- **Format Document** formats the file in front as one undo step and saves nothing. A place that the server puts past the end of a line or of the file counts as that end. The server gets the tab size and spaces or tabs from the settings. There is no formatting of a selection, on save or while typing.
+- One answer may change at most 2,000 files with 50,000 places, and a server has 30 seconds for it.
 - Not supported in suggestions: taking one by typing a character such as `(` or `;` (commit characters), places to fill in (snippets go in as plain text), documentation, and what a server only says about a single one when asked again, which for some servers is the import that goes with it.
 - A server is told what is in the open files of its kind, also unsaved text and files that an agent changed, 200 milliseconds after the last key. Files over 1 MiB, untitled ones and those outside the folder are not told about.
 - Problems outside the open folder are left out. At most 1,000 for a file (errors first), 10,000 in all and 2,000 files are kept; what comes after that is left out until a server reports the file again. A message is cut at 2,000 bytes. When a server ends, its problems go.

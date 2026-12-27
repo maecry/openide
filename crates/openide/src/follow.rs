@@ -2756,4 +2756,32 @@ mod tests {
         let head = git_head(&repo, &f.root.join("big"), None);
         assert_eq!(head.unwrap(), None);
     }
+
+    #[test]
+    fn follow_modes_preview_and_the_users_do_not_fight() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        f.ide.preview_file(&f.root.join("a.txt"));
+        // An agent's file never takes the user's tab,
+        f.write("b.txt", "one\nB\n");
+        f.until(false, showing("b.txt"));
+        assert_eq!(f.tabs(), ["a.txt", "b.txt"]);
+        // nor the user's next file the agent's.
+        f.ide.preview_file(&f.root.join("c.txt"));
+        assert_eq!(f.tabs(), ["c.txt", "b.txt"]);
+        f.write("d.txt", "one\nD\n");
+        f.until(false, showing("d.txt"));
+        assert_eq!(f.tabs(), ["c.txt", "d.txt"]);
+        assert!(f.ide.docs[0].is_preview() && !f.ide.docs[1].is_preview());
+        // The user's own tab comes up for a change in it, and stays the user's.
+        f.write("c.txt", "one\nC\n");
+        f.until(false, showing("c.txt"));
+        assert_eq!(f.tabs(), ["c.txt", "d.txt"]);
+        assert!(f.ide.docs[0].is_preview());
+        assert!(!f.ide.following.is_preview(&f.root.join("c.txt")));
+        // One that the user comes to is nobody's preview any more.
+        f.ide.preview_for_user(&f.root.join("d.txt"));
+        f.ide.preview_for_user(&f.root.join("a.txt"));
+        assert_eq!(f.tabs(), ["a.txt", "d.txt"]);
+        assert_eq!(f.ide.following.preview, None);
+    }
 }

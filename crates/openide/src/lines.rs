@@ -790,7 +790,7 @@ mod tests {
         let mut f = open("a.rs", "a|\nb");
         let all = f.ide.commands.all().iter().map(|c| c.id);
         let ids: Vec<_> = all.filter(|id| edits(id) || is_field(id)).collect();
-        assert_eq!(ids.len(), 19);
+        assert_eq!(ids.len(), 21);
         let path = f.ide.docs[0].path.clone();
         f.ide.effects.clear();
         for id in ids {
