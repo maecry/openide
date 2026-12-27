@@ -229,7 +229,7 @@ impl Ide {
         let Some(file) = bases.map(|b| b.join(path)).find(|p| p.is_file()) else {
             return false;
         };
-        if self.open_for_user(&file)
+        if self.preview_for_user(&file)
             && let Some(line) = line
         {
             self.go_to(line as usize, 1);
@@ -1052,6 +1052,8 @@ mod tests {
         assert!(ide.open_terminal_link("a.rs", Some(2)));
         assert!(ide.notice.is_some());
         assert_eq!(ide.active_doc().unwrap().text.focus, 4);
+        // The file before was only looked at.
+        assert!(ide.docs.len() == 1 && ide.docs[0].is_preview());
     }
 
     #[test]

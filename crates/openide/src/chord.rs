@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn a_wrong_second_key_deletes_nothing() {
         let (f, mut rt) = editing();
-        for key in [Key::Enter, Key::Backspace, Key::Delete] {
+        for key in [Key::Backspace, Key::Delete] {
             press(&mut rt, 'k', CTRL);
             rt.key(KeyEvent {
                 key: key.clone(),

@@ -445,7 +445,7 @@ impl Ide {
         match self.docs.iter().position(|d| d.path == path) {
             // Also one without a file, or whose file is gone.
             Some(i) => self.go_to_tab(i),
-            None if self.open_for_user(path) => {}
+            None if self.preview_for_user(path) => {}
             None => return false,
         }
         self.notice = failed.or(self.notice.take());
@@ -1899,5 +1899,21 @@ mod tests {
             println!("{:?} {:?}", &odd[..5], start.elapsed());
             assert!(start.elapsed().as_secs() < 10, "{}", &odd[..5]);
         }
+    }
+
+    #[test]
+    fn go_back_reopens_a_replaced_preview() {
+        let files = [("a.rs", "x\nname"), ("b.rs", "fn name")];
+        let (mut f, log) = open(&files, DEFINE, at("b.rs", range(0, 3, 7)));
+        f.ide.docs[0].preview = true;
+        f.ide.docs[0].text.set_caret(4);
+        f.run(DEFINITION);
+        settle(&mut f.ide, &log, DEFINE);
+        assert_eq!(f.names(), ["b.rs"]);
+        assert_eq!(front(&f.ide), ("b.rs".into(), "name"));
+        f.run(BACK);
+        assert_eq!(f.names(), ["a.rs"]);
+        assert_eq!(f.ide.docs[0].text.focus, 4);
+        assert!(f.ide.docs[0].is_preview());
     }
 }

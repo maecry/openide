@@ -2,13 +2,14 @@
 
 use std::time::Instant;
 
-use rune::{El, MultiCaretClick, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, MultiCaretClick, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
+use crate::commands::KEEP;
 use crate::doc::Doc;
 use crate::icons::for_file;
 use crate::lsp::{jump, typing};
@@ -193,6 +194,17 @@ fn active_tab(mut tab: El, unsaved: bool, k: &Kit) -> El {
     tab.child(line.pin(Some(0.0), Some(0.0), Some(0.0), None))
 }
 
+/// The name of a tab that the next file may take.
+fn slanted(mut part: El, len: usize) -> El {
+    for child in &mut part.children {
+        *child = slanted(std::mem::replace(child, el()), len);
+    }
+    match part.key_ref() {
+        Some("label" | "label-rest") => part.spans(vec![Span::new(0, len).italic()]),
+        _ => part,
+    }
+}
+
 fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit) -> El {
     let active = active.map(|d| s.tab_id(&d.path));
     // `TabStrip` lays this over the active tab.
@@ -208,12 +220,21 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
             .into_owned();
         let tab = TabItem::new(id.clone(), name.clone())
             .icon(for_file(&name))
-            .help(if d.untitled { name } else { id.clone() });
+            .help(if d.untitled { name.clone() } else { id.clone() });
         let (front, unsaved) = (active.as_ref() == Some(&id), d.dirty());
-        let tab = tab.decorate(move |tab, _| match front {
-            true => active_tab(tab, unsaved, k),
-            false => tab,
+        let (preview, len) = (d.is_preview(), name.len());
+        let tab = tab.decorate(move |tab, _| {
+            let tab = if preview { slanted(tab, len) } else { tab };
+            match front {
+                true => active_tab(tab, unsaved, k),
+                false => tab,
+            }
         });
+        let tab = if preview {
+            tab.description("Preview")
+        } else {
+            tab
+        };
         if unsaved {
             tab.status(Some(TabItemStatus::Unread))
                 .description("Unsaved changes")
@@ -237,6 +258,12 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
             if let Some(i) = s.tab_index(id) {
                 s.go_to_tab(i);
                 s.run_effects(tx);
+            }
+        })
+        .on_double_click(|s: &mut Ide, id, tx| {
+            if let Some(i) = s.tab_index(id) {
+                s.target = Some(s.docs[i].path.clone());
+                run_command(s, KEEP, tx);
             }
         })
         .on_close(|s: &mut Ide, id, tx| {

@@ -1917,4 +1917,21 @@ mod tests {
             assert_eq!(language(&f, &format!("a.{extension}")), is);
         }
     }
+
+    #[test]
+    fn the_replaced_document_is_closed_for_its_server() {
+        let (mut f, log) = synced(&["a.rs", "b.rs"], json!(1));
+        let file = |f: &Fixture, name: &str| f.ide.folder.clone().unwrap().join(name);
+        f.ide.docs[0].preview = true;
+        f.ide.tick(Instant::now());
+        told(&mut f.ide, &log);
+        f.ide.preview_for_user(&file(&f, "b.rs"));
+        f.ide.tick(Instant::now());
+        assert_eq!(f.names(), ["b.rs"]);
+        assert_eq!(
+            short_of(&told(&mut f.ide, &log)),
+            ["didClose a.rs null", "didOpen b.rs 1"]
+        );
+        end(&mut f.ide);
+    }
 }

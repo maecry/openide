@@ -23,6 +23,7 @@ const HOVER: &str = "editor.action.showHover";
 pub const DEFINITION: &str = "editor.action.revealDefinition";
 pub const REFERENCES: &str = "editor.action.goToReferences";
 pub const BACK: &str = "workbench.action.navigateBack";
+pub const KEEP: &str = "workbench.action.keepEditor";
 
 /// What has the keyboard, as far as key bindings care.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +279,11 @@ impl Commands {
             "Close Saved Editors",
             |s| s.close_tabs(|d| !d.dirty()),
         );
+        add(KEEP, "Keep Editor", |s| {
+            if let Some(i) = s.take_target_or_active() {
+                s.docs[i].preview = false;
+            }
+        });
         add(
             "workbench.action.reopenClosedEditor",
             "Reopen Closed Editor",
@@ -738,6 +744,7 @@ impl Commands {
             ("mod+f4", "workbench.action.closeActiveEditor"),
             ("mod+k mod+w", "workbench.action.closeAllEditors"),
             ("mod+k u", "workbench.action.closeUnmodifiedEditors"),
+            ("mod+k enter", KEEP),
             ("mod+shift+t", "workbench.action.reopenClosedEditor"),
             ("mod+shift+w", "workbench.action.closeWindow"),
             ("mod+pagedown", "workbench.action.nextEditor"),
@@ -1058,6 +1065,7 @@ mod tests {
             ("mod+f4", "workbench.action.closeActiveEditor"),
             ("mod+k mod+w", "workbench.action.closeAllEditors"),
             ("mod+k u", "workbench.action.closeUnmodifiedEditors"),
+            ("mod+k enter", "workbench.action.keepEditor"),
             ("mod+shift+t", "workbench.action.reopenClosedEditor"),
             ("mod+k f", "workbench.action.closeFolder"),
             ("mod+shift+w", "workbench.action.closeWindow"),

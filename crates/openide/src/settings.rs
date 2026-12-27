@@ -358,6 +358,9 @@ impl Ide {
         cfg.open_files.clear();
         cfg.active_file = None;
         self.cfg = cfg;
+        if !self.cfg.preview.is_on() {
+            self.keep_tabs();
+        }
         self.following.set_wrap(self.cfg.editor.word_wrap);
         self.scm.diff.set_wrap(self.cfg.editor.word_wrap);
         self.check_servers();

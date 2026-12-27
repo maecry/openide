@@ -204,6 +204,7 @@ impl Ide {
         let doc = self.docs[i].path.clone();
         // Agents go on while the dialog is open.
         self.following.keep(&doc);
+        self.docs[i].preview = false;
         self.effects.push(Effect::PickSavePath { doc, then });
     }
 

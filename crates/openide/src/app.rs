@@ -662,17 +662,35 @@ impl Ide {
     }
 
     /// Shows the file's tab, opening it first if need be. Leaves the keyboard where it is; a caller
-    /// acting for the user pushes `Effect::Focus`.
+    /// acting for the user pushes `Effect::Focus`. The tab is there to stay.
     pub fn open_file(&mut self, path: &Path) {
+        self.open(path, false);
+    }
+
+    /// `open_file` for a file that is only looked at: it takes the tab of the last one like it.
+    pub fn preview_file(&mut self, path: &Path) {
+        self.open(path, self.cfg.preview.is_on());
+    }
+
+    fn open(&mut self, path: &Path, preview: bool) {
         // If this fails, so does opening, which says why.
         let path = canonical_file(path).unwrap_or_else(|_| path.to_owned());
         if let Some(i) = self.docs.iter().position(|d| d.path == path) {
+            self.docs[i].preview &= preview;
             return self.show_tab(i);
         }
         let problem = match Doc::open(&path) {
             Ok(Opened::Doc(doc)) => {
-                self.docs.push(doc);
-                return self.show_tab(self.docs.len() - 1);
+                let mut at = self.docs.len();
+                if preview {
+                    if let Some(old) = self.docs.iter().position(Doc::is_preview) {
+                        self.remove_tab(old);
+                        at = old;
+                    }
+                    self.keep_tabs();
+                }
+                self.docs.insert(at, Doc { preview, ..doc });
+                return self.show_tab(at);
             }
             Ok(Opened::TooLarge) => "it is larger than 5 MB".to_owned(),
             Ok(Opened::Binary) => "it is a binary file".to_owned(),
@@ -690,6 +708,24 @@ impl Ide {
     /// did; the notice does not tell, as it may be about the file's language server.
     pub fn open_for_user(&mut self, path: &Path) -> bool {
         self.open_file(path);
+        self.opened()
+    }
+
+    /// The same with `preview_file`.
+    pub fn preview_for_user(&mut self, path: &Path) -> bool {
+        self.preview_file(path);
+        self.opened()
+    }
+
+    /// No open file gives its tab to the next any more.
+    pub fn keep_tabs(&mut self) {
+        for doc in &mut self.docs {
+            doc.preview = false;
+        }
+    }
+
+    /// Whether the last `open` did, and then the user is there.
+    fn opened(&mut self) -> bool {
         let (None, Some(i)) = (&self.notice, self.active) else {
             return false;
         };
@@ -737,7 +773,8 @@ impl Ide {
 
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let active = self.active_doc().map(|d| d.path.clone());
-        let doc = self.docs.remove(from);
+        let mut doc = self.docs.remove(from);
+        doc.preview = false;
         self.docs.insert(to, doc);
         self.active = active.and_then(|p| self.docs.iter().position(|d| d.path == p));
     }
@@ -1000,6 +1037,10 @@ impl Ide {
 
     /// What is due at `now`. Whether the state changed, and when to call this again.
     pub fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        // An edit keeps the tab, also once it is undone.
+        for doc in &mut self.docs {
+            doc.preview = doc.is_preview();
+        }
         let (hit, save) = self.auto_save(now);
         let bars = self.compare_lines(now);
         let (over, chord) = self.chord.due(now);
@@ -3296,5 +3337,270 @@ mod tests {
         assert_eq!(f.ide.cfg.editor.font_size, 8.0);
         f.run("editor.action.fontZoomReset");
         assert_eq!(f.ide.cfg.editor.font_size, size);
+    }
+
+    /// Each tab, with a `?` if the next file may take it.
+    fn marked(ide: &Ide) -> Vec<String> {
+        let mark = |d: &Doc| name(&d.path) + if d.is_preview() { "?" } else { "" };
+        ide.docs.iter().map(mark).collect()
+    }
+
+    fn look(f: &mut Fixture, file: &str) {
+        assert!(f.ide.preview_for_user(&f.path(file)), "{file}");
+    }
+
+    #[test]
+    fn one_click_opens_a_preview_and_the_next_replaces_it() {
+        use crate::testing::{click, live_window};
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        f.open("d.txt");
+        let mut rt = live_window(f.ide);
+        click(&mut rt, "a.txt");
+        assert_eq!(marked(&rt.state), ["d.txt", "a.txt?"]);
+        rt.update(|s, _| s.new_untitled());
+        click(&mut rt, "b.txt");
+        assert_eq!(marked(&rt.state), ["d.txt", "b.txt?", "Untitled-1"]);
+        assert_eq!(rt.state.active, Some(1));
+        // It was closed like any tab.
+        rt.update(|s, tx| run_command(s, "workbench.action.reopenClosedEditor", tx));
+        let all = ["d.txt", "b.txt?", "Untitled-1", "a.txt"];
+        assert_eq!(marked(&rt.state), all);
+        // A file that cannot be opened takes nothing's place.
+        fs::write(f.dir.path().join("work/c.txt"), b"\0").unwrap();
+        click(&mut rt, "c.txt");
+        assert_eq!(marked(&rt.state), all);
+        assert!(rt.state.notice.is_some());
+    }
+
+    #[test]
+    fn the_explorer_keeps_the_keyboard_after_one_click() {
+        use crate::testing::{click, live_window, place};
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        look(&mut f, "a.txt");
+        let mut rt = live_window(f.ide);
+        assert_eq!(place(&mut rt), Place::Editor);
+        // The document with the caret goes, and the next takes its place.
+        click(&mut rt, "b.txt");
+        assert_eq!(marked(&rt.state), ["b.txt?"]);
+        assert_eq!(place(&mut rt), Place::Explorer);
+    }
+
+    #[test]
+    fn an_open_file_comes_forward_and_replaces_nothing() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        look(&mut f, "b.txt");
+        look(&mut f, "a.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        assert_eq!(f.ide.active, Some(0));
+        look(&mut f, "b.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        // Nor does going to its tab keep it.
+        f.ide.go_to_tab(0);
+        f.ide.go_to_tab(1);
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        // Opened to work in it, it stays.
+        f.ide.open_for_user(&f.path("b.txt"));
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn typing_keeps_the_tab() {
+        use crate::testing::live_window;
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        look(&mut f, "a.txt");
+        let mut rt = live_window(f.ide);
+        assert_eq!(marked(&rt.state), ["a.txt?"]);
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.1);
+        assert!(rt.state.docs[0].dirty());
+        assert_eq!(marked(&rt.state), ["a.txt"]);
+        // Also once the text is as before.
+        rt.update(|s, _| {
+            let doc = &mut s.docs[0];
+            doc.text = rune::TextEdit::new(doc.saved.clone());
+            doc.edited = None;
+        });
+        assert_eq!(marked(&rt.state), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_double_click_keeps_the_tab() {
+        use crate::testing::{click, live_window, place};
+        let files = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        let f = Fixture::new(&files);
+        let mut rt = live_window(f.ide);
+        click(&mut rt, "a.txt");
+        assert_eq!(marked(&rt.state), ["a.txt?"]);
+        click(&mut rt, "a.txt");
+        assert_eq!(marked(&rt.state), ["a.txt"]);
+        assert_eq!(place(&mut rt), Place::Editor);
+        // Enter does too.
+        click(&mut rt, "b.txt");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(1.0);
+        assert_eq!(marked(&rt.state), ["a.txt", "b.txt"]);
+        // On the tab.
+        click(&mut rt, "c.txt");
+        rt.frame(1.0);
+        click(&mut rt, "t-c.txt");
+        assert_eq!(marked(&rt.state), ["a.txt", "b.txt", "c.txt?"]);
+        click(&mut rt, "t-c.txt");
+        assert_eq!(marked(&rt.state), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn the_command_and_a_drag_keep_the_tab() {
+        use crate::testing::live_window;
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        look(&mut f, "a.txt");
+        let mut rt = live_window(f.ide);
+        let mods = rune::Mods {
+            ctrl: true,
+            cmd: true,
+            ..rune::Mods::NONE
+        };
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods,
+        });
+        rt.frame(0.1);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.1);
+        assert_eq!(marked(&rt.state), ["a.txt"]);
+        assert!(!rt.state.docs[0].dirty());
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        look(&mut f, "b.txt");
+        f.ide.move_tab(0, 1);
+        assert_eq!(marked(&f.ide), ["b.txt?", "a.txt"]);
+        f.ide.move_tab(0, 1);
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_dirty_preview_is_never_replaced() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        look(&mut f, "a.txt");
+        f.edit();
+        look(&mut f, "b.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        assert_eq!(f.ide.docs[0].text.text, "new text\n");
+        // Edited, though the text is the same again.
+        f.ide.docs[1].edited = Some(Instant::now());
+        look(&mut f, "c.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt", "c.txt?"]);
+    }
+
+    #[test]
+    fn a_preview_edited_by_an_agent_is_never_replaced() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        look(&mut f, "a.txt");
+        // Another text in the editor, of which nothing told but the text itself.
+        let text = "by an agent\n".to_owned();
+        f.ide.docs[0].text.replace_text_recorded(text.clone());
+        look(&mut f, "b.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        assert_eq!(f.ide.docs[0].text.text, text);
+        // What it writes to the disk is lost with no tab.
+        fs::write(f.path("b.txt"), &text).unwrap();
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[1].text.text, text);
+        look(&mut f, "c.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "c.txt?"]);
+        assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), text);
+    }
+
+    #[test]
+    fn saving_keeps_the_tab() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        look(&mut f, "a.txt");
+        f.run(SAVE); // with nothing to save
+        assert_eq!(marked(&f.ide), ["a.txt"]);
+        look(&mut f, "b.txt");
+        f.edit();
+        f.run(SAVE);
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt"]);
+        look(&mut f, "c.txt");
+        f.run("workbench.action.files.saveAs");
+        // From the question on.
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt", "c.txt"]);
+        let (from, to) = (f.ide.docs[2].path.clone(), f.path("new.txt"));
+        f.ide.docs[2].preview = true;
+        f.ide.save_as(&from, &to, Then::Stay);
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn search_hits_open_previews_and_quick_open_does_not() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        f.ide.search.query = rune::TextEdit::new("text");
+        f.run("openide.search.run");
+        poll_until(&mut f.ide, |s| !s.search.running());
+        f.ide.open_hit("a.txt:0:0");
+        f.ide.open_hit("b.txt:0:0");
+        assert_eq!(marked(&f.ide), ["b.txt?"]);
+        let quick = |f: &mut Fixture, file: &str| {
+            f.ide.overlay = Overlay::QuickOpen(Default::default());
+            crate::quick_open::choose(&mut f.ide, file);
+        };
+        quick(&mut f, "c.txt");
+        assert_eq!(marked(&f.ide), ["b.txt?", "c.txt"]);
+        let json = r#"{"workbench.editor.enablePreviewFromQuickOpen": true}"#;
+        fs::write(&f.ide.cfg_path, json).unwrap();
+        f.ide.load_cfg();
+        quick(&mut f, "a.txt");
+        assert_eq!(marked(&f.ide), ["a.txt?", "c.txt"]);
+    }
+
+    #[test]
+    fn restored_tabs_are_kept() {
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.open("a.txt");
+        look(&mut f, "b.txt");
+        f.ide.shut_down();
+        assert_eq!(marked(&start(&f, None)), ["a.txt", "b.txt"]);
+        // So is what the command line names.
+        let ide = start(&f, Some(&f.path("b.txt")));
+        assert_eq!(marked(&ide), ["b.txt"]);
+    }
+
+    #[test]
+    fn the_setting_turns_previews_off() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        look(&mut f, "a.txt");
+        f.ide.open_settings_file();
+        let set = |f: &mut Fixture, json: &str| {
+            let i = f.ide.active.unwrap();
+            f.ide.docs[i].replace_recorded(json.to_owned(), 0);
+            f.run(SAVE);
+            assert_eq!(f.ide.notice, None, "{json}");
+        };
+        // What is no switch counts as the default, and does not make the file unreadable.
+        for odd in ["true", "null", "3", "\"off\""] {
+            set(
+                &mut f,
+                &format!(r#"{{"workbench.editor.enablePreview": {odd}}}"#),
+            );
+            assert_eq!(marked(&f.ide), ["a.txt?", "config.json"], "{odd}");
+        }
+        assert!(f.ide.save_cfg());
+        let kept = fs::read_to_string(&f.ide.cfg_path).unwrap();
+        assert!(kept.contains(r#""workbench.editor.enablePreview": "off""#));
+        f.ide.reload_clean_docs();
+        set(&mut f, r#"{"workbench.editor.enablePreview": false}"#);
+        assert_eq!(marked(&f.ide), ["a.txt", "config.json"]);
+        look(&mut f, "b.txt");
+        look(&mut f, "c.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "config.json", "b.txt", "c.txt"]);
     }
 }

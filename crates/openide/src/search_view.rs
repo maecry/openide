@@ -341,7 +341,7 @@ impl Ide {
         };
         let (path, hit) = (file.path.clone(), file.hits[hit].clone());
         self.note_place();
-        if !self.open_for_user(&path) {
+        if !self.preview_for_user(&path) {
             return;
         }
         let Some(doc) = self.active_doc() else {

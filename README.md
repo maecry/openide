@@ -46,6 +46,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+W, Ctrl+F4 | Close the tab |
 | Ctrl+K Ctrl+W, Ctrl+K U | Close all tabs, close those without unsaved changes |
 | Ctrl+K F | Close the folder |
+| Ctrl+K Enter | Keep the tab, if it is a preview |
 | Ctrl+Shift+T | Open the tab again that was closed last |
 | Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
 | Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
@@ -113,6 +114,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else. If you bind `ctrl+k` alone, the default keys that begin with Ctrl+K are gone wherever that command works. If you bind keys in two steps that begin with `ctrl+s`, Ctrl+S no longer saves there but waits for the second key.
 - A key does not change where a command works. In the terminal only the commands listed above for it have keys, and none in two steps.
 - An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. Comments and a comma after the last entry are allowed. The first 1,000 entries count, and a file over 1 MB is not read.
+
+**Preview tabs:** a file that you only look at (one click in the file tree, a search result, a problem, a definition or reference, Go Back, a file named in the terminal) opens in a tab with its name in italics, and the next such file takes that tab. The tab stays once you edit or save the file, double-click it in the tree or on its tab, open it with Enter, drag the tab, or press Ctrl+K Enter. A file with unsaved changes never loses its tab. `"workbench.editor.enablePreview": false` in `config.json` turns this off; `"workbench.editor.enablePreviewFromQuickOpen": true` also makes files from Ctrl+P open that way.
 
 **File icons:** they are those of Material Icon Theme. For plain ones put `"workbench.iconTheme": null` into `config.json`; without that line, or with `"material-icon-theme"`, you have the coloured ones.
 

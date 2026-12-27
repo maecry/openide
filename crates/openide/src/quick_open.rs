@@ -300,7 +300,11 @@ pub fn choose(s: &mut Ide, id: &str) {
         Overlay::QuickOpen(_) => {
             let file = s.folder.as_ref().map(|folder| folder.join(id));
             s.note_place();
-            if !file.is_some_and(|file| s.open_for_user(&file)) {
+            let open = match s.cfg.preview_from_quick_open.is_on() {
+                true => Ide::preview_for_user,
+                false => Ide::open_for_user,
+            };
+            if !file.is_some_and(|file| open(s, &file)) {
                 // Rune would give the keyboard back to the editor, which shows another file.
                 s.effects.push(Effect::Blur);
             }

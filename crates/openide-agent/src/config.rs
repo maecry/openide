@@ -156,6 +156,23 @@ impl IconTheme {
     }
 }
 
+/// A switch. What is neither `true` nor `false` counts as `OR`, and the file keeps what it says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(transparent)]
+pub struct Switch<const OR: bool>(Value);
+
+impl<const OR: bool> Default for Switch<OR> {
+    fn default() -> Switch<OR> {
+        Switch(OR.into())
+    }
+}
+
+impl<const OR: bool> Switch<OR> {
+    pub fn is_on(&self) -> bool {
+        self.0.as_bool().unwrap_or(OR)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
@@ -164,6 +181,12 @@ pub struct Config {
     pub dark: Option<bool>,
     #[serde(rename = "workbench.iconTheme")]
     pub icon_theme: IconTheme,
+    /// Whether a file that is only looked at takes the tab of the one before.
+    #[serde(rename = "workbench.editor.enablePreview")]
+    pub preview: Switch<true>,
+    /// Whether one from Quick Open does, too.
+    #[serde(rename = "workbench.editor.enablePreviewFromQuickOpen")]
+    pub preview_from_quick_open: Switch<false>,
     pub last_folder: Option<PathBuf>,
     /// The tabs of `last_folder` when the window was last closed. Empty while it is open.
     pub open_files: Vec<PathBuf>,

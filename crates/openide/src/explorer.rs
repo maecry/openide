@@ -710,7 +710,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
         // comes here again, and Enter without any.
         if tx.press_clicks() == 1 {
             s.unfocus_docs();
-            s.open_file(&path);
+            s.preview_file(&path);
             if let (None, Some(i)) = (&s.notice, s.active) {
                 let path = s.docs[i].path.clone();
                 s.following.keep(&path);

@@ -408,7 +408,7 @@ impl Ide {
             return;
         };
         self.note_place();
-        if self.open_for_user(&path) {
+        if self.preview_for_user(&path) {
             self.select_spots(start, end, Unit::Utf16);
         }
         if stay {
@@ -460,7 +460,7 @@ impl Ide {
         let (start, end, said) = to;
         self.note_place();
         let failed = self.failed_save().cloned();
-        if file.is_some_and(|path| !self.open_for_user(&path)) {
+        if file.is_some_and(|path| !self.preview_for_user(&path)) {
             return;
         }
         self.notice = failed.or(self.notice.take());
@@ -949,6 +949,20 @@ mod tests {
         let params = json!({"uri": uri(&f, "a.rs"), "diagnostics": 7});
         assert!(f.ide.take_diagnostics(vec![(SERVER.into(), params)]));
         assert!(f.ide.problems.files.is_empty());
+    }
+
+    #[test]
+    fn problems_open_previews() {
+        let mut f = Fixture::new(&["a.rs", "b.rs", "c.rs"]);
+        for file in ["a.rs", "b.rs", "c.rs"] {
+            publish(&mut f, file, vec![found(1, (0, 0), (0, 1), "x")]);
+        }
+        f.ide.open_problem("a.rs//0", true);
+        f.ide.open_problem("b.rs//0", false);
+        assert_eq!(f.names(), ["b.rs"]);
+        f.run(NEXT);
+        assert_eq!(f.names(), ["c.rs"]);
+        assert!(f.ide.docs[0].is_preview());
     }
 
     #[test]
