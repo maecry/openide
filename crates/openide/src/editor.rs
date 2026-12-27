@@ -47,20 +47,15 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut bars = Vec::new();
     if let Some(notice) = &s.notice {
         let id = "notifications.clearAll";
-        bars.push(notice_bar(notice, "editor/notice", id, k));
+        bars.push(notice_bar(notice, "editor/notice", id, cx, k));
     }
     if !s.kept.is_empty() {
         let id = "openide.kept.dismiss";
-        let mut said = s.kept.join("\n");
-        if s.kept.len() > 3 {
-            // Nothing else shows that there is more: scroll bars are hidden while idle.
-            said = format!("{} messages, scroll to see them all:\n{said}", s.kept.len());
-        }
-        bars.push(notice_bar(&said, "notice/kept", id, k));
+        bars.push(notice_bar(&s.kept.join("\n"), "notice/kept", id, cx, k));
     }
     if let Some(said) = &s.key_problems {
         let id = "openide.keys.dismissProblems";
-        bars.push(notice_bar(said, "editor/key-problems", id, k));
+        bars.push(notice_bar(said, "editor/key-problems", id, cx, k));
     }
     let covered = s.scm.shown.is_some();
     let mut above = Vec::new();
@@ -520,7 +515,19 @@ fn breadcrumbs(s: &Ide, doc: &Doc, k: &Kit) -> El {
         )
 }
 
-fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
+/// The height of a notice from which on it scrolls.
+const NOTICE: f32 = 140.0;
+
+fn notice_bar(notice: &str, key: &str, dismiss: &'static str, cx: &Cx<Ide>, k: &Kit) -> El {
+    let part = format!("{key}-text");
+    // Nothing else shows that there is more: scroll bars are hidden while idle.
+    let cut = cx.layout_size(&part).is_some_and(|z| z[1] > NOTICE - 1.0);
+    let hint = cut.then(|| {
+        text("Scroll to see all of it.")
+            .key(format!("{key}-more"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+    });
     row()
         .key(key.to_owned())
         .w_full()
@@ -530,21 +537,27 @@ fn notice_bar(notice: &str, key: &str, dismiss: &'static str, k: &Kit) -> El {
         .center_y()
         .fill(k.c.layer_02)
         .child(
-            // It may name each file of a Replace All.
             col()
-                .key(format!("{key}-text"))
                 .grow(1.0)
                 .min_w(0.0)
-                .max_h(140.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
+                .gap(4.0)
                 .child(
-                    text(notice.to_owned())
-                        .font(k.ty.ui)
-                        .color(k.c.text_base)
-                        .wrap_anywhere(),
-                ),
+                    // It may name each file of a Replace All.
+                    col()
+                        .key(part)
+                        .w_full()
+                        .max_h(NOTICE)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text(notice.to_owned())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .children(hint),
         )
         .child(
             IconButton::new(&icons::XMARK_SMALL)
@@ -601,6 +614,22 @@ mod tests {
         let width = |key: &str| below(&rt, key)[0].rect[2];
         assert!(width(other) > width("t-a.txt") + 80.0);
         assert!(width("t-a.txt") < 110.0);
+    }
+
+    #[test]
+    fn a_notice_that_is_cut_says_so() {
+        let mut rt = window(Fixture::new(&[]).ide);
+        for (lines, cut) in [(3, false), (30, true), (1, false)] {
+            rt.update(move |s, _| {
+                s.notice = Some("left\n".repeat(lines).trim_end().to_owned());
+                s.kept = vec!["left".to_owned(); lines];
+            });
+            rt.frame(0.3);
+            rt.frame(0.3);
+            for key in ["editor/notice-more", "notice/kept-more"] {
+                assert_eq!(rt.find(key).is_some(), cut, "{key} {lines}");
+            }
+        }
     }
 
     #[test]
