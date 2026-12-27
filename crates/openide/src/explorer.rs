@@ -22,6 +22,7 @@ use crate::app::{Confirm, Effect, Ide, Overlay, Side, entry_path, name, run_comm
 use crate::doc::Doc;
 use crate::file_ops::rename_new;
 use crate::follow::moved_path;
+use crate::icons::{for_file, for_folder};
 use crate::save::same_file;
 
 /// Ends the id of the row a new file's name is typed in. A real path never holds `//`.
@@ -692,7 +693,13 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
         FileNode::label,
     )
     .name("Files")
-    .row(TreeItem::file)
+    .row(|node, row| {
+        let icon = match node.dir {
+            true => for_folder(&node.name, row.expanded == Some(true)),
+            false => for_file(&node.name),
+        };
+        TreeItem::new(node.name.clone()).icon(icon)
+    })
     .scroll_bar(true)
     .open_on_click(true)
     .on_open(|s: &mut Ide, id, tx| {

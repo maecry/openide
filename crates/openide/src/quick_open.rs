@@ -8,12 +8,13 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use rune::{Align, El, KeyEvent, Side, TextEdit, Tx, icon, text};
 use rune_kit::headless::score_combobox_match;
 use rune_kit::list_nav::{NavAction, NavPolicy};
-use rune_kit::{Kit, PopupItem, PopupList, TextInput, file_icon};
+use rune_kit::{Kit, PopupItem, PopupList, TextInput};
 
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
+use crate::icons::for_file;
 use crate::settings;
 
 /// More rows than anyone scrolls through; typing narrows them.
@@ -403,7 +404,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
     let rows = p.rows.iter().map(|r| {
         let mut item = PopupItem::new(&r.id, &r.label).description(&r.detail);
         if files {
-            item = item.leading(icon(file_icon(&r.label), 16.0));
+            item = item.leading(icon(for_file(&r.label), 16.0).a11y_hidden());
         }
         if let Some(keys) = &r.keys {
             item = item.trailing(

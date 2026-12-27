@@ -138,12 +138,32 @@ pub struct ServerConfig {
     pub extensions: Vec<String>,
 }
 
+/// `null` for plain icons. Anything else is Material Icon Theme, the only theme there is, and the file
+/// keeps what it says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(transparent)]
+pub struct IconTheme(Value);
+
+impl Default for IconTheme {
+    fn default() -> IconTheme {
+        IconTheme("material-icon-theme".into())
+    }
+}
+
+impl IconTheme {
+    pub fn is_on(&self) -> bool {
+        !self.0.is_null()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
     pub providers: Vec<Provider>,
     pub active: Option<ActiveModel>,
     pub dark: Option<bool>,
+    #[serde(rename = "workbench.iconTheme")]
+    pub icon_theme: IconTheme,
     pub last_folder: Option<PathBuf>,
     /// The tabs of `last_folder` when the window was last closed. Empty while it is open.
     pub open_files: Vec<PathBuf>,

@@ -73,6 +73,8 @@ App::new(AppSpec {
 - `Config::{open_files, active_file}` are empty while a folder is open: `open_folder` clears them on disk before a file is read, so that a file that
   stops the app does so once, and only `Ide::remember_tabs` (from `shut_down`) fills them. It reads the settings file again first and changes only its own
   fields: another window or an editor may have written there. Restored tabs give no field the keyboard, and typing then goes nowhere.
+- File icons: `icons::for_file(name)` and `icons::for_folder(name, open)`, never `file_icon` or `TreeItem::file`. Only `app::view` sets the look (`set_look`). The table and
+  the SVGs in `assets/material-icons` come from `tools/material_icons.py`; an SVG has to name its colours as `#..`, or Rune draws it in one colour.
 - `on_layout` reports only changes: state that holds a size must keep it when the rest is made anew (`AgentPanel::new_chat`).
 - A document's identity is `Doc::path`: the real path, or the relative `Untitled-1` while `Doc::untitled`, which must not reach the disk. Ask
   `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for

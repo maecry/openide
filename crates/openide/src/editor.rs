@@ -4,12 +4,13 @@ use std::time::Instant;
 
 use rune::{El, MultiCaretClick, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
-use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit, file_icon};
+use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
 use crate::doc::Doc;
+use crate::icons::for_file;
 use crate::lsp::{jump, typing};
 use crate::{find, follow, lines, problems, scm, scm_view, search_view};
 
@@ -206,7 +207,7 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
             .to_string_lossy()
             .into_owned();
         let tab = TabItem::new(id.clone(), name.clone())
-            .icon(file_icon(&name))
+            .icon(for_file(&name))
             .help(if d.untitled { name } else { id.clone() });
         let (front, unsaved) = (active.as_ref() == Some(&id), d.dirty());
         let tab = tab.decorate(move |tab, _| match front {
@@ -264,7 +265,9 @@ fn breadcrumbs(s: &Ide, doc: &Doc, k: &Kit) -> El {
             .truncate_head()
             .shrink()
     });
-    let mark = icon(file_icon(&name), 14.0).color(k.c.icon_muted);
+    let mark = icon(for_file(&name), 14.0)
+        .color(k.c.icon_muted)
+        .a11y_hidden();
     row()
         .key("editor/breadcrumbs")
         .w_full()

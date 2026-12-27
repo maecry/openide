@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use rune::{El, TextEdit, TextHighlight, Tx, col, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, Tree,
-    TreeItem, TreeModel, file_icon,
+    TreeItem, TreeModel,
 };
 
 use rune_theme_opencode::icons;
@@ -17,6 +17,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, Side, run_command, side_title};
 use crate::bulk::{FileEdit, count};
+use crate::icons::for_file;
 use crate::search::{self, FileHits, Found, Hit, Job, Matcher, Query};
 use crate::text_pos::{Change, Lines, Spot, Unit};
 
@@ -558,7 +559,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
             let shown = visible(id);
             let (dir, name) = shown.rsplit_once('/').unwrap_or(("", &shown));
             let item = TreeItem::new(format!("{name}  {dir}").trim_end())
-                .icon(file_icon(name))
+                .icon(for_file(name))
                 .badge(count.to_string());
             let button = replace_button(
                 row.id,

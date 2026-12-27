@@ -3,7 +3,7 @@
 use rune::{Color, El, Tx, col, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, TextArea,
-    TextRole, Tree, TreeItem, context_menu, file_icon,
+    TextRole, Tree, TreeItem, context_menu,
 };
 use rune_theme_opencode::icons;
 
@@ -12,6 +12,7 @@ use crate::app::{Ide, Side, new_diff, run_command, side_title};
 use crate::bulk::count;
 use crate::follow::diff_font;
 use crate::git::{Entry, State};
+use crate::icons::for_file;
 use crate::scm::{CHANGES, Row, STAGED};
 
 /// What gets the keyboard in place of the editor while a change covers that.
@@ -211,7 +212,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
         }
         id => {
             let (name, dir) = split(id.split_once(':').map_or(id, |(_, path)| path));
-            TreeItem::new(format!("{name}  {dir}").trim_end()).icon(file_icon(&name))
+            TreeItem::new(format!("{name}  {dir}").trim_end()).icon(for_file(&name))
         }
     })
     // The state is not in the node, and `row` does not get more.
