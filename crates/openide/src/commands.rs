@@ -193,6 +193,14 @@ impl Commands {
         add("git.openChange", "", Ide::open_selected_change);
         add("openide.git.closeChange", "", Ide::close_change);
         add("git.openFile", "", Ide::open_changed_file);
+        add("git.stage", "", Ide::stage_row);
+        add("git.unstage", "", Ide::unstage_row);
+        add("git.clean", "", Ide::ask_discard);
+        // Without a title: only a click may answer that.
+        add("openide.git.confirmDiscard", "", Ide::confirm_discard);
+        add("git.stageAll", "Stage All Changes", Ide::stage_all);
+        add("git.unstageAll", "Unstage All Changes", Ide::unstage_all);
+        add("git.commit", "Commit", Ide::commit);
         add(
             "workbench.action.toggleAuxiliaryBar",
             "Toggle Agent Panel",
@@ -314,6 +322,7 @@ impl Commands {
             s.target = None;
             s.bulk.asked = None;
             s.moving = None;
+            s.scm.discarding.clear();
         });
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);

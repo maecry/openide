@@ -7,6 +7,9 @@
 //! names, and those that the `.git/config` of a checked-in submodule names (not those of another
 //! repository that is just in the folder). And a submodule's `.git` may point to a network path. So
 //! call `status` only once the user has opened Source Control.
+//!
+//! `stage`, `unstage`, `discard` and `commit` run filters and hooks too, as the user's own git does:
+//! only for a button that the user pressed.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -56,6 +59,16 @@ const STATUS: Limit = Limit {
     time: Duration::from_secs(10),
     bytes: 8 * 1024 * 1024,
 };
+/// For what changes the index or the files.
+const CHANGE: Limit = Limit {
+    time: Duration::from_secs(10),
+    bytes: BLOB.bytes,
+};
+/// The repository's hooks take their time.
+const COMMIT: Limit = Limit {
+    time: Duration::from_secs(120),
+    bytes: BLOB.bytes,
+};
 /// For one file, and for short answers.
 pub const BLOB: Limit = Limit {
     time: Duration::from_secs(2),
@@ -73,6 +86,7 @@ const MAX_FILE: u64 = 1024 * 1024;
 /// What git opens in the folder of a repository.
 const OPENED: &[&str] = &[
     "HEAD",
+    "hooks",
     "index",
     "info",
     "info/attributes",
@@ -90,6 +104,7 @@ const OPENED: &[&str] = &[
 const PATHS: &[&[u8]] = &[
     b"core.excludesfile",
     b"core.attributesfile",
+    b"core.hookspath",
     b"diff.orderfile",
 ];
 /// May stand before any setting that is a path.
@@ -363,7 +378,8 @@ impl Check<'_> {
                 } else if value.starts_with(OPTIONAL) || PATHS.contains(&&*key) {
                     // Git looks for an optional file as soon as it reads the setting.
                     let path = value.strip_prefix(OPTIONAL).unwrap_or(&value);
-                    if !path.is_empty() {
+                    // The second is how one says "none", also on Windows.
+                    if !path.is_empty() && path != b"/dev/null" {
                         relative.push(path.to_vec());
                     }
                 }
@@ -512,7 +528,11 @@ impl Ended {
         if self.code == Some(0) {
             return Ok(self.out);
         }
-        let said = String::from_utf8_lossy(&self.said);
+        let mut said = String::from_utf8_lossy(&self.said);
+        // `commit` says there that there is nothing to commit.
+        if said.trim().is_empty() {
+            said = String::from_utf8_lossy(&self.out);
+        }
         Err(if said.starts_with("fatal: not a git repository") {
             GitError::NoRepository
         } else if !said.trim().is_empty() {
@@ -755,6 +775,70 @@ pub fn blob(repo: &Repo, rev: &str, path: &str) -> Result<Option<String>, GitErr
     let id = text(id.answer()?)?;
     let bytes = run(repo, &["cat-file", "blob", id.trim_end()], b"", BLOB)?;
     text(bytes).map(Some)
+}
+
+/// Whether git would get to `path` by leaving the open folder, or by way of a link.
+pub fn leads_out(root: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    let mut parts = path.components();
+    let link = |p: &Path| (root.join(p).symlink_metadata()).is_ok_and(|m| m.is_symlink());
+    !parts.all(|c| matches!(c, Component::Normal(_))) || path.ancestors().skip(1).any(link)
+}
+
+/// Refuses a repository whose settings have its files elsewhere, and paths that lead there.
+fn in_folder(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+    let top = text(run(repo, &["rev-parse", "--show-toplevel"], b"", BLOB)?)?;
+    let top = Path::new(top.strip_suffix('\n').unwrap_or(&top));
+    let real = |p: &Path| p.canonicalize().map_err(|e| failed(&e.to_string()));
+    let inside = real(&repo.root)?.starts_with(real(top)?);
+    if !inside || paths.iter().any(|p| leads_out(&repo.root, p)) {
+        return Err(failed(
+            "This repository's files are not in the open folder.",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `args` on just these files.
+fn change(repo: &Repo, args: &[&str], paths: &[String]) -> Result<(), GitError> {
+    in_folder(repo, paths)?;
+    // Git would take no names for all files.
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let from_input = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    let args = [args, &from_input].concat();
+    run(repo, &args, paths.join("\0").as_bytes(), CHANGE).map(drop)
+}
+
+/// A folder stands for all that is in it, also in the other two.
+pub fn stage(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+    change(repo, &["add", "-A"], paths)
+}
+
+pub fn unstage(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+    change(repo, &["reset", "-q"], paths)
+}
+
+/// Gives the files the text that is staged. What is in the place of one or of its folder is deleted
+/// for that, whatever it is: look before.
+pub fn discard(repo: &Repo, paths: &[String]) -> Result<(), GitError> {
+    change(repo, &["restore", "--worktree"], paths)
+}
+
+/// Commits what is staged, in all of the repository.
+pub fn commit(repo: &Repo, message: &str) -> Result<(), GitError> {
+    in_folder(repo, &[])?;
+    let args = [
+        // Else the hooks could name no files by a pattern.
+        "--no-literal-pathspecs",
+        "commit",
+        "-q",
+        "--cleanup=whitespace",
+        "-F",
+        "-",
+    ];
+    run(repo, &args, message.as_bytes(), COMMIT).map(drop)
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, GitError> {
@@ -1125,6 +1209,7 @@ mod tests {
             ".git/commondir",
             ".git/objects",
             ".git/refs",
+            ".git/hooks",
             ".git/objects/info",
             ".git/objects/info/alternates",
             ".git/more",
@@ -1144,6 +1229,9 @@ mod tests {
             fs::create_dir(dir.path().join("inside")).unwrap();
             fs::write(dir.path().join("inside/more"), "").unwrap();
             testing::git(&repo, &["config", "include.path", include]);
+            // The setting names the folder that git takes anyway.
+            testing::git(&repo, &["config", "--unset", "core.hooksPath"]);
+            fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
             assert_eq!(head(&repo).as_deref(), Some("main"));
             if at.is_dir() {
                 fs::rename(&at, &real).unwrap();
@@ -1174,6 +1262,8 @@ mod tests {
         set("core.excludesFile", "~/.gitignore");
         set("core.attributesFile", ":(optional)attributes");
         set("diff.orderFile", "order");
+        // How hooks are switched off, on Windows too.
+        set("core.hooksPath", "/dev/null");
         fs::write(dir.path().join("order"), "*").unwrap();
         fs::write(dir.path().join("with space"), "[x]\ny = 5").unwrap();
         set("include.path", "../with space");
@@ -1306,6 +1396,8 @@ mod tests {
         refused(config, "[core]\nattributesFile = //HOST/x");
         // Each command looks whether an optional file is there.
         refused(config, "[core]\nhooksPath = :(optional)//HOST/x");
+        // Each command that writes the index or files looks for hooks.
+        refused(config, "[core]\nhooksPath = //HOST/x");
         refused(config, "[diff]\norderFile = //HOST/x");
         refused(config, "[extensions]\nrefStorage = files:////HOST/x");
         refused(".git/config.worktree", "[include]\npath = //HOST/x");
@@ -1417,14 +1509,7 @@ mod tests {
         let file = dir.path().join("a.txt");
         fs::write(&file, "x").unwrap();
         testing::git(&repo, &["add", "."]);
-        let script = dir.path().join(".git/hooks/post-index-change");
-        fs::create_dir_all(script.parent().unwrap()).unwrap();
-        fs::write(&script, "#!/bin/sh\necho x > .git/ran\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        testing::hook(dir.path(), "post-index-change", "echo x > .git/ran");
         let ran = dir.path().join(".git/ran");
         // Written again, so that git wants to note its new time.
         std::thread::sleep(Duration::from_millis(20));
@@ -1468,5 +1553,183 @@ mod tests {
         assert!(sees(&repo));
         repo.scrub_env = vec!["CARGO_PKG_NAME".into()];
         assert!(!sees(&repo));
+    }
+
+    fn names(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// The staged files, from the repository's root.
+    fn staged(repo: &Repo) -> Vec<String> {
+        let out = testing::git(repo, &["diff", "--cached", "--name-only", "-z"]);
+        out.split_terminator('\0').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn odd_names_are_staged_exactly() {
+        let Some((dir, repo)) = testing::repo() else {
+            return;
+        };
+        let mut odd = vec!["-n.txt", "a b.txt", "\u{fc}.txt", "[a].txt", "a.txt", "#x"];
+        for name in &odd {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        // On Windows that is a stream of a file without a name.
+        if !cfg!(windows) && fs::write(dir.path().join(":x"), "x").is_ok() {
+            odd.push(":x");
+        }
+        for name in odd {
+            stage(&repo, &names(&[name])).unwrap();
+            assert_eq!(staged(&repo), [name]);
+            unstage(&repo, &names(&[name])).unwrap();
+            assert_eq!(staged(&repo), [""; 0]);
+        }
+        // Git takes no names for all of them.
+        stage(&repo, &[]).unwrap();
+        assert_eq!(staged(&repo), [""; 0]);
+        testing::git(&repo, &["add", "."]);
+        unstage(&repo, &[]).unwrap();
+        assert!(!staged(&repo).is_empty());
+    }
+
+    #[test]
+    fn staging_below_the_repositorys_root() {
+        let Some((dir, mut repo)) = testing::repo() else {
+            return;
+        };
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["x.txt", "sub/x.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        repo.root = dir.path().join("sub");
+        stage(&repo, &names(&["x.txt"])).unwrap();
+        assert_eq!(staged(&repo), ["sub/x.txt"]);
+        // Not even a file of the same repository, if it is above the open folder.
+        assert!(stage(&repo, &names(&["../x.txt"])).is_err());
+        assert_eq!(staged(&repo), ["sub/x.txt"]);
+    }
+
+    #[test]
+    fn unstage_before_the_first_commit() {
+        let Some((dir, repo)) = testing::repo() else {
+            return;
+        };
+        for name in ["a.txt", "b.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        testing::git(&repo, &["add", "."]);
+        unstage(&repo, &names(&["a.txt"])).unwrap();
+        assert_eq!(staged(&repo), ["b.txt"]);
+        assert!(dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn discard_restores_the_index_not_head() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "2").unwrap();
+        stage(&repo, &names(&["a.txt"])).unwrap();
+        fs::write(&file, "3").unwrap();
+        discard(&repo, &names(&["a.txt"])).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"2");
+        assert_eq!(staged(&repo), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_message_may_start_with_a_hash() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        fs::write(dir.path().join("a.txt"), "2").unwrap();
+        stage(&repo, &names(&["a.txt"])).unwrap();
+        commit(&repo, "#1 fix\n\n# more\n").unwrap();
+        let said = testing::git(&repo, &["log", "-1", "--format=%B"]);
+        assert_eq!(said.trim_end(), "#1 fix\n\n# more");
+    }
+
+    #[test]
+    fn a_hook_may_name_files_by_a_pattern() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        fs::write(dir.path().join("a.txt"), "2").unwrap();
+        stage(&repo, &names(&["a.txt"])).unwrap();
+        fs::write(dir.path().join("new.txt"), "x").unwrap();
+        testing::hook(dir.path(), "pre-commit", "git add -- '*.txt'");
+        commit(&repo, "two").unwrap();
+        let files = testing::git(&repo, &["ls-tree", "--name-only", "HEAD"]);
+        assert_eq!(files, "a.txt\nnew.txt\n");
+    }
+
+    #[test]
+    fn why_nothing_changed_can_be_read() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        // Git says this where answers go.
+        let Err(GitError::Failed(why)) = commit(&repo, "two") else {
+            panic!("there was nothing to commit")
+        };
+        assert!(why.contains("nothing to commit"), "{why}");
+        // As a git that was ended leaves it. It may be another's, so it stays.
+        let lock = dir.path().join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        fs::write(dir.path().join("a.txt"), "2").unwrap();
+        let Err(GitError::Failed(why)) = stage(&repo, &names(&["a.txt"])) else {
+            panic!("the index is locked")
+        };
+        assert!(why.contains("index.lock': File exists"), "{why}");
+        assert!(lock.exists());
+    }
+
+    #[test]
+    fn files_that_are_elsewhere_are_not_touched() {
+        let Some((dir, mut repo)) = testing::repo() else {
+            return;
+        };
+        let file = |name: &str| dir.path().join(name).join("a.txt");
+        for name in ["work", "other"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(file(name), "1").unwrap();
+        }
+        repo.root = dir.path().join("work");
+        testing::git(&repo, &["init", "-b", "main"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t")] {
+            testing::git(&repo, &["config", key, value]);
+        }
+        let paths = names(&["a.txt"]);
+        stage(&repo, &paths).unwrap();
+        commit(&repo, "one").unwrap();
+        testing::git(&repo, &["config", "core.worktree", "../../other"]);
+        for name in ["work", "other"] {
+            fs::write(file(name), "2").unwrap();
+        }
+        let index = || fs::read(dir.path().join("work/.git/index")).unwrap();
+        let before = index();
+        let refused = Err(failed(
+            "This repository's files are not in the open folder.",
+        ));
+        assert_eq!(stage(&repo, &paths), refused);
+        assert_eq!(unstage(&repo, &paths), refused);
+        assert_eq!(discard(&repo, &paths), refused);
+        assert_eq!(commit(&repo, "two"), refused);
+        assert!(index() == before);
+        for name in ["work", "other"] {
+            assert_eq!(fs::read(file(name)).unwrap(), b"2");
+        }
+
+        // Nor by way of a link.
+        testing::git(&repo, &["config", "--unset", "core.worktree"]);
+        fs::create_dir(repo.root.join("sub")).unwrap();
+        fs::write(repo.root.join("sub/a.txt"), "1").unwrap();
+        let paths = names(&["sub/a.txt"]);
+        stage(&repo, &paths).unwrap();
+        fs::remove_dir_all(repo.root.join("sub")).unwrap();
+        if testing::link_dir(&dir.path().join("other"), &repo.root.join("sub")) {
+            assert_eq!(discard(&repo, &paths), refused);
+            assert_eq!(fs::read(file("other")).unwrap(), b"2");
+        }
     }
 }

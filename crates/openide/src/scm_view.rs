@@ -2,13 +2,13 @@
 
 use rune::{Color, El, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextRole, Tree,
-    TreeItem, file_icon,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, TextArea,
+    TextRole, Tree, TreeItem, context_menu, file_icon,
 };
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Ide, new_diff, run_command};
+use crate::app::{Ide, Side, new_diff, run_command};
 use crate::follow::diff_font;
 use crate::git::{Entry, State};
 use crate::scm::{CHANGES, Row, STAGED};
@@ -61,7 +61,79 @@ fn icon_button(icon: &'static rune::Icon, label: &str, id: &'static str, k: &Kit
         .preserve_focus_on_press(true)
 }
 
-pub fn view(s: &Ide, k: &'static Kit) -> El {
+/// The buttons of a row, `idle`: git may be given something to do. None for another repository in
+/// the folder, whose path ends in `/`.
+fn row_buttons(id: &str, staged: bool, idle: bool, k: &Kit) -> Vec<El> {
+    type Act = (
+        &'static rune::Icon,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let acts: &[Act] = match (id, staged) {
+        (STAGED, _) => &[(
+            &icons::MINUS,
+            "Unstage All",
+            "git.unstageAll",
+            "unstage-all",
+        )],
+        (CHANGES, _) => &[(&icons::PLUS, "Stage All", "git.stageAll", "stage-all")],
+        _ if id.ends_with('/') => &[],
+        (_, true) => &[(&icons::MINUS, "Unstage", "git.unstage", "unstage")],
+        (_, false) => &[
+            (&icons::RESET, "Discard", "git.clean", "discard"),
+            (&icons::PLUS, "Stage", "git.stage", "stage"),
+        ],
+    };
+    let button = |&(icon, label, command, key): &Act| {
+        let row = id.to_owned();
+        let key = match id {
+            STAGED | CHANGES => format!("scm/{key}"),
+            _ => format!("scm/{key}/{id}"),
+        };
+        IconButton::new(icon)
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(label)
+            .disabled(!idle)
+            .on_press(move |s: &mut Ide, tx: &mut Tx| {
+                s.scm.tree.select(&row);
+                run_command(s, command, tx)
+            })
+            .build(k)
+            .preserve_focus_on_press(true)
+            .key(key)
+    };
+    acts.iter().map(button).collect()
+}
+
+/// The message and the button for the next commit.
+fn commit_form(s: &Ide, idle: bool, k: &Kit) -> El {
+    let commit = |s: &mut Ide, tx: &mut Tx| run_command(s, "git.commit", tx);
+    let message = TextArea::new(&s.scm.message)
+        .width(None)
+        .auto_grow(2, 8)
+        .scroll_bar(true)
+        .placeholder("Message (Ctrl+Enter commits)")
+        .label("Commit message")
+        .return_inserts_newline(true)
+        .on_edit(|s: &mut Ide| &mut s.scm.message)
+        .on_submit(commit)
+        .build(k)
+        .key("scm/message");
+    let button = Button::new(s.scm.busy.unwrap_or("Commit"))
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .disabled(!idle)
+        .on_press(commit)
+        .build(k)
+        .preserve_focus_on_press(true)
+        .key("scm/commit");
+    let form = col().w_full().px(10.0).pb(8.0).gap(6.0);
+    form.child(message).child(button)
+}
+
+pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
     let title = text("Source Control")
         .font(k.ty.small_medium)
         .color(k.c.text_muted);
@@ -103,6 +175,8 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
     if !scm.seen {
         return pane.child(muted("Looking for changes"));
     }
+    let idle = scm.busy.is_none() && !s.writing();
+    let pane = pane.child(commit_form(s, idle, k));
     let more = match scm.status.more {
         0 => None,
         n => Some(muted(&format!("{n} more are not listed.")).key("scm/more")),
@@ -118,9 +192,17 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
         |_: &Row| "",
     )
     .name("Changes")
-    .row(|node, row| match row.id {
-        STAGED => TreeItem::new("Staged Changes").badge(node.entry.to_string()),
-        CHANGES => TreeItem::new("Changes").badge(node.entry.to_string()),
+    .row(move |node, row| match row.id {
+        STAGED | CHANGES => {
+            let name = if node.staged {
+                "Staged Changes"
+            } else {
+                "Changes"
+            };
+            let item = TreeItem::new(name).badge(node.entry.to_string());
+            let buttons = row_buttons(row.id, node.staged, idle, k);
+            buttons.into_iter().fold(item, TreeItem::trailing)
+        }
         id => {
             let (name, dir) = split(id.split_once(':').map_or(id, |(_, path)| path));
             TreeItem::new(format!("{name}  {dir}").trim_end()).icon(file_icon(&name))
@@ -131,7 +213,10 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
         let entry = s.scm.status.entries.get(node.entry);
         match entry.filter(|_| row.id.contains(':')) {
             Some(entry) => match badge_view(entry, node.staged, k) {
-                Some((letter, words)) => el.description(words).child(letter),
+                Some((letter, words)) => el
+                    .description(words)
+                    .children(row_buttons(row.id, node.staged, idle, k))
+                    .child(letter),
                 None => el,
             },
             None => el,
@@ -143,10 +228,33 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
         s.scm.tree.select(id);
         run_command(s, "git.openChange", tx);
     })
+    .on_menu(|s: &mut Ide, id, at, _| {
+        s.scm.tree.select(id);
+        // The others have nothing in it.
+        s.menu = (!id.ends_with('/')).then_some(at);
+    })
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
-    pane.child(tree).children(more)
+    let pane = pane.child(tree).children(more);
+    let item = |label: &'static str, id: &'static str| {
+        MenuItem::new(label)
+            .key(format!("scm/menu/{id}"))
+            .on_select_tx(move |s: &mut Ide, tx: &mut Tx| {
+                s.menu = None;
+                run_command(s, id, tx);
+            })
+    };
+    let picked = scm.tree.selected().next().and_then(|id| scm.tree.get(id));
+    let menu = context_menu("scm/menu", pane, s.menu_of(Side::Scm));
+    let menu = match picked.is_some_and(|row| row.staged) {
+        true => menu.item(item("Unstage", "git.unstage")),
+        false => menu
+            .item(item("Stage", "git.stage"))
+            .item(item("Discard", "git.clean").danger(true)),
+    };
+    let menu = menu.on_close(|s: &mut Ide| s.menu = None);
+    menu.build(k, layer).grow(1.0).min_h(0.0)
 }
 
 /// The change over the editor. `bars`: the messages above the editor, which must stay in sight.

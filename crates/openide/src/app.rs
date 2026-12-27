@@ -19,7 +19,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButto
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
-use crate::bulk::{BUSY, Bulk, count, damage, list};
+use crate::bulk::{Bulk, count, damage, list};
 use crate::commands::{Commands, Place};
 use crate::doc::{Doc, MAX_LEN, Opened};
 use crate::file_ops::CopyJob;
@@ -47,7 +47,7 @@ pub const EDITOR: &str = "editor/code";
 
 /// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
 /// goes to the editor.
-const KEEPS: [&str; 7] = [
+const KEEPS: [&str; 8] = [
     "explorer/tree",
     terminal_view::VIEW,
     "agent/input",
@@ -55,6 +55,7 @@ const KEEPS: [&str; 7] = [
     "search/replace",
     "search/tree",
     "scm/tree",
+    "scm/message",
 ];
 
 const TIMERS: WakeKey = WakeKey::new(0x7469_6d65_7273);
@@ -94,7 +95,7 @@ pub struct Ide {
     pub side: Side,
     pub right: PaneState,
     pub tab_drag: TabDragState,
-    /// Where the explorer's context menu is open.
+    /// Where the context menu of the side bar's view is open.
     pub menu: Option<PointerPress>,
     /// The find bar, while it is open.
     pub find: Option<Find>,
@@ -685,6 +686,11 @@ impl Ide {
         }
     }
 
+    /// The explorer is there also while another view shows, and must not open a menu for that.
+    pub fn menu_of(&self, side: Side) -> Option<PointerPress> {
+        self.menu.filter(|_| self.side == side)
+    }
+
     /// The key as the focused editor has it. Every place that reads a key of the editor asks here.
     pub fn editor_key(&self, key: &'static str) -> &'static str {
         key
@@ -734,8 +740,7 @@ impl Ide {
 
     fn write(&mut self, i: usize) {
         // Between the job's last look at a file and its write, this save would be lost.
-        if self.bulk.running() {
-            self.notice = Some(BUSY.to_owned());
+        if self.refuse_saving() {
             return;
         }
         self.notice = None;
@@ -914,7 +919,7 @@ impl Ide {
     pub fn overwrite(&mut self) {
         // Also if it is refused: else the next command would be about this document.
         let target = self.take_target();
-        if self.refuse_unfinished() {
+        if self.refuse_saving() {
             return;
         }
         if let Some(i) = target {
@@ -962,6 +967,7 @@ impl Ide {
         self.remember_tabs();
         self.search.stop();
         self.bulk.stop();
+        self.scm.stop();
         self.stop_copy();
         self.agent.shut_down();
         // Killing takes a moment each. The scope waits for all of them.
@@ -1265,7 +1271,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let (side_label, other) = match s.side {
         Side::Explorer => ("Explorer", None),
         Side::Search => ("Search", Some(search_view::view(s, k, &mut layer))),
-        Side::Scm => ("Source Control", Some(scm_view::view(s, k))),
+        Side::Scm => ("Source Control", Some(scm_view::view(s, k, &mut layer))),
     };
     // There also behind another view: its tree would lose its place if it left. It keeps some height
     // of its own then: Rune warns of a list without any.

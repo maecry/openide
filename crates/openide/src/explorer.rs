@@ -181,7 +181,7 @@ pub fn refresh(files: &mut Files, root: &Path, stale: impl Fn(&str) -> bool) {
 
 /// The real path of entry `id`, which must be in the opened folder. If it is a link, the link and
 /// not what it leads to.
-fn entry(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
+pub fn entry(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
     let dir = ws.resolve(parent_id(id)).map_err(io::Error::other)?;
     let path = dir.join(name(Path::new(id)));
     path.symlink_metadata().map(|_| path)
@@ -189,7 +189,7 @@ fn entry(ws: &Workspace, id: &str) -> io::Result<PathBuf> {
 
 /// Not a link: Rune hands the path to Windows' shell, and nothing says that the shell never goes
 /// through a link to what it leads to.
-fn deletable(path: PathBuf) -> io::Result<PathBuf> {
+pub fn deletable(path: PathBuf) -> io::Result<PathBuf> {
     if path.symlink_metadata()?.is_symlink() {
         return Err(io::Error::other(
             "it is a link. Remove it in the terminal, so that what it leads to stays",
@@ -639,7 +639,7 @@ pub fn view(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
             })
     };
     let selected = s.selected_id().is_some();
-    let mut menu = context_menu("explorer/menu", pane, s.menu)
+    let mut menu = context_menu("explorer/menu", pane, s.menu_of(Side::Explorer))
         .item(item("New File", "explorer.newFile"))
         .item(item("New Folder", "explorer.newFolder"));
     if selected {

@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, editor settings, your own keys, files from outside the open folder (Open File in the command palette), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+K), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -16,7 +16,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 | Ctrl+H | Find with the Replace field: Enter replaces the match and goes to the next, Replace All changes the whole file as one undo step and does not save it |
 | Ctrl+Shift+F | Search in all files of the folder: Enter searches, a click on a result opens it |
 | Ctrl+Shift+H | The same with the Replace field: replace one result, all in a file, or all that was found |
-| Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it |
+| Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
 | Ctrl+N, Ctrl+Shift+S | New untitled file, save under another name |
 | Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Shift+W | Open folder, save, close editor, close window |
 | Ctrl+B, Ctrl+Alt+B, Ctrl+, | Side bar, agent panel, settings |
@@ -59,9 +59,16 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** language servers, extensions, autocomplete, a debugger, staging and committing (use the terminal), and split editors. macOS and Linux are untested.
+**Not in this version:** language servers, extensions, autocomplete, a debugger, git branches, push, pull and merge (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
+
+**Staging, discarding and committing** in Source Control: the buttons in a row, or its right-click menu, act on that file; the same menu on a group acts on all files in it.
+
+- **Discard cannot be undone.** After a question it gives a file the text that is staged, or else that of the last commit, and what you changed since is gone. Only new files, which Git does not know yet, go to the recycle bin instead. A file with unsaved edits is refused, and one that got another state since the question is left alone. So is one with another file or folder in its place, a file announced with `git add -N`, a file with a conflict and a repository inside this one: use the terminal for these.
+- Commit runs the repository's hooks, like `git commit` in a terminal, but without the variables that hold the keys of your providers. If a hook refuses, OpenIDE shows what it said and keeps your message. A commit may take 120 seconds; then Git and the programs of its hooks are ended. Staging, unstaging and discarding may take 10 seconds. The window cannot be closed while one of these runs.
+- Commit takes all that is staged in the repository. If the open folder is only a part of it, that includes staged files outside the folder, which the view does not list.
+- If Git was ended in the middle, it can leave a file `.git/index.lock`, and says so the next time. Delete that file if no other Git is running.
 
 **Known limits:**
 
@@ -89,7 +96,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Only the folder that was open last gets its tabs back, at most 100 and 20 MB of text, and only if OpenIDE was closed properly: after a crash it starts without tabs. Starting with a file or another folder opens without the last tabs and forgets them. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.
 - Follow mode shows no new change while the editor or the file tree has the keyboard, also after a click on a file there, or the tab in front has unsaved changes. A diff that is already up stays beside the file tree until the changes stop; it goes when you work in the editor. It also waits while a change of Source Control is open.
 - Source Control needs Git on the `PATH`. If the repository's `.git` is not a folder directly in the open one (the open folder is below the repository's root, or is a worktree or a submodule), a commit made in a terminal shows only when you come back to the window or press Refresh.
-- OpenIDE does not run Git for a repository whose files in `.git` name a network path (`\\server\share`), for example in `include.path` or as the place of a worktree: opening the folder would contact that computer. The same goes for names there that it cannot check for sure (a file that is missing, a name that starts with a space, a link in place of `.git` or of a file in it). Source Control then says so. The settings of a checked-in submodule are not checked, and Git reads them once Source Control is open.
+- OpenIDE does not run Git for a repository whose files in `.git` name a network path (`\\server\share`), for example in `include.path`, in `core.hooksPath` or as the place of a worktree: opening the folder would contact that computer. The same goes for names there that it cannot check for sure (a file that is missing, a name that starts with a space, a link in place of `.git` or of a file or folder in it, also `.git/hooks`). Source Control then says so. The settings of a checked-in submodule are not checked, and Git reads them once Source Control is open.
 - `.git/info/exclude` is not read: files that only it names show in the file tree, in quick open, in searches and in follow mode.
 - Looking for changes can run programs that the repository's own git settings name, as `git status` in a terminal does. So OpenIDE looks only after you have opened Source Control in that folder. If the view is still open from another folder, press Show Changes.
 - Source Control lists at most 5,000 files. It shows no changes of files over 512 kB, of binary files, of links and of other repositories in the folder, and compares with the file on disk, not with unsaved text.

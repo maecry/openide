@@ -283,6 +283,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   command about the text in front belongs in `commands::about_text`, or, if it writes or loses text, in `commands::acts_unseen`, which only closes the change.
   What takes the selection of the document in front must not take it then (`AgentPanel`'s context, `find_in_files`).
 - `Changes::git` can come with no paths at all: a batch is not always about files.
+- What changes the index or files goes through `Ide::send_change`, after `refuse_change`: one job at a time. `Scm::busy` is set for all four, `Scm::writing` not for a
+  commit, which may take minutes: an agent's work and the user's saves go on meanwhile. So a save asks `refuse_saving`, not `refuse_unfinished`.
+- Git takes an empty list of paths for all files (`add -A`, `reset`), and a folder for all that is in it. `git restore` deletes whatever is in the way of a file, also
+  an untracked folder, and empties a file added with `-N`: `scm::replaceable` looks first, again in the worker right before.
+- `Entry::from` of a renaming that is staged is unknown to `git add`, which then stages nothing; `git reset` needs it. One path can have two entries, one for each group.
+- `Ide::menu` is for the view of `Ide::side`: read it through `menu_of`, and clear it when what it is on leaves, or no key works any more.
 - In a test, state changed past `rt.update` does not run the view again: call `rt.update(|_, _| ())` before `rt.frame`.
 
 ## Auto save

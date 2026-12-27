@@ -152,7 +152,7 @@ impl Ide {
     /// Lets the user choose where document `i` goes. The answer comes to `save_as`; without one
     /// everything stays as it is.
     pub fn ask_save_as(&mut self, i: usize, then: Then) {
-        if self.refuse_unfinished() {
+        if self.refuse_saving() {
             return;
         }
         let doc = self.docs[i].path.clone();
@@ -170,7 +170,7 @@ impl Ide {
             return;
         };
         // Also for a job that began since: see `write`.
-        if self.refuse_unfinished() {
+        if self.refuse_saving() {
             return;
         }
         // Through a link to its target, as `open_file` does. What is not there yet has no real path.

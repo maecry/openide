@@ -863,9 +863,23 @@ impl Ide {
         true
     }
 
+    /// Whether a job writes files that were there before, so that a save meanwhile could be lost.
+    fn rewriting(&self) -> bool {
+        self.bulk.running() || self.scm.writing()
+    }
+
+    /// `rewriting`, and says so. For a save.
+    pub fn refuse_saving(&mut self) -> bool {
+        let busy = self.rewriting();
+        if busy {
+            self.notice = Some(BUSY.to_owned());
+        }
+        busy
+    }
+
     /// Whether the app writes files for the user. What the watcher tells waits until it has ended.
     pub fn writing(&self) -> bool {
-        self.bulk.running() || self.copying.is_some()
+        self.rewriting() || self.copying.is_some()
     }
 
     /// `writing`, and says so. For what must not get in the way of a job, or must be known to
@@ -880,7 +894,7 @@ impl Ide {
 
     /// Whether a job runs that must not be broken off by closing the window or the folder.
     pub fn unfinished(&self) -> bool {
-        self.bulk.running()
+        self.rewriting() || self.scm.busy.is_some()
     }
 
     /// `unfinished`, and says so.

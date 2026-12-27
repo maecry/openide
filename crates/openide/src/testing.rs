@@ -171,3 +171,15 @@ pub(crate) fn git(repo: &Repo, args: &[&str]) -> String {
     let out = run_git(repo, args).unwrap_or_else(|e| panic!("{args:?}: {e:?}"));
     String::from_utf8(out).unwrap()
 }
+
+/// Has git run this `sh` script at that moment, from the root of the repository.
+pub(crate) fn hook(root: &Path, name: &str, script: &str) {
+    let path = root.join(".git/hooks").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
