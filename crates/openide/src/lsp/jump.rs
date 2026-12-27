@@ -22,6 +22,7 @@ use super::uri::{path_of, uri_of};
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, Ide, Overlay, is_on_network, name};
 use crate::doc::Doc;
+use crate::markdown::is_deep;
 use crate::problems::{MAX_URI, below, spot};
 use crate::quick_open::{Row, fuzzy_rank};
 use crate::save::folded;
@@ -39,7 +40,6 @@ const MAX_PARTS: usize = 50;
 /// Of that, what the card has, in bytes and lines.
 const MAX_SHOWN: usize = 20_000;
 const MAX_LINES: usize = 200;
-const MAX_DEPTH: usize = 40;
 /// Problems in the card.
 const MAX_PROBLEMS: usize = 5;
 /// Of a server's list of places.
@@ -173,20 +173,6 @@ fn fenced(language: &str, code: &str) -> String {
     let known = |c: &char| c.is_ascii_alphanumeric() || "+-_#".contains(*c);
     let language: String = language.chars().take(50).filter(known).collect();
     format!("{fence}{language}\n{code}\n{fence}")
-}
-
-/// Whether lists and quotes may lie so deep in each other that Rune has no stack left to draw them,
-/// which ends the app. May be wrong about code that is indented by 80 columns.
-fn is_deep(markdown: &str) -> bool {
-    markdown.lines().any(|line| {
-        let mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
-        let start = &line[..line.len() - line.trim_start_matches(mark).len()];
-        let quotes = start.matches('>').count();
-        // A tab goes to the next of the columns 4, 8, 12 and so on.
-        let columns = start.chars().count() + 3 * start.matches('\t').count();
-        // Each level of a list takes two columns or more: its mark and a space, or as many spaces.
-        quotes + (columns - quotes) / 2 > MAX_DEPTH
-    })
 }
 
 /// Markdown in which no number stands for a character that `visible` spells out, and no name for any
@@ -784,6 +770,7 @@ mod tests {
     use crate::commands::{BACK, Commands, DEFINITION, PLACES, Place, REFERENCES, applies};
     use crate::lsp::client::State;
     use crate::lsp::typing::{Completion, Signature};
+    use crate::markdown::MAX_DEPTH;
     use crate::quick_open::choose;
     use crate::testing::{Fixture, click, live_window, place, poll_until, told};
     use lsp_types::GotoDefinitionResponse;

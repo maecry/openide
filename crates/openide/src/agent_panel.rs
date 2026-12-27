@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ use rune_theme_opencode::icons;
 
 use crate::app::{Effect, Ide, Wake, name, new_diff, run_command};
 use crate::follow::first_changed_line;
+use crate::markdown::is_deep;
 use crate::settings;
 
 /// A click or key this soon after a question appeared was meant for what was there before.
@@ -92,6 +93,8 @@ pub struct AgentPanel {
     shown_at: Cell<Option<Instant>>,
     /// The outputs shown, by item.
     open: HashMap<usize, AnsiLog>,
+    /// The messages, by item, that show as plain text: as Markdown they could end the app.
+    plain: HashSet<usize>,
     root: PathBuf,
     /// Here between runs; the thread has it during one.
     agent: Option<Agent>,
@@ -139,6 +142,7 @@ impl AgentPanel {
             cut: None,
             shown_at: Cell::new(None),
             open: HashMap::new(),
+            plain: HashSet::new(),
             root: PathBuf::new(),
             agent: None,
             thread: None,
@@ -280,10 +284,18 @@ impl AgentPanel {
 
     pub fn apply_event(&mut self, e: UiEvent) {
         match e {
-            UiEvent::Agent(Event::Text(t)) => match self.items.last_mut() {
-                Some(Item::Assistant(all)) => all.push_str(&t),
-                _ => self.items.push(Item::Assistant(t)),
-            },
+            UiEvent::Agent(Event::Text(t)) => {
+                if !matches!(self.items.last(), Some(Item::Assistant(_))) {
+                    self.items.push(Item::Assistant(String::new()));
+                }
+                if let Some(Item::Assistant(all)) = self.items.last_mut() {
+                    let line = all.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+                    all.push_str(&t);
+                    if is_deep(&all[line..]) {
+                        self.plain.insert(self.items.len() - 1);
+                    }
+                }
+            }
             UiEvent::Agent(Event::ToolStart { name, summary }) => self.items.push(Item::Tool {
                 name,
                 summary,
@@ -893,6 +905,7 @@ fn item_view(s: &Ide, i: usize, item: &Item, k: &Kit) -> Option<El> {
                 .child(body(t.clone())),
         ),
         Item::Assistant(t) if t.is_empty() => return None,
+        Item::Assistant(t) if s.agent.plain.contains(&i) => body(t.clone()).w_full(),
         Item::Assistant(t) => col().w_full().child(
             Markdown::new(t.as_str())
                 .key(format!("agent/message-{i}"))
@@ -1096,6 +1109,7 @@ mod tests {
     use super::*;
     use crate::app::poll;
     use crate::commands::Commands;
+    use crate::markdown::MAX_DEPTH;
     use openide_agent::agent::ScriptedLlm;
     use openide_agent::config::{ActiveModel, Provider};
     use openide_agent::llm::{Message, Request, ToolCall};
@@ -1743,6 +1757,44 @@ mod tests {
         let mut ide = Ide::new(dir.path().join("cfg/config.json"));
         ide.open_folder(work);
         ide
+    }
+
+    /// The window's thread has a stack of 1 MiB on Windows, and the text comes from a model.
+    #[test]
+    fn nested_markdown_leaves_room_on_the_stack() {
+        let step = |mark: &str| (0..76).map(|n| "\t".repeat(n) + mark + "x\n").collect();
+        let shapes: [String; 7] = [
+            step("- - "),
+            (0..300).map(|n| "> ".repeat(n) + "x\n").collect(),
+            // This one is too much for a release build too.
+            ">".repeat(510) + "x",
+            // Such a line end counts for Rune too.
+            "x\r".to_owned() + &"- ".repeat(200) + "x",
+            "**a *b ".repeat(2000) + &"c* d** ".repeat(2000),
+            // As deep as it may be.
+            "- ".repeat(MAX_DEPTH) + "x",
+            ">".repeat(MAX_DEPTH - 1) + " x",
+        ];
+        // A debug build has no room in 1 MiB for the window alone.
+        let stack = if cfg!(debug_assertions) { 1536 } else { 1024 };
+        for (n, odd) in shapes.into_iter().enumerate() {
+            println!("shape {n}");
+            let drawn = move || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut rt = crate::testing::window(ide(&dir));
+                // It comes in pieces, and those before it are drawn too.
+                for part in [&odd[..odd.len() / 2], &odd[odd.len() / 2..]] {
+                    let part = agent(Event::Text(part.into()));
+                    rt.update(|s, _| s.agent.apply_event(part));
+                    rt.frame(0.3);
+                    rt.frame(0.3);
+                }
+                assert!(rt.find("agent/item-0").is_some());
+                assert_eq!(rt.state.agent.plain.contains(&0), n < 4);
+            };
+            let small = std::thread::Builder::new().stack_size(stack << 10);
+            small.spawn(drawn).unwrap().join().unwrap();
+        }
     }
 
     #[test]

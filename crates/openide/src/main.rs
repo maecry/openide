@@ -22,6 +22,7 @@ mod keymap;
 mod keys;
 mod lines;
 mod lsp;
+mod markdown;
 mod menu_bar;
 mod problems;
 mod procs;
