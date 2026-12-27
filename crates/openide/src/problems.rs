@@ -550,7 +550,13 @@ pub fn view(s: &Ide, k: &'static Kit) -> El {
             .no_focus_ring()
             .label(none)
             .px(12.0)
-            .child(text(none).font(k.ty.ui).color(k.c.text_muted));
+            .child(
+                text(none)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .w_full(),
+            );
     }
     Tree::new(
         |s: &Ide| &s.problems.tree,

@@ -434,7 +434,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     let pane = col().w_full().h_full().child(side_title("Search", k));
     if s.folder.is_none() {
         let none = text("No folder open").font(k.ty.ui).color(k.c.text_muted);
-        return pane.child(none.px(10.0));
+        return pane.child(none.px(6.0));
     }
     let search = &s.search;
     let field = |key: &'static str, label: &'static str, edit: fn(&mut Ide) -> &mut TextEdit| {
@@ -467,7 +467,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     ];
     let toggles = row()
         .w_full()
-        .gap(4.0)
+        .gap(3.0)
         .center_y()
         .children(option_toggles(&search.options, options, k))
         .child(row().grow(1.0))
@@ -531,7 +531,7 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     let globs = "Globs with commas between them, such as *.rs, src. For the character [ write [[].";
     let form = col()
         .w_full()
-        .px(10.0)
+        .px(6.0)
         .pb(8.0)
         .gap(6.0)
         .child(query(&search.query))

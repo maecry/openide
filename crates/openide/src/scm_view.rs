@@ -143,7 +143,7 @@ fn commit_form(s: &Ide, idle: bool, k: &Kit) -> El {
             .wrap_anywhere()
             .w_full()
     });
-    let form = col().w_full().px(10.0).pb(8.0).gap(6.0);
+    let form = col().w_full().px(6.0).pb(8.0).gap(6.0);
     form.child(message).children(outside).child(button)
 }
 
@@ -175,7 +175,7 @@ fn pane(s: &Ide, k: &'static Kit) -> El {
     let pane = col().w_full().h_full();
     let line = |t: String, color| {
         let t = text(t).font(k.ty.ui).color(color);
-        t.wrap_anywhere().w_full().px(10.0).pb(8.0)
+        t.wrap_anywhere().w_full().px(6.0).pb(8.0)
     };
     let muted = |t: &str| line(t.to_owned(), k.c.text_muted);
     let scm = &s.scm;
@@ -192,7 +192,7 @@ fn pane(s: &Ide, k: &'static Kit) -> El {
         return pane
             .child(title)
             .child(muted(why))
-            .child(row().px(10.0).child(show));
+            .child(row().px(6.0).child(show));
     }
     let refresh = icon_button(&icons::REFRESH, "Refresh", "git.refresh", k);
     title = title

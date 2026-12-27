@@ -14,8 +14,8 @@ use openide_agent::config::Config;
 use openide_agent::tools::no_rules_by;
 use openide_agent::workspace::Workspace;
 use rune::{
-    ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent,
-    Mods, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
+    ClipboardContent, CloseResponse, Color, Cx, El, FileDialogOptions, FileDialogResult, Key,
+    KeyEvent, Mods, PointerPress, Tx, WakeKey, Waker, col, el, row, text,
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView};
@@ -1727,7 +1727,7 @@ pub fn side_title(name: &str, k: &Kit) -> El {
         .color(k.c.text_muted)
         .truncate()
         .shrink();
-    row().w_full().h(35.0).px(12.0).center_y().child(title)
+    row().w_full().h(35.0).px(8.0).center_y().child(title)
 }
 
 /// Runs a command and what it asks of the window. Every key, menu and button goes through here.
@@ -1863,6 +1863,20 @@ fn kit(dark: bool) -> &'static Kit {
     })
 }
 
+/// Between two sections of the window, which are cards, and around them. The grips are in there.
+pub const GAP: f32 = 6.0;
+
+fn card(section: El, k: &Kit) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .radius(k.radius.lg)
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(k.radius.lg)
+        .child(section.grow(1.0).min_h(0.0))
+}
+
 pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let dark = s.cfg.dark.unwrap_or(cx.system_dark());
     let k = kit(dark);
@@ -1870,19 +1884,25 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let mut layer = Vec::new();
     let editor = editor::view(s, cx, k, &mut layer);
     // There also while the panel is closed: the editor would lose its place if it moved in the tree.
-    let mut main = SplitPane::vertical(
-        if s.panel_open { s.panel_split } else { 1.0 },
-        editor,
-        terminal_view::view(s, cx.layout_size("terminal/tabs").map(|z| z[0]), k),
-    )
-    .key("panel/split")
-    .handle_key("panel/resize")
-    .label("Resize the panel")
-    .disabled(!s.panel_open)
-    .divider_width(if s.panel_open { 1.0 } else { 0.0 })
-    .min_sizes(120.0, if s.panel_open { 100.0 } else { 0.0 })
-    .on_change(|s: &mut Ide, share| s.panel_split = share)
-    .build(k);
+    let panel = terminal_view::view(s, cx.layout_size("terminal/tabs").map(|z| z[0]), k);
+    let panel = match s.panel_open {
+        true => col().pb(GAP).child(card(panel, k)),
+        false => panel,
+    };
+    let share = if s.panel_open { s.panel_split } else { 1.0 };
+    let mut main = SplitPane::vertical(share, card(editor, k), panel)
+        .key("panel/split")
+        .handle_key("panel/resize")
+        .label("Resize the panel")
+        // Also the gap below the editor while the panel is closed.
+        .divider_width(GAP)
+        .handle_size(GAP)
+        .divider_color(Color::TRANSPARENT)
+        .active_color(Color::TRANSPARENT)
+        .disabled(!s.panel_open)
+        .min_sizes(120.0, if s.panel_open { 100.0 + GAP } else { 0.0 })
+        .on_change(|s: &mut Ide, share| s.panel_split = share)
+        .build(k);
     editor::leaves_keyboard(&mut main, "panel/resize");
     let menus = menu_bar::view(s, k, &mut layer);
     let (side_label, other) = match s.side {
@@ -1909,19 +1929,28 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .min_h(0.0)
             .child(view)
     });
-    let side = col().w_full().h_full().child(files).children(other);
+    // The padding keeps the rows off the card's edge.
+    let side = col().px(4.0).child(files).children(other);
+    let side = col().pr(GAP).pb(GAP).child(card(side, k));
+    let agent = card(agent_panel::view(s, k), k);
+    let agent = col().px(GAP).pb(GAP).child(agent);
+    let main = match s.right.is_open() {
+        true => col().child(main),
+        // At the minimum size of the window an open one leaves the editor no point to spare.
+        false => col().pr(GAP).child(main),
+    };
+    // `SplitView` gives its middle a background and lines of its own.
+    let mut plain = k.clone();
+    plain.c.bg_base = k.c.bg_deep;
+    plain.c.border_muted = Color::TRANSPARENT;
     let panes = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut Ide| &mut s.sidebar, side)
-        .inspector(
-            &s.right,
-            |s: &mut Ide| &mut s.right,
-            agent_panel::view(s, k),
-        )
+        .inspector(&s.right, |s: &mut Ide| &mut s.right, agent)
         .titlebar(false)
         .flat_main(true)
         .sidebar_padding(0.0, 0.0)
         .region_labels(side_label, "Agent")
-        .build(k);
+        .build(&plain);
     let middle = row()
         .w_full()
         .grow(1.0)
@@ -3805,5 +3834,24 @@ mod tests {
         look(&mut f, "b.txt");
         look(&mut f, "c.txt");
         assert_eq!(marked(&f.ide), ["a.txt", "config.json", "b.txt", "c.txt"]);
+    }
+
+    fn rect(rt: &rune::Runtime<Ide>, key: &str) -> [f32; 4] {
+        let all = rt.elements();
+        all.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    }
+
+    #[test]
+    fn the_smallest_window_keeps_its_strip_of_the_editor() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let env = rune::Env::new(true, 1.0);
+        let mut rt = rune::Runtime::new(f.ide, view, (640.0, 400.0), env);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert_eq!(rect(&rt, "editor/pane")[2], 12.0);
     }
 }

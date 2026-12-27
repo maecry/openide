@@ -164,6 +164,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - F10 and Alt with a letter are `menu_bar::on_key`, and `Menubar::alt_activation` stays off: Rune remembers what had the keyboard by its own key, "input" for every field, and gives
   it back to the first of them, so typing went into the file. For the same reason never use `tx.save_menu_return_focus`.
 - `side/title` is there once, for the view that shows: `app::side_title(name, k)`. The explorer behind another view has none.
+- Each section is a card (`app::card`) with `app::GAP` around it, all in `app::view`. The gaps are in the panes: a side bar's content is `GAP` and 8 points of padding narrower than
+  `PaneState::width()`, the agent panel's `2 * GAP`. So ask `layout_size` for a width. The card's border covers the first point at its edges.
 - `Ide::files_closed`: the tree is hidden then, but still there. `show_side(Side::Explorer)` opens it, so go through that before the focus goes to `explorer/tree`.
 - Another view of the bottom panel is another entry of `views` in `terminal_view::header`, keyed `panel/tab-<name>`.
 - The editor's `TabStrip` gets a `Kit` of its own with `pressed` as the editor's background: it lays that over the active tab. `TabItem::decorate` gets the finished `t-<id>`, with `pill`

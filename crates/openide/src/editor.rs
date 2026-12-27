@@ -321,7 +321,8 @@ fn active_tab(mut tab: El, unsaved: bool, focused: bool, k: &Kit) -> El {
         true => k.c.text_accent,
         false => k.c.border_muted,
     };
-    let line = el().key("tab-line").h(1.0).fill(color);
+    // The border of the card takes the first point.
+    let line = el().key("tab-line").h(2.0).fill(color);
     tab.child(line.pin(Some(0.0), Some(0.0), Some(0.0), None))
 }
 

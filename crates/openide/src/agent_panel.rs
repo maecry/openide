@@ -25,7 +25,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::app::{Effect, Ide, Wake, name, new_diff, run_command};
+use crate::app::{Effect, GAP, Ide, Wake, name, new_diff, run_command};
 use crate::follow::first_changed_line;
 use crate::markdown::is_deep;
 use crate::settings;
@@ -948,6 +948,8 @@ fn item_view(s: &Ide, i: usize, item: &Item, k: &Kit) -> Option<El> {
                         .scroll_bar()
                         .label("Output")
                         .build(k)
+                        // Its own is the card's.
+                        .fill(k.c.bg_deep)
                         .key(format!("agent/output-{i}")),
                 );
             }
@@ -1025,7 +1027,7 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
     if s.right.is_open() && s.agent.shown_at.get().is_none() {
         s.agent.shown_at.set(Some(Instant::now()));
     }
-    let panel = s.right.width();
+    let panel = s.right.width() - 2.0 * GAP;
     let (title, all_of, shown) = match approval {
         Approval::Edit(edit) => {
             let diff = &s.agent.diff;
@@ -1069,6 +1071,8 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
                         .internal_scroll(false)
                         .label("Command")
                         .build(k)
+                        // Its own is the card's.
+                        .fill(k.c.bg_deep)
                         .key("agent/command"),
                     k,
                 ),
