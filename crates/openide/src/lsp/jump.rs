@@ -167,20 +167,22 @@ fn fenced(language: &str, code: &str) -> String {
 }
 
 /// Whether lists and quotes may lie so deep in each other that Rune has no stack left to draw them,
-/// which ends the app. May be wrong about code that is indented by 80 spaces.
+/// which ends the app. May be wrong about code that is indented by 80 columns.
 fn is_deep(markdown: &str) -> bool {
     markdown.lines().any(|line| {
         let mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
         let start = &line[..line.len() - line.trim_start_matches(mark).len()];
         let quotes = start.matches('>').count();
-        let spaces = start.matches(char::is_whitespace).count();
-        // Each level of a list has a mark with a space behind it, or two spaces for it.
-        let words = start.split_whitespace();
-        quotes + words.count() + spaces / 2 > MAX_DEPTH
+        // A tab goes to the next of the columns 4, 8, 12 and so on.
+        let columns = start.chars().count() + 3 * start.matches('\t').count();
+        // Each level of a list takes two columns or more: its mark and a space, or as many spaces.
+        quotes + (columns - quotes) / 2 > MAX_DEPTH
     })
 }
 
-/// Markdown in which no number stands for a character that `visible` spells out.
+/// Markdown in which no number stands for a character that `visible` spells out, and no name for any
+/// but the usual ones: others would not show, or would make the path of the home folder.
+/// shortcut: in a block of code `&name;` gets a `\` too that shows there, until Rune tells what is code.
 fn without_codes(text: &str) -> String {
     static CODE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));").expect("it is valid"));
@@ -192,10 +194,24 @@ fn without_codes(text: &str) -> String {
         let plain = number.and_then(char::from_u32).map(String::from);
         match plain.map(|c| (visible(&c), c)) {
             Some((shown, c)) if shown != c => shown,
+            Some((_, c)) if c.contains(|c: char| c.is_alphanumeric() || "\\/:".contains(c)) => {
+                format!("&amp;{}", &found[0][1..])
+            }
             _ => found[0].to_owned(),
         }
     };
-    CODE.replace_all(text, shown).into_owned()
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\\*)&([A-Za-z][A-Za-z0-9]*);").expect("it is valid"));
+    let plain = |found: &Captures| {
+        let usual = ["amp", "lt", "gt", "quot", "apos", "nbsp"].contains(&&found[2]);
+        // After an odd number of them it is escaped already.
+        match usual || found[1].len() % 2 == 1 {
+            true => found[0].to_owned(),
+            false => format!("{}\\&{};", &found[1], &found[2]),
+        }
+    };
+    NAME.replace_all(&CODE.replace_all(text, shown), plain)
+        .into_owned()
 }
 
 /// What an answer says, as Markdown that is fit to be shown.
@@ -217,11 +233,15 @@ fn read_hover(reply: &Value) -> String {
         }
         out.push(match part["language"].as_str() {
             Some(language) => fenced(language, &text),
-            None if part["kind"] == "plaintext" || is_deep(&text) => escaped(&text),
+            None if part["kind"] == "plaintext" => escaped(&text),
             None => without_codes(&text),
         });
     }
-    let text = out.join("\n\n---\n\n");
+    let mut text = out.join("\n\n---\n\n");
+    // All of it at once: a part can end the block of code of another.
+    if is_deep(&text) {
+        text = escaped(&text);
+    }
     let lines = text.match_indices('\n').nth(MAX_LINES - 1);
     let end = lines.map_or(text.len(), |(at, _)| at).min(MAX_SHOWN);
     match text.floor_char_boundary(end) {
@@ -537,7 +557,10 @@ impl Ide {
             at,
             due: Some(now + WAIT),
         });
-        self.forget_hover();
+        // Off the word the pointer may be on its way to the card, which still wants the answer.
+        if self.lsp.hover.is_none() || self.lsp.pointer.rest.is_some() {
+            self.forget_hover();
+        }
     }
 
     /// The pointer came onto the card, or left it.
@@ -564,8 +587,9 @@ impl Ide {
         if !pointer.on_card && pointer.leaves.take_if(|at| *at <= now).is_some() {
             // Not `close_hover`: the pointer may be on the next word.
             hit = self.lsp.hover.take().is_some();
+            self.forget_hover();
         }
-        if let Some(rest) = &mut pointer.rest
+        if let Some(rest) = &mut self.lsp.pointer.rest
             && rest.due.take_if(|at| *at <= now).is_some()
         {
             let (path, at) = (rest.path.clone(), rest.at);
@@ -656,13 +680,18 @@ impl Ide {
 }
 
 /// The editor is pressed. With Ctrl on a name of a file that a server knows, that is all it does.
+/// `app::view` has dropped a jump still on its way by then.
 pub fn on_press(s: &mut Ide, press: &InputPress, _: &mut Tx) -> bool {
     s.close_hover();
     let mods = press.mods();
     if !(mods.ctrl || mods.cmd) || mods.alt || mods.shift {
         return false;
     }
-    let at = press.glyph_offset();
+    let on_word = |at: &usize| {
+        let doc = s.active_doc();
+        doc.is_some_and(|d| word_at(&d.text.text, *at).is_some())
+    };
+    let at = press.glyph_offset().filter(on_word);
     at.is_some_and(|at| s.ask_about(at, Want::Definition, Instant::now()))
 }
 
@@ -752,7 +781,7 @@ mod tests {
     use crate::lsp::client::State;
     use crate::lsp::typing::{Completion, Signature};
     use crate::quick_open::choose;
-    use crate::testing::{Fixture, live_window, place, poll_until, told};
+    use crate::testing::{Fixture, click, live_window, place, poll_until, told};
     use lsp_types::GotoDefinitionResponse;
     use rune::PhysicalInput;
     use rune::{Key, KeyEvent, Mods, Runtime};
@@ -1337,6 +1366,15 @@ mod tests {
         assert!(!read.contains(&home) && !read.contains('\u{202e}'));
         let want = "<U+202E>\u{2407}<U+202E><U+202E>\u{2400}&#39;&#99999999999; ~\\x";
         assert_eq!(read, want);
+        // Nor does the path of the home folder come out of numbers.
+        let path = json!({"contents": "C:&#92;Users&#x5c;&#109;e &#8217;"});
+        let want = "C:&amp;#92;Users&amp;#x5c;&amp;#109;e &#8217;";
+        assert_eq!(read_hover(&path), want);
+        // Rune knows signs by name too: these would not show, or would show the home folder.
+        let named =
+            "&rlm;&ZeroWidthSpace; C:&bsol;Users \\&rlm; \\\\&rlm; &lt;&amp;&nbsp;&quot; a&b;";
+        let want = "\\&rlm;\\&ZeroWidthSpace; C:\\&bsol;Users \\&rlm; \\\\\\&rlm; &lt;&amp;&nbsp;&quot; a\\&b;";
+        assert_eq!(read_hover(&json!({"contents": named})), want);
     }
 
     #[test]
@@ -1703,6 +1741,137 @@ mod tests {
         press(&mut rt, Key::Function(12), Mods::NONE);
         wait(&mut rt, |s| s.docs.len() == 2);
         assert_eq!(front(&rt.state), ("b.rs".into(), "name"));
+    }
+
+    #[test]
+    fn a_press_or_leaving_drops_the_answer() {
+        let leave: [fn(&mut Runtime<Ide>); 4] = [
+            |rt| {
+                let (x, y) = point(rt, 1);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            },
+            |rt| click(rt, "agent/input"),
+            |rt| {
+                let [x, y, w, h] = rect(rt, "editor/pane").unwrap();
+                rt.pointer_down(x + w / 2.0, y + h + 5.0);
+                rt.pointer_up(x + w / 2.0, y + h + 5.0);
+            },
+            |rt| rt.update(|_, tx| tx.focus("agent/input", false)),
+        ];
+        for (n, leave) in leave.into_iter().enumerate() {
+            let (_f, mut rt, _log) = in_window("one two\n", json!({"ignore": [DEFINE]}));
+            let waits = |rt: &Runtime<Ide>| rt.state.lsp.clients[0].next_limit().is_some();
+            press(&mut rt, Key::Function(12), Mods::NONE);
+            rt.frame(0.3);
+            assert!(waits(&rt), "{n}");
+            leave(&mut rt);
+            rt.frame(0.05);
+            rt.frame(0.3);
+            assert!(!waits(&rt), "{n}");
+        }
+        // An answer that was on its way all the same: it is not looked at before the click.
+        let (_f, mut rt, log) = in_window("one two\n", said());
+        let poll = rt.poll.take();
+        press(&mut rt, Key::Function(12), Mods::NONE);
+        click(&mut rt, "agent/input");
+        rt.poll = poll;
+        assert_eq!(settle(&mut rt.state, &log, DEFINE), 1);
+        for _ in 0..5 {
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.state.docs.len(), 1);
+        // With no word there it is a click as any other.
+        let (_f, mut rt, log) = in_window("one    two\n", said());
+        let (x, y) = point(&rt, 5);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::CTRL | Mods::CMD));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(settle(&mut rt.state, &log, DEFINE), 0);
+        assert_eq!((rt.state.docs[0].text.focus, &rt.state.notice), (5, &None));
+    }
+
+    #[test]
+    fn the_answer_comes_to_a_card_that_the_pointer_went_onto() {
+        let reply = json!({"contents": "said"});
+        let (mut f, log) = open(&[("a.rs", "let name = 1;")], HOVER, reply);
+        problem(&mut f.ide, "a.rs", range(0, 4, 8), "not used");
+        let t = Instant::now();
+        f.ide.hover_at(Some(5), t);
+        f.ide.tick(t + 500 * MS);
+        f.ide.hover_at(None, t + 510 * MS);
+        f.ide.on_card(true, t + 520 * MS);
+        assert_eq!(settle(&mut f.ide, &log, HOVER), 1);
+        assert_eq!(card(&f.ide), Some("not used\n\n---\n\nsaid"));
+        f.ide.tick(t + 5000 * MS);
+        assert!(card(&f.ide).is_some());
+        // Not once it closed, nor about the word before.
+        let waits = |ide: &Ide| ide.lsp.clients[0].next_limit().is_some();
+        for (to, later) in [(None, 900), (Some(0), 700)] {
+            f.ide.close_hover();
+            f.ide.hover_at(Some(5), t);
+            f.ide.tick(t + 500 * MS);
+            assert!(waits(&f.ide));
+            f.ide.hover_at(to, t + 510 * MS);
+            f.ide.tick(t + later * MS);
+            assert!(!waits(&f.ide), "{to:?}");
+        }
+        // Without a card nothing waits for it.
+        f.ide.close_hover();
+        f.ide.hover_at(Some(0), t);
+        f.ide.tick(t + 500 * MS);
+        assert!(waits(&f.ide) && card(&f.ide).is_none());
+        f.ide.hover_at(None, t + 510 * MS);
+        assert!(!waits(&f.ide));
+    }
+
+    #[test]
+    fn a_server_that_ends_takes_its_card_along() {
+        let (mut f, log) = open(&[("a.rs", "one")], HOVER, json!({"contents": "said"}));
+        f.run(SHOW);
+        settle(&mut f.ide, &log, HOVER);
+        assert!(card(&f.ide).is_some());
+        // It gave up: there are no more starts.
+        f.ide.server_stopped("no such run".into(), Instant::now());
+        assert!(card(&f.ide).is_none());
+    }
+
+    /// The window's thread has a stack of 1 MiB on Windows.
+    #[test]
+    fn nested_markdown_leaves_room_on_the_stack() {
+        let step = |mark: &str| (0..76).map(|n| "\t".repeat(n) + mark + "x\n").collect();
+        let shapes: [String; 9] = [
+            step("- - "),
+            step("1. - "),
+            step("> - "),
+            "> - ".repeat(100) + "x",
+            ">\t-\t".repeat(100) + "x",
+            "1. ".repeat(200) + "x",
+            "-\t".repeat(200) + "x",
+            "**a *b ".repeat(2000) + &"c* d** ".repeat(2000),
+            // As deep as it may be.
+            "- ".repeat(MAX_DEPTH) + "x",
+        ];
+        // A debug build has no room in 1 MiB for the window alone.
+        let stack = if cfg!(debug_assertions) { 1536 } else { 1024 };
+        for odd in shapes {
+            let drawn = move || {
+                let (_f, mut rt, _log) = in_window("one", json!({}));
+                rt.update(|s, _| {
+                    s.show_card(0, &read_hover(&json!({"contents": odd})));
+                });
+                rt.frame(0.3);
+                rt.frame(0.3);
+                assert!(rect(&rt, CARD).is_some());
+            };
+            let small = std::thread::Builder::new().stack_size(stack << 10);
+            small.spawn(drawn).unwrap().join().unwrap();
+        }
+        // An empty language makes the end of the block before out of the fence.
+        let code = json!({"language": "", "value": "- ".repeat(200)});
+        let text = read_hover(&json!({"contents": ["```", code]}));
+        assert!(!is_deep(&text));
     }
 
     /// It comes from a server, which has it from the folder.

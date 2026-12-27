@@ -611,6 +611,7 @@ impl Ide {
     fn server_stopped(&mut self, name: String, now: Instant) {
         self.close_completion();
         self.close_signature();
+        self.close_hover();
         let Some(mut run) = self.lsp.runs.remove(&name) else {
             return;
         };

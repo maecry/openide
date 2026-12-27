@@ -426,9 +426,10 @@ impl Ide {
             rename_new(&from, &to)?;
         }
         self.follow.moved(&from, &to);
-        for doc in &mut self.docs {
-            if let Some(path) = moved_path(&doc.path, &from, &to) {
-                doc.path = path;
+        let places = self.places_back.iter_mut().map(|place| &mut place.0);
+        for old in self.docs.iter_mut().map(|d| &mut d.path).chain(places) {
+            if let Some(path) = moved_path(old, &from, &to) {
+                *old = path;
             }
         }
         self.list_files_again();
@@ -1333,9 +1334,12 @@ mod tests {
             crate::doc::Eol::Lf,
             false,
         );
+        f.ide.note_place();
         f.ide.ask_move("dir", "to");
         f.answer("openide.move.confirm");
         assert!(!f.path("dir").exists());
+        // Go Back too.
+        assert_eq!(f.ide.places_back[0].0, f.ide.docs[1].path);
         assert_eq!(f.ide.tab_index("to/dir/a.rs"), Some(0));
         assert_eq!(f.ide.tab_index("to/dir/deep/b.txt"), Some(1));
         assert!(f.ide.docs[0].dirty() && !f.ide.docs[1].dirty());

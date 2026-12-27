@@ -1531,6 +1531,7 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     let left = s.left && !s.settling && !s.writing() && tx.focused().is_some();
     if left {
         s.left = false;
+        s.forget_jump();
         s.left_editor();
     }
     let closed = s.check_typing(tx.focus_within(s.editor_key(EDITOR))) | s.check_hover();
@@ -1747,6 +1748,11 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .w_full()
             .h_full()
             .fill(k.c.bg_deep)
+            // Anywhere in the window, and before what is pressed gets it.
+            .on_any_press(|s: &mut Ide, _, _, tx: &mut Tx| {
+                tx.live_only();
+                s.forget_jump();
+            })
             .child(el().key("window/top").w_full().h(0.0))
             .child(menus)
             .child(middle)
