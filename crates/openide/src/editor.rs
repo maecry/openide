@@ -292,8 +292,14 @@ fn drop_tab(s: &mut Ide, panes: &[[f32; 4]], out: TabTearOut, tx: &mut Tx) {
     };
     let group = s.docs[i].group;
     let slot = s.groups.drags[1 - group].incoming_slot();
+    let to = groups::landing(point, panes, group, slot);
+    keeping_keyboard(s, tx, |s| s.drop_tab(i, to));
+}
+
+/// What a drag does to the tabs. The keyboard goes along only if it was in an editor.
+fn keeping_keyboard(s: &mut Ide, tx: &mut Tx, act: impl FnOnce(&mut Ide)) {
     let typing = [0, 1].map(|g| tx.focus_within(groups::key(g, EDITOR))) != [false; 2];
-    s.drop_tab(i, groups::landing(point, panes, group, slot));
+    act(s);
     if !typing {
         (s.effects).retain(|e| !matches!(e, Effect::Focus(EDITOR) | Effect::Blur));
     }
@@ -411,6 +417,8 @@ fn tabs(
         .drag_state(&s.groups.drags[group], move |s: &mut Ide| {
             &mut s.groups.drags[group]
         })
+        // The press may be the start of a drag, and going to a tab takes the keyboard.
+        .select_on_drag_start(false)
         .on_select(|s: &mut Ide, id, tx| {
             if let Some(i) = s.tab_index(id) {
                 s.go_to_tab(i);
@@ -427,9 +435,11 @@ fn tabs(
             s.target = s.tab_index(id).map(|i| s.docs[i].path.clone());
             run_command(s, "workbench.action.closeActiveEditor", tx);
         })
-        .on_reorder(move |s: &mut Ide, r: TabReorder, _| {
-            enter(s, group);
-            s.move_tab(r.from, r.to);
+        .on_reorder(move |s: &mut Ide, r: TabReorder, tx| {
+            keeping_keyboard(s, tx, |s| {
+                enter(s, group);
+                s.move_tab(r.from, r.to);
+            });
         })
         .tear_out(Some(TearOutSpec {
             detach_distance: 36.0,

@@ -146,7 +146,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   move, as the tab behind the one that moves comes up.
 
 - A tab leaves its strip after 36 points across it (`TabStrip::tear_out`), and only then `groups::landing` decides at the drop, over the `editor/group` of each. The drag carries the tab's id: look up its index and group
-  at the drop, a group may have closed. `close_gaps` (`timers`) takes away the gap in the other strip, as Escape calls neither `on_tear_move` nor `on_tear_out`. The `pill` of a tab keeps the keyboard where it is on a press.
+  at the drop, a group may have closed. `close_gaps` (`timers`) takes away the gap in the other strip, as Escape calls neither `on_tear_move` nor `on_tear_out`. The keyboard stays where it is: the `pill` of a tab does not take it, `select_on_drag_start(false)` has
+  the strip select at the release only, and what a drag does goes through `editor::keeping_keyboard`.
 - A tab in another group gets another editor, at the top: `Effect::KeepScroll(editor::scroll_key(..))`, before it moves, keeps the lines that show (up and down only).
 
 ## Menu bar and window parts

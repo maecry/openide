@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(rt.state.groups.drags[1].incoming_slot(), None);
         rt.pointer_up(c.0, c.1);
         rt.frame(0.4);
-        assert_eq!(shown(&rt.state), "[*a b] | c *d");
+        assert_eq!(shown(&rt.state), "[a *b] | c *d");
 
         drop_at(&mut rt, "t-a.txt", (c.0 - 20.0, c.1));
         assert_eq!(shown(&rt.state), "*b | [*a c d]");
@@ -679,7 +679,7 @@ mod tests {
         // Onto its own editor it goes back.
         let body = rt.find("editor2/body").unwrap();
         drop_at(&mut rt, "t-c.txt", body);
-        assert_eq!(shown(&rt.state), "*b | [a *c d]");
+        assert_eq!(shown(&rt.state), "*b | [*a c d]");
         // The last tab of the left group, which closes. The keyboard was elsewhere and stays there.
         rt.update(|_, tx| tx.focus("agent/input", false));
         rt.frame(0.3);
@@ -693,6 +693,57 @@ mod tests {
         assert_eq!(shown(&rt.state), "a c d *b");
         drop_at(&mut rt, "t-b.txt", (x + 40.0, y));
         assert_eq!(shown(&rt.state), "a c *d | [*b]");
+    }
+
+    #[test]
+    fn dragging_a_tab_leaves_the_keyboard_where_it_was() {
+        let there = |rt: &mut Runtime<Ide>| {
+            rt.frame(0.4);
+            let there = std::cell::Cell::new(false);
+            rt.update(|_, tx| there.set(tx.focus_within("agent/input")));
+            there.get()
+        };
+        let start = || {
+            let mut rt = live_window(two().ide);
+            assert!(in_group(&mut rt, 0));
+            rt.update(|_, tx| tx.focus("agent/input", false));
+            assert!(there(&mut rt));
+            rt
+        };
+        // A tab that is not in front, out and back.
+        let mut rt = start();
+        let right = rt.find("editor2/body").unwrap();
+        drop_at(&mut rt, "t-c.txt", right);
+        assert!(there(&mut rt));
+        assert_eq!(shown(&rt.state), "[a *b] | c *d");
+        // And across. It is in front there.
+        let left = rt.find("editor/body").unwrap();
+        drop_at(&mut rt, "t-c.txt", left);
+        assert!(there(&mut rt));
+        assert_eq!(shown(&rt.state), "[a b *c] | *d");
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt).concat(), "");
+        // A click still goes to the tab, and the keyboard with it.
+        click(&mut rt, "t-a.txt");
+        assert!(in_group(&mut rt, 0));
+        assert_eq!(shown(&rt.state), "[*a b c] | *d");
+
+        // Within the strip: a tab that is not in front, and the one in front of the other group.
+        for (tab, by, after) in [
+            ("t-c.txt", 90.0, "a *b | [*d c]"),
+            ("t-d.txt", -90.0, "a *b | [*d c]"),
+        ] {
+            let mut rt = start();
+            let (x, y) = rt.find(tab).unwrap();
+            rt.pointer_down(x, y);
+            for part in [0.5, 1.0] {
+                rt.pointer_move(x + by * part, y);
+                rt.frame(0.05);
+            }
+            rt.pointer_up(x + by, y);
+            assert!(there(&mut rt), "{tab}");
+            assert_eq!(shown(&rt.state), after);
+        }
     }
 
     #[test]
@@ -725,7 +776,7 @@ mod tests {
         rt.pointer_up(to.0, to.1);
         rt.frame(0.4);
         rt.update(|s, _| s.scm.shown = None);
-        assert_eq!(shown(&rt.state), "[*a b] | c *d");
+        assert_eq!(shown(&rt.state), "[a *b] | c *d");
 
         // The other group closes, and what was in front of it is one of this group's tabs.
         let to = (to.0 - 20.0, to.1);
@@ -733,7 +784,7 @@ mod tests {
         rt.update(|s, _| s.close_tabs(|d| d.group == 1));
         rt.pointer_up(to.0, to.1);
         rt.frame(0.4);
-        assert_eq!(shown(&rt.state), "*a b");
+        assert_eq!(shown(&rt.state), "a *b");
 
         // The first group closes, with the drag: nothing of it is left.
         let mut rt = live_window(two().ide);
