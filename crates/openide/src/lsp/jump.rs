@@ -189,7 +189,7 @@ fn without_codes(text: &str) -> String {
         let plain = number.and_then(char::from_u32).map(String::from);
         match plain.map(|c| (visible(&c), c)) {
             Some((shown, c)) if shown != c => shown,
-            Some((_, c)) if c.contains(|c: char| c.is_alphanumeric() || "\\/:".contains(c)) => {
+            Some((_, c)) if c.contains(|c: char| c.is_ascii() || c.is_alphanumeric()) => {
                 format!("&amp;{}", &found[0][1..])
             }
             _ => found[0].to_owned(),
@@ -1352,14 +1352,15 @@ mod tests {
         }
         // What would not show, also as a number, and the home folder.
         let home = std::env::home_dir().unwrap().display().to_string();
-        let odd = format!("\u{202e}\u{7}&#x202E;&#8238;&#0;&#39;&#99999999999; {home}\\x");
+        let odd = format!("\u{202e}\u{7}&#x202E;&#8238;&#0;&#8217;&#99999999999; {home}\\x");
         let read = read(json!(odd));
         assert!(!read.contains(&home) && !read.contains('\u{202e}'));
-        let want = "<U+202E>\u{2407}<U+202E><U+202E>\u{2400}&#39;&#99999999999; ~\\x";
+        let want = "<U+202E>\u{2407}<U+202E><U+202E>\u{2400}&#8217;&#99999999999; ~\\x";
         assert_eq!(read, want);
         // Nor does the path of the home folder come out of numbers.
-        let path = json!({"contents": "C:&#92;Users&#x5c;&#109;e &#8217;"});
-        let want = "C:&amp;#92;Users&amp;#x5c;&amp;#109;e &#8217;";
+        let path = json!({"contents": "C:&#92;Users&#x5c;&#109;e&#46;x&#x2D;&#39;&#233; &#8217;"});
+        let want =
+            "C:&amp;#92;Users&amp;#x5c;&amp;#109;e&amp;#46;x&amp;#x2D;&amp;#39;&amp;#233; &#8217;";
         assert_eq!(read_hover(&path), want);
         // Rune knows signs by name too: these would not show, or would show the home folder.
         let named =
