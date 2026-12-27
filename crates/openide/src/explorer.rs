@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ignore::gitignore::Gitignore;
-use openide_agent::tools::in_git_repo;
+use openide_agent::tools::{self, in_git_repo};
 use openide_agent::workspace::{Workspace, is_temp};
 use rune::{DragPayload, El, PayloadHover, Tx, col, text};
 use rune_kit::{FileNode, Kit, MenuItem, Tree, TreeItem, TreeModel, context_menu, natural_cmp};
@@ -43,11 +43,8 @@ pub fn walker(root: &Path) -> WalkBuilder {
 
 /// `git`: whether the opened folder is in a repository.
 fn walk(dir: &Path, git: bool) -> WalkBuilder {
-    let mut walk = WalkBuilder::new(dir);
-    walk.hidden(false)
-        .ignore(false)
-        .require_git(git)
-        .parents(git)
+    let mut walk = tools::walk(dir, git);
+    walk.ignore(false)
         .filter_entry(|e| e.depth() == 0 || !hidden(e.file_name()));
     walk
 }
@@ -666,6 +663,44 @@ mod tests {
 
     fn names(files: &Files, id: Option<&str>) -> Vec<String> {
         files.children(id).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_git_file_does_not_lead_a_walk_to_another_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        // Addresses that are kept free for examples, one for each walk: Windows remembers one that
+        // does not answer.
+        let point = |to: usize| {
+            for (folder, more) in [("work", 0), ("work/sub", 1)] {
+                let folder = dir.path().join(folder);
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("a.txt"), "needle\n").unwrap();
+                let to = format!("gitdir: //192.0.2.{}/x\n", 100 + to + more);
+                fs::write(folder.join(".git"), to).unwrap();
+            }
+        };
+        let work = dir.path().join("work");
+        let quick = |what: &str, walk: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            walk();
+            assert!(start.elapsed().as_millis() < 1500, "{what}");
+        };
+        point(0);
+        let mut files = None;
+        quick("open", &mut || files = Some(open(&work).unwrap()));
+        let mut files = files.unwrap();
+        quick("load", &mut || {
+            load(&mut files, &work, Some("sub")).unwrap()
+        });
+        assert!(files.contains("sub/a.txt"));
+        point(2);
+        quick("walk", &mut || assert_eq!(walker(&work).build().count(), 4));
+        point(4);
+        let mut ide = crate::app::Ide::new(dir.path().join("cfg/config.json"));
+        quick("folder", &mut || ide.open_folder(work.clone()));
+        quick("file list", &mut || {
+            crate::testing::poll_until(&mut ide, |s| s.file_list.has("sub/a.txt") == Some(true));
+        });
     }
 
     #[test]

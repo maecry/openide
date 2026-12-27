@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
@@ -70,6 +70,30 @@ const QUIET: u32 = 50;
 /// Settings files, and folders of objects, that one repository may name.
 const MAX_FILES: usize = 20;
 const MAX_FILE: u64 = 1024 * 1024;
+/// What git opens in the folder of a repository.
+const OPENED: &[&str] = &[
+    "HEAD",
+    "index",
+    "info",
+    "info/attributes",
+    "info/exclude",
+    "info/sparse-checkout",
+    "logs",
+    "objects",
+    "packed-refs",
+    "refs",
+    "refs/heads",
+    "reftable",
+    "shallow",
+];
+/// Settings that name a file which git opens for one of our commands.
+const PATHS: &[&[u8]] = &[
+    b"core.excludesfile",
+    b"core.attributesfile",
+    b"diff.orderfile",
+];
+/// May stand before any setting that is a path.
+const OPTIONAL: &[u8] = b":(optional)";
 
 #[derive(Debug, PartialEq)]
 pub enum GitError {
@@ -101,150 +125,330 @@ fn failed(said: &str) -> GitError {
     GitError::Failed(said[..said.floor_char_boundary(MAX_ERROR)].to_owned())
 }
 
-type Stamp = Option<(u64, Option<SystemTime>)>;
-/// Files that were looked at, or looked for.
-type Looked = Vec<(PathBuf, Stamp)>;
+/// What a path is, not what a link leads to, and for a file that was read its size and time.
+type Stamp = Option<(fs::FileType, Option<(u64, Option<SystemTime>)>)>;
 
-/// The folders whose repository names only places on this computer, while these files stay.
+/// Paths that were looked at, and whether they were read.
+type Looked = Vec<(PathBuf, bool, Stamp)>;
+
+/// The folders whose repository names only places on this computer, while these paths stay so.
 static LOCAL: Mutex<BTreeMap<PathBuf, Looked>> = Mutex::new(BTreeMap::new());
 
-fn stamp(path: &Path) -> Stamp {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+fn stamp(path: &Path, was_read: bool) -> Stamp {
+    let meta = path.symlink_metadata().ok()?;
+    let text = (was_read && meta.is_file()).then(|| (meta.len(), meta.modified().ok()));
+    Some((meta.file_type(), text))
 }
 
-/// The place that a file in `folder` names. An error if it is on another computer: opening it can
-/// make Windows log in there.
-fn place(folder: &Path, named: &str) -> Result<PathBuf, GitError> {
-    let named = named.trim();
-    let named = named.strip_prefix(":(optional)").unwrap_or(named).trim();
-    let host = named.strip_prefix("file://");
-    let named = named.split_once("://").map_or(named, |(_, rest)| rest);
-    let slashes = named.replace('\\', "/");
-    if slashes.starts_with("//")
-        || slashes.starts_with("/??/")
-        || host.is_some_and(|h| !h.is_empty() && !h.starts_with(['/', '\\']))
-    {
-        return Err(failed("This repository points to a network path."));
-    }
-    if let Some(rest) = named.strip_prefix("~/")
-        && let Some(home) = std::env::home_dir()
-    {
-        return Ok(home.join(rest));
-    }
-    Ok(folder.join(named))
+fn unknown() -> GitError {
+    failed("This repository's settings cannot be checked.")
 }
 
-fn read(path: &Path, looked: &mut Looked) -> Result<Option<String>, GitError> {
-    looked.push((path.to_owned(), stamp(path)));
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(None);
-    };
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    if meta.len() > MAX_FILE {
-        return Err(failed("A file in this repository's .git is too large."));
-    }
-    let bytes = fs::read(path).map_err(|e| failed(&e.to_string()))?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-/// The folder that the worktree `git_dir` shares with the others, if it is one.
-fn common_dir(git_dir: &Path, looked: &mut Looked) -> Result<Option<PathBuf>, GitError> {
-    let named = read(&git_dir.join("commondir"), looked)?;
-    named.map(|n| place(git_dir, &n)).transpose()
-}
-
-/// Refuses a repository that has git open a file on another computer: `status` or less would do
-/// it, and `head` is asked for as soon as a folder opens. Git itself is not started in the folder
-/// for this.
-// shortcut: links in `.git` that lead to the network are not looked for; only one who may make
-// links on this computer can put them there.
+/// Refuses a repository that has git open a file on another computer: Windows may log in there,
+/// and `head` is asked for as soon as a folder opens. Git itself is not started in the folder for
+/// this. What is not understood for sure is refused too: where this and git differ on what a name
+/// means, a stranger can hide one.
+// shortcut: links deeper in `.git`, such as a single branch, and links in the project itself are not
+// looked for; walk all of `.git` if unpacked archives with links in them turn out to matter.
 fn local_only(repo: &Repo) -> Result<(), GitError> {
     let known = || LOCAL.lock().unwrap_or_else(PoisonError::into_inner);
-    if (known().get(&repo.root)).is_some_and(|l| l.iter().all(|(p, was)| stamp(p) == *was)) {
+    let same = |l: &Looked| l.iter().all(|(p, r, was)| stamp(p, *r) == *was);
+    if known().get(&repo.root).is_some_and(same) {
         return Ok(());
     }
-    let mut looked = Vec::new();
-    let (mut configs, mut objects) = (Vec::new(), Vec::new());
-    for above in repo.root.ancestors() {
-        // Git looks whether the folder itself holds a repository, too.
-        common_dir(above, &mut looked)?;
-        let dot = above.join(".git");
-        let git_dir = match read(&dot, &mut looked)? {
-            Some(text) => place(above, text.strip_prefix("gitdir:").unwrap_or(&text))?,
-            None if dot.is_dir() => dot,
-            None => continue,
-        };
-        let common = common_dir(&git_dir, &mut looked)?.unwrap_or_else(|| git_dir.clone());
-        configs.extend([common.join("config"), git_dir.join("config.worktree")]);
-        objects.push(common.join("objects"));
-    }
-
-    let mut at = 0;
-    while let Some(file) = configs.get(at).cloned() {
-        at += 1;
-        if at > MAX_FILES {
-            return Err(failed("This repository has too many settings files."));
-        }
-        if read(&file, &mut looked)?.is_none() {
-            continue;
-        }
-        for (key, value) in settings(repo, &file)? {
-            let include =
-                key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path");
-            let opened = [
-                "core.worktree",
-                "core.excludesfile",
-                "core.attributesfile",
-                "diff.orderfile",
-                "extensions.refstorage",
-            ];
-            // Git looks for an optional file as soon as it reads the setting.
-            if include || opened.contains(&&*key) || value.starts_with(":(optional)") {
-                let place = place(file.parent().unwrap_or(&file), &value)?;
-                if include && !configs.contains(&place) {
-                    configs.push(place);
-                }
-            }
-        }
-    }
-    let mut at = 0;
-    while let Some(folder) = objects.get(at).cloned() {
-        at += 1;
-        if at > MAX_FILES {
-            return Err(failed("This repository borrows from too many others."));
-        }
-        let more = read(&folder.join("info/alternates"), &mut looked)?.unwrap_or_default();
-        for line in more.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            // A quoted one can spell its slashes in other ways, and is rare.
-            let place = place(&folder, if line.starts_with('"') { "//" } else { line })?;
-            if !objects.contains(&place) {
-                objects.push(place);
-            }
-        }
-    }
-    known().insert(repo.root.clone(), looked);
+    let mut check = Check {
+        repo,
+        looked: Vec::new(),
+    };
+    check.all()?;
+    known().insert(repo.root.clone(), check.looked);
     Ok(())
 }
 
-/// What this one settings file says, without those it names. Sections and keys are in small letters.
-fn settings(repo: &Repo, file: &Path) -> Result<Vec<(String, String)>, GitError> {
+struct Check<'a> {
+    repo: &'a Repo,
+    looked: Looked,
+}
+
+impl Check<'_> {
+    /// `None` if there is nothing. A link is refused, and where it leads is not looked at.
+    fn look(&mut self, path: &Path, reads: bool) -> Result<Option<fs::Metadata>, GitError> {
+        self.looked
+            .push((path.to_owned(), reads, stamp(path, reads)));
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => Err(unknown()),
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) => match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
+                _ => Err(unknown()),
+            },
+        }
+    }
+
+    fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>, GitError> {
+        let Some(meta) = self.look(path, true)?.filter(fs::Metadata::is_file) else {
+            return Ok(None);
+        };
+        if meta.len() > MAX_FILE {
+            return Err(unknown());
+        }
+        let bytes = fs::read(path).map_err(|_| unknown())?;
+        // For git a text can end there.
+        match bytes.contains(&0) {
+            true => Err(unknown()),
+            false => Ok(Some(bytes)),
+        }
+    }
+
+    /// What `named` means to git if it is relative to `folder`. No link is on the way there.
+    fn place(&mut self, folder: &Path, named: &[u8]) -> Result<PathBuf, GitError> {
+        let named = str::from_utf8(named).map_err(|_| unknown())?;
+        let slashes = named.replace('\\', "/");
+        if slashes.starts_with("//") || slashes.starts_with("/??/") {
+            return Err(failed("This repository points to a network path."));
+        }
+        let (mut at, rest) = if cfg!(windows)
+            && let [drive, b':', b'/' | b'\\', ..] = named.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            (PathBuf::from(&named[..3]), &named[3..])
+        } else if cfg!(not(windows))
+            && let Some(rest) = named.strip_prefix('/')
+        {
+            (PathBuf::from("/"), rest)
+        } else {
+            (folder.to_owned(), named)
+        };
+        // `~` and `%(prefix)`, which only settings have, a path from the root of some drive, a
+        // drive's own folder, and names that Windows changes.
+        let odd = |c: char| c.is_control() || (cfg!(windows) && r#":*?"<>|"#.contains(c));
+        let changed = |part: &str| {
+            part.starts_with(' ')
+                || part.ends_with(' ')
+                || part.ends_with('.') && part != "." && part != ".."
+        };
+        if rest.is_empty()
+            || rest.starts_with(['~', '%', '/'])
+            || cfg!(windows) && rest.starts_with('\\')
+            || rest.contains(odd)
+            || rest.split(['/', '\\']).any(changed)
+        {
+            return Err(unknown());
+        }
+        for part in Path::new(rest).components() {
+            match part {
+                Component::Normal(name) => at.push(name),
+                Component::ParentDir => {
+                    at.pop();
+                }
+                Component::CurDir => continue,
+                _ => return Err(unknown()),
+            }
+            // The user chose the way to the open folder.
+            if !self.repo.root.starts_with(&at) {
+                self.look(&at, false)?;
+            }
+        }
+        Ok(at)
+    }
+
+    /// The same for a setting, where `~/` is the user's home. Elsewhere it is a folder called `~`.
+    fn setting(&mut self, folder: &Path, value: &[u8]) -> Result<PathBuf, GitError> {
+        match value.strip_prefix(b"~/") {
+            Some(rest) if rest.contains(&b':') => Err(unknown()),
+            Some(rest) => self.place(&home().ok_or_else(unknown)?, rest),
+            None => self.place(folder, value),
+        }
+    }
+
+    /// For a place that git reads on from. It must be there, else git may have another name for it.
+    fn found(&mut self, place: PathBuf) -> Result<PathBuf, GitError> {
+        match self.look(&place, false)? {
+            Some(_) => Ok(place),
+            None => Err(unknown()),
+        }
+    }
+
+    /// The folder that the worktree `git_dir` shares with the others, if it is one.
+    fn common_dir(&mut self, git_dir: &Path) -> Result<Option<PathBuf>, GitError> {
+        let Some(named) = self.read(&git_dir.join("commondir"))? else {
+            return Ok(None);
+        };
+        let place = self.place(git_dir, line(&named))?;
+        self.found(place).map(Some)
+    }
+
+    /// Git also looks whether a folder itself holds a repository, before it refuses that.
+    fn bare(&mut self, folder: &Path) -> Result<(), GitError> {
+        if self.look(&folder.join("HEAD"), false)?.is_some() {
+            self.common_dir(folder)?;
+        }
+        Ok(())
+    }
+
+    fn all(&mut self) -> Result<(), GitError> {
+        let root = &self.repo.root;
+        let (mut configs, mut objects) = (Vec::new(), Vec::new());
+        let (mut git_dirs, mut tops) = (Vec::new(), vec![root.clone()]);
+        for above in root.ancestors() {
+            let dot = above.join(".git");
+            let link = self.read(&dot)?;
+            let git_dir = if let Some(text) = &link {
+                let named = text.strip_prefix(b"gitdir: ").ok_or_else(unknown)?;
+                let place = self.place(above, line(named))?;
+                self.found(place)?
+            } else if self.look(&dot, false)?.is_some() {
+                dot
+            } else {
+                self.bare(above)?;
+                continue;
+            };
+            let common = self.common_dir(&git_dir)?.unwrap_or(git_dir.clone());
+            for (folder, name) in [&git_dir, &common]
+                .into_iter()
+                .flat_map(|f| OPENED.iter().map(move |n| (f, n)))
+            {
+                self.look(&folder.join(name), false)?;
+            }
+            configs.extend([common.join("config"), git_dir.join("config.worktree")]);
+            objects.push(common.join("objects"));
+            git_dirs.extend([git_dir.clone(), common.clone()]);
+            tops.push(above.to_owned());
+
+            // Git goes no further up if it takes this for a repository. If in doubt, both count.
+            let head = self.read(&git_dir.join("HEAD"))?.unwrap_or_default();
+            let id = line(&head);
+            let valid = head.starts_with(b"ref: refs/")
+                || matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit);
+            let mut has = |name| {
+                let meta = self.look(&common.join(name), false);
+                meta.map(|m| m.is_some_and(|m| m.is_dir()))
+            };
+            if link.is_some() || valid && has("objects")? && has("refs")? {
+                break;
+            }
+            self.bare(above)?;
+        }
+
+        let mut relative = Vec::new();
+        let mut at = 0;
+        while let Some(file) = configs.get(at).cloned() {
+            at += 1;
+            if at > MAX_FILES {
+                return Err(unknown());
+            }
+            if self.read(&file)?.is_none() {
+                continue;
+            }
+            let folder = file.parent().unwrap_or(&file);
+            for (key, value) in settings(self.repo, &std::env::temp_dir(), &file)? {
+                if key == b"include.path"
+                    || key.starts_with(b"includeif.") && key.ends_with(b".path")
+                {
+                    let place = self.setting(folder, &value)?;
+                    let place = self.found(place)?;
+                    if !configs.contains(&place) {
+                        configs.push(place);
+                    }
+                } else if key == b"core.worktree" {
+                    // From the repository's folder, also in a file that is included.
+                    for git_dir in &git_dirs {
+                        tops.push(self.place(git_dir, &value)?);
+                    }
+                } else if key == b"extensions.refstorage" {
+                    // It can also name a place.
+                    if value != b"files" && value != b"reftable" {
+                        return Err(unknown());
+                    }
+                } else if value.starts_with(OPTIONAL) || PATHS.contains(&&*key) {
+                    // Git looks for an optional file as soon as it reads the setting.
+                    let path = value.strip_prefix(OPTIONAL).unwrap_or(&value);
+                    if !path.is_empty() {
+                        relative.push(path.to_vec());
+                    }
+                }
+            }
+        }
+        // They start where git runs or at the top of the files, depending on the command.
+        for path in &relative {
+            for top in &tops {
+                self.setting(top, path)?;
+            }
+        }
+
+        let mut at = 0;
+        while let Some(folder) = objects.get(at).cloned() {
+            at += 1;
+            if at > MAX_FILES {
+                return Err(unknown());
+            }
+            for name in ["info", "pack"] {
+                self.look(&folder.join(name), false)?;
+            }
+            let more = self.read(&folder.join("info/alternates"))?;
+            for line in more.unwrap_or_default().split(|b| *b == b'\n') {
+                if line.is_empty() || line.starts_with(b"#") {
+                    continue;
+                }
+                // A quoted one can spell its slashes in other ways, and is rare.
+                if line.starts_with(b"\"") {
+                    return Err(unknown());
+                }
+                let place = self.place(&folder, line)?;
+                let place = self.found(place)?;
+                if !objects.contains(&place) {
+                    objects.push(place);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A file's only line, as git reads `.git` and `commondir`.
+fn line(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|b| !matches!(b, b'\r' | b'\n'));
+    &text[..end.map_or(0, |at| at + 1)]
+}
+
+/// What `~` means to git. `None` if that depends on its version.
+fn home() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let mut all = vec![var("HOME")];
+    if cfg!(windows) {
+        let drive = var("HOMEDRIVE").zip(var("HOMEPATH"));
+        all.push(drive.map(|(mut drive, path)| {
+            drive.push(path);
+            drive
+        }));
+        all.push(var("USERPROFILE"));
+    }
+    let mut all = all.into_iter().flatten().map(PathBuf::from);
+    let first = all.next()?;
+    (first.is_absolute() && all.all(|other| other == first)).then_some(first)
+}
+
+/// A key and its value.
+type Setting = (Vec<u8>, Vec<u8>);
+
+/// What the settings file `file` says, without those it names. Sections and keys are in small
+/// letters. `from`: where git runs. A repository there does not count.
+fn settings(repo: &Repo, from: &Path, file: &Path) -> Result<Vec<Setting>, GitError> {
     let elsewhere = Repo {
-        root: std::env::temp_dir(),
+        root: from.to_owned(),
         scrub_env: repo.scrub_env.clone(),
     };
-    let file = file.to_string_lossy();
-    let args = ["config", "--no-includes", "--file", &file, "-z", "--list"];
+    let file = file.to_str().ok_or_else(unknown)?;
+    let nowhere = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let args = ["config", "--no-includes", "--file", file, "-z", "--list"];
+    let args = [&["--git-dir", nowhere], &args[..]].concat();
     let out = start(&elsewhere, &args, b"", BLOB)?.answer()?;
-    let out = String::from_utf8_lossy(&out);
-    let each = out.split_terminator('\0');
-    let each = each.map(|e| e.split_once('\n').unwrap_or((e, "")));
-    Ok(each.map(|(k, v)| (k.into(), v.into())).collect())
+    let each = out.split(|b| *b == 0).filter(|e| !e.is_empty());
+    let each = each.map(|e| {
+        let end = e.iter().position(|b| *b == b'\n').unwrap_or(e.len());
+        (e[..end].to_vec(), e.get(end + 1..).unwrap_or(b"").to_vec())
+    });
+    Ok(each.collect())
 }
 
 /// Variables of the user's shell that make git work elsewhere, with other settings, or say more.
@@ -801,6 +1005,256 @@ mod tests {
         assert_eq!(got, Err(GitError::Timeout));
     }
 
+    /// Whether the answer comes from `local_only` and not from git.
+    fn unchecked<T>(got: &Result<T, GitError>) -> bool {
+        let texts = [
+            "This repository points to a network path.",
+            "This repository's settings cannot be checked.",
+        ];
+        matches!(got, Err(GitError::Failed(why)) if texts.contains(&&**why))
+    }
+
+    /// A repository with a commit.
+    fn committed() -> Option<(tempfile::TempDir, Repo)> {
+        let (dir, repo) = testing::repo()?;
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        testing::git(&repo, &["add", "."]);
+        testing::git(&repo, &["commit", "-m", "one"]);
+        Some((dir, repo))
+    }
+
+    /// Files that a repository of a stranger may hold: a path and what it says. The last of an
+    /// address is `N`.
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+
+    #[test]
+    fn what_git_may_read_in_another_way_is_refused() {
+        const HOST: &[u8] = b"[include]\npath = //198.51.100.N/x\n";
+        let include = |value: &str| format!("[include]\npath = {value}\n").into_bytes();
+        let [spaced, drive, prefix, user, absent, control, dots] = [
+            "\" evil\"",
+            "C:evil",
+            "%(prefix)/evil",
+            "~nobody/evil",
+            "absent",
+            "\"ev\\til\"",
+            "evil.",
+        ]
+        .map(include);
+        let odd = b"[include]\npath = evil\xe9\n";
+        let cases: &[Files] = &[
+            &[(".git/more", &spaced), (".git/ evil", HOST)],
+            &[
+                (".git/commondir", b" evil"),
+                (".git/ evil/config", HOST),
+                (".git/ evil/objects/x", b""),
+                (".git/ evil/refs/x", b""),
+            ],
+            &[
+                (".git/objects/info/alternates", b" #e\n"),
+                (".git/objects/ #e/info/alternates", b"//198.51.100.N/x\n"),
+            ],
+            &[
+                (".git/commondir", b"evil\0x"),
+                (".git/evil/config", HOST),
+                (".git/evil/objects/x", b""),
+                (".git/evil/refs/x", b""),
+            ],
+            &[
+                (".git/commondir", b"evil\xe9"),
+                (".git/evil\u{e9}/config", HOST),
+                (".git/evil\u{e9}/objects/x", b""),
+                (".git/evil\u{e9}/refs/x", b""),
+            ],
+            &[(".git/more", odd), (".git/evil\u{e9}", HOST)],
+            &[(".git/more", &drive), ("evil", HOST)],
+            &[(".git/more", &prefix)],
+            &[(".git/more", &user)],
+            &[(".git/more", &absent)],
+            &[(".git/more", &control)],
+            &[(".git/more", &dots), (".git/evil", HOST)],
+            &[(".git/commondir", b"a\nb")],
+            // Only in settings `~` is the user's home.
+            &[
+                (".git/commondir", b"~/"),
+                (".git/~/config", HOST),
+                (".git/~/objects/x", b""),
+                (".git/~/refs/x", b""),
+            ],
+            &[(".git/objects/info/alternates", b"x\r\n")],
+        ];
+        for (n, files) in cases.iter().enumerate() {
+            let Some((dir, repo)) = committed() else {
+                return;
+            };
+            fs::write(dir.path().join(".git/more"), "").unwrap();
+            testing::git(&repo, &["config", "include.path", "more"]);
+            for (file, text) in *files {
+                let path = dir.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let host = text.windows(2).position(|w| w == b".N").map(|at| at + 1);
+                let text = match host {
+                    Some(at) => [&text[..at], n.to_string().as_bytes(), &text[at + 1..]].concat(),
+                    None => text.to_vec(),
+                };
+                fs::write(path, text).unwrap();
+            }
+            let start = Instant::now();
+            let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+            assert!(unchecked(&got), "{n}: {got:?}");
+            assert!(start.elapsed() < Duration::from_millis(1500), "{n}");
+        }
+
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let evil = dir.path().join(" evil");
+        fs::rename(dir.path().join(".git"), &evil).unwrap();
+        fs::write(evil.join("config"), "[include]\npath = //198.51.100.99/x").unwrap();
+        fs::write(dir.path().join(".git"), "gitdir:  evil\n").unwrap();
+        let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+        assert!(unchecked(&got), "{got:?}");
+    }
+
+    #[test]
+    fn links_in_a_repository_are_refused() {
+        // Links to files need a right that is not there on every machine: links to folders only.
+        for link in [
+            ".git",
+            ".git/config",
+            ".git/commondir",
+            ".git/objects",
+            ".git/refs",
+            ".git/objects/info",
+            ".git/objects/info/alternates",
+            ".git/more",
+            "inside",
+        ] {
+            let Some((dir, repo)) = committed() else {
+                return;
+            };
+            let at = dir.path().join(link.split('/').collect::<PathBuf>());
+            let real = dir.path().join("real");
+            fs::write(dir.path().join(".git/more"), "").unwrap();
+            let include = if link == "inside" {
+                "../inside/more"
+            } else {
+                "more"
+            };
+            fs::create_dir(dir.path().join("inside")).unwrap();
+            fs::write(dir.path().join("inside/more"), "").unwrap();
+            testing::git(&repo, &["config", "include.path", include]);
+            assert_eq!(head(&repo).as_deref(), Some("main"));
+            if at.is_dir() {
+                fs::rename(&at, &real).unwrap();
+            } else {
+                fs::remove_file(&at).ok();
+                fs::create_dir(&real).unwrap();
+            }
+            if !testing::link_dir(&real, &at) {
+                return;
+            }
+            let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+            assert!(unchecked(&got), "{link}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_repository_that_names_places_here_is_fine() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let below = |name: &str| Repo {
+            root: dir.path().join(name),
+            ..repo.clone()
+        };
+        let set = |key: &str, value: &str| {
+            testing::git(&repo, &["config", key, value]);
+        };
+        set("core.excludesFile", "~/.gitignore");
+        set("core.attributesFile", ":(optional)attributes");
+        set("diff.orderFile", "order");
+        fs::write(dir.path().join("order"), "*").unwrap();
+        fs::write(dir.path().join("with space"), "[x]\ny = 5").unwrap();
+        set("include.path", "../with space");
+        assert_eq!(testing::git(&repo, &["config", "x.y"]), "5\n");
+        assert!(status(&repo).is_ok());
+
+        testing::git(&repo, &["worktree", "add", "tree"]);
+        assert_eq!(head(&below("tree")).as_deref(), Some("tree"));
+        assert!(status(&below("tree")).is_ok());
+
+        // As `git submodule` leaves one.
+        testing::git(&repo, &["init", "-b", "inner", "sub"]);
+        fs::create_dir(dir.path().join(".git/modules")).unwrap();
+        let moved = dir.path().join(".git/modules/sub");
+        fs::rename(dir.path().join("sub/.git"), moved).unwrap();
+        fs::write(dir.path().join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        testing::git(&below("sub"), &["config", "core.worktree", "../../../sub"]);
+        assert_eq!(head(&below("sub")).as_deref(), Some("inner"));
+        assert!(status(&below("sub")).is_ok());
+
+        let other = dir.path().join("other/info");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            dir.path().join(".git/objects/info/alternates"),
+            "# here\n../../other\n",
+        )
+        .unwrap();
+        assert_eq!(head(&repo).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_folder_that_is_a_repository_itself_is_looked_at() {
+        let Some((_dir, mut repo)) = testing::repo() else {
+            return;
+        };
+        let plain = tempfile::tempdir().unwrap();
+        repo.root = plain.path().to_owned();
+        testing::git(&repo, &["init", "--bare"]);
+        fs::write(plain.path().join("commondir"), "//203.0.113.97/x\n").unwrap();
+        let got = run(&repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+        assert!(unchecked(&got), "{got:?}");
+    }
+
+    #[test]
+    fn settings_are_read_without_the_repository_around() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        let file = dir.path().join("other");
+        fs::write(&file, "[a]\nb = c d\ne").unwrap();
+        fs::write(
+            dir.path().join(".git/config"),
+            "[include]\npath = //203.0.113.98/x",
+        )
+        .unwrap();
+        let got = settings(&repo, dir.path(), &file).unwrap();
+        let want = [("a.b", "c d"), ("a.e", "")];
+        assert_eq!(got, want.map(|(k, v)| (k.into(), v.into())));
+    }
+
+    #[test]
+    fn a_repository_around_this_one_does_not_count() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        testing::git(&repo, &["init", "-b", "inner", "in"]);
+        let config = dir.path().join(".git/config");
+        fs::write(config, "[include]\npath = //203.0.113.99/x").unwrap();
+        let inner = Repo {
+            root: dir.path().join("in"),
+            ..repo.clone()
+        };
+        assert_eq!(head(&inner).as_deref(), Some("inner"));
+        // Unless git passes over the inner one.
+        for (file, text) in [("HEAD", "nonsense"), ("HEAD", "ref: x")] {
+            fs::write(inner.root.join(".git").join(file), text).unwrap();
+            let got = run(&inner, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
+            assert!(unchecked(&got), "{text}: {got:?}");
+        }
+    }
+
     #[test]
     fn a_repository_that_points_to_the_network_is_refused() {
         let Some((dir, repo)) = testing::repo() else {
@@ -831,8 +1285,7 @@ mod tests {
             for repo in [&repo, &sub] {
                 let start = Instant::now();
                 let got = run(repo, &["symbolic-ref", "-q", "HEAD"], b"", BLOB);
-                let why = "This repository points to a network path.";
-                assert_eq!(got, Err(GitError::Failed(why.into())), "{file}: {text}");
+                assert!(unchecked(&got), "{file}: {text}: {got:?}");
                 assert!(start.elapsed() < Duration::from_millis(1500), "{text}");
             }
             match old {
@@ -857,8 +1310,6 @@ mod tests {
         refused(config, "[extensions]\nrefStorage = files:////HOST/x");
         refused(".git/config.worktree", "[include]\npath = //HOST/x");
         refused(".git/objects/info/alternates", "\"\\057\\057HOST/x\"\n");
-        // Without a `.git` git may still take the folder itself for one.
-        refused("commondir", "//HOST/x\n");
         // By way of files in the folder.
         fs::write(
             dir.path().join(".git/more"),

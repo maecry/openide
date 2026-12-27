@@ -162,9 +162,24 @@ fn is_git(name: &std::ffi::OsStr) -> bool {
 
 /// Whether git looks after this folder. If so, git's own rules hold, up to the repository's root. If
 /// not, a `.gitignore` still says what not to show, but only from the opened folder down: a walk then
-/// needs `require_git(false)` and `parents(false)`.
+/// needs `require_git(false)` and `parents(false)`, see `walk`.
 pub fn in_git_repo(folder: &Path) -> bool {
-    folder.ancestors().any(|a| a.join(".git").exists())
+    // Not `exists`: a link may lead to another computer.
+    let has = |a: &Path| a.join(".git").symlink_metadata().is_ok();
+    folder.ancestors().any(has)
+}
+
+/// Walks a folder by the rules of git, or without git by those of its own `.gitignore` files. Every
+/// walk of the app starts here.
+pub fn walk(folder: &Path, git: bool) -> ignore::WalkBuilder {
+    let mut walk = ignore::WalkBuilder::new(folder);
+    walk.hidden(false)
+        .require_git(git)
+        .parents(git)
+        // For `.git/info/exclude` the walk would go where a `.git` file points to, which may be
+        // another computer.
+        .git_exclude(false);
+    walk
 }
 
 pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String, String> {
@@ -172,10 +187,7 @@ pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String
         return Err("query must not be empty".into());
     }
     let git = in_git_repo(ws.root());
-    let walk = ignore::WalkBuilder::new(ws.root())
-        .hidden(false)
-        .require_git(git)
-        .parents(git)
+    let walk = walk(ws.root(), git)
         .filter_entry(|e| !is_git(e.file_name()) && (e.depth() == 0 || !is_temp(e.file_name())))
         .sort_by_file_name(|a, b| a.cmp(b))
         .build();
@@ -849,6 +861,19 @@ mod tests {
         put(&w, "repo/a.txt", "needle\n");
         let repo = Workspace::new(&w.root().join("repo")).unwrap();
         assert_eq!(search(&repo, "needle").unwrap(), "a.txt:1: needle");
+    }
+
+    #[test]
+    fn a_git_file_does_not_lead_a_search_to_another_computer() {
+        let (_d, w) = ws();
+        // Addresses that are kept free for examples.
+        put(&w, ".git", "gitdir: //192.0.2.111/x\n");
+        put(&w, "sub/.git", "gitdir: //192.0.2.112/x\n");
+        put(&w, "sub/a.txt", "needle\n");
+        let t = Instant::now();
+        assert_eq!(list_dir(&w, "sub").unwrap(), ".git\na.txt");
+        assert_eq!(search(&w, "needle").unwrap(), "sub/a.txt:1: needle");
+        assert!(t.elapsed() < Duration::from_millis(1500));
     }
 
     #[test]
