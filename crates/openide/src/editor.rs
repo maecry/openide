@@ -432,8 +432,11 @@ fn tabs(
             }
         })
         .on_close(|s: &mut Ide, id, tx| {
-            s.target = s.tab_index(id).map(|i| s.docs[i].path.clone());
-            run_command(s, "workbench.action.closeActiveEditor", tx);
+            // Without a target the command closes what is in front.
+            if let Some(i) = s.tab_index(id) {
+                s.target = Some(s.docs[i].path.clone());
+                run_command(s, "workbench.action.closeActiveEditor", tx);
+            }
         })
         .on_reorder(move |s: &mut Ide, r: TabReorder, tx| {
             keeping_keyboard(s, tx, |s| {

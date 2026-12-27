@@ -842,6 +842,30 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_a_tab_shows_that_tab() {
+        let mut f = two();
+        type_into(&mut f, 0);
+        let mut rt = live_window(f.ide);
+        ctrl(&mut rt, '2');
+        assert!(in_group(&mut rt, 1));
+        rt.update(|s, tx| {
+            s.target = Some(s.docs[0].path.clone());
+            run_command(s, CLOSE, tx);
+        });
+        rt.frame(0.3);
+        assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
+        assert_eq!(shown(&rt.state), "[*a b] | c *d");
+        click(&mut rt, "confirm/openide.confirm.cancel");
+        assert!(in_group(&mut rt, 0));
+        // One without changes goes, and nothing else moves.
+        rt.update(|s, tx| {
+            s.target = Some(s.docs[2].path.clone());
+            run_command(s, CLOSE, tx);
+        });
+        assert_eq!(shown(&rt.state), "[*a b] | *d");
+    }
+
+    #[test]
     fn what_goes_to_the_recycle_bin_closes_in_its_group_only() {
         let mut f = two();
         type_into(&mut f, 1);
