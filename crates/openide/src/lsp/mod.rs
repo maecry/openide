@@ -4,6 +4,7 @@
 pub mod client;
 #[cfg(test)]
 mod fake;
+pub mod jump;
 pub mod transport;
 pub mod typing;
 pub mod uri;
@@ -25,7 +26,8 @@ use crate::agent_panel::visible;
 use crate::app::{Confirm, EDITOR, Effect, Ide, Overlay, canonical_file, is_on_network};
 use crate::doc::Doc;
 use crate::explorer::id_of;
-use client::{Client, Event, State};
+use client::{Ask, Client, Event, State};
+use jump::{Hover, Pointer, Target};
 use transport::{Conn, Launch, find_program};
 use typing::{Completion, Signature, Typing};
 use uri::uri_of;
@@ -131,6 +133,15 @@ pub struct Lsp {
     pub completion: Option<Completion>,
     pub signature: Option<Signature>,
     typing: Option<Typing>,
+    /// The card about a word. Take it away with `Ide::close_hover`.
+    pub hover: Option<Hover>,
+    pointer: Pointer,
+    /// What the open `Overlay::Places` is about.
+    pub places: Vec<Target>,
+    /// What it shows for each: the place, and the line there.
+    place_rows: Vec<(String, String)>,
+    /// How many more the server named.
+    more_places: usize,
 }
 
 impl Lsp {
@@ -302,6 +313,14 @@ impl Ide {
     pub fn server_for(&mut self, path: &Path) -> Option<&mut Client> {
         let mut all = self.lsp.clients.iter_mut();
         all.find(|c| c.state == State::Ready && c.docs.contains_key(path))
+    }
+
+    /// The same after it was told of every change, to ask it about this text. One that takes no
+    /// changes would answer about a text of long ago.
+    fn server_to_ask(&mut self, path: &Path, sent: &str, now: Instant) -> Option<&mut Client> {
+        self.sync_docs(now, true);
+        let same = |c: &&mut Client| c.docs.get(path).is_some_and(|s| s.sent == sent);
+        self.server_for(path).filter(same)
     }
 
     /// The user saved these.
@@ -555,13 +574,22 @@ impl Ide {
                         found.push((client.name.clone(), params));
                     }
                     Event::Reply(ask, Ok(reply)) => answers.push((ask, reply)),
+                    // The user waits for these, and is told that there is nothing.
+                    Event::Reply(ask @ (Ask::Definition { .. } | Ask::References { .. }), _) => {
+                        answers.push((ask, Value::Null));
+                    }
                     Event::Reply(..) | Event::Notification(..) => {}
                 }
             }
         }
         hit |= self.take_diagnostics(found) | !answers.is_empty();
         for (ask, reply) in answers {
-            self.take_typing_answer(ask, reply);
+            match ask {
+                Ask::Completion { .. } | Ask::Signature { .. } => {
+                    self.take_typing_answer(ask, reply);
+                }
+                _ => self.take_jump_answer(ask, &reply),
+            }
         }
         for name in stopped {
             self.server_stopped(name, now);
@@ -613,6 +641,7 @@ impl Ide {
             self.lsp.ending.push(client.stop());
             self.close_completion();
             self.close_signature();
+            self.close_hover();
         }
     }
 

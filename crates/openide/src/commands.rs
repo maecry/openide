@@ -19,6 +19,10 @@ const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
 const SUGGEST: &str = "editor.action.triggerSuggest";
 const PARAMETERS: &str = "editor.action.triggerParameterHints";
+const HOVER: &str = "editor.action.showHover";
+pub const DEFINITION: &str = "editor.action.revealDefinition";
+pub const REFERENCES: &str = "editor.action.goToReferences";
+pub const BACK: &str = "workbench.action.navigateBack";
 
 /// What has the keyboard, as far as key bindings care.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,7 +69,7 @@ pub fn applies(id: &str, place: Place) -> bool {
         "toggleFindCaseSensitive" | "toggleFindWholeWord" | "toggleFindRegex" => {
             place == Place::Find
         }
-        SUGGEST | PARAMETERS => place == Place::Editor,
+        SUGGEST | PARAMETERS | HOVER | DEFINITION | REFERENCES => place == Place::Editor,
         _ if edits(id) || is_field(id) => place == Place::Editor,
         _ => place != Place::Terminal,
     }
@@ -125,6 +129,9 @@ fn about_text(id: &str) -> bool {
             | "openide.inlineEdit.start"
             | SUGGEST
             | PARAMETERS
+            | HOVER
+            | DEFINITION
+            | REFERENCES
     )
 }
 
@@ -401,6 +408,10 @@ impl Commands {
         });
         add(SUGGEST, "Suggest", Ide::suggest);
         add(PARAMETERS, "Show Parameters", Ide::parameter_hints);
+        add(HOVER, "Show Hover", Ide::show_hover);
+        add(DEFINITION, "Go to Definition", Ide::go_to_definition);
+        add(REFERENCES, "Go to References", Ide::find_references);
+        add(BACK, "Go Back", Ide::go_back);
         add("editor.action.toggleWordWrap", "Toggle Word Wrap", |s| {
             s.set_editor(|e| e.word_wrap ^= true)
         });
@@ -775,12 +786,16 @@ impl Commands {
             ("shift+f3", "editor.action.previousMatchFindAction"),
             ("f8", "editor.action.marker.nextInFiles"),
             ("shift+f8", "editor.action.marker.prevInFiles"),
+            ("f12", DEFINITION),
+            ("shift+f12", REFERENCES),
+            ("alt+left", BACK),
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
             // Editing.
             ("ctrl+space", SUGGEST),
             ("ctrl+shift+space", PARAMETERS),
+            ("mod+k mod+i", HOVER),
             ("mod+i", "openide.inlineEdit.start"),
             ("mod+/", "editor.action.commentLine"),
             ("shift+alt+a", "editor.action.blockComment"),
@@ -1105,6 +1120,10 @@ mod tests {
             ("alt+r", "toggleFindRegex"),
             ("ctrl+space", SUGGEST),
             ("ctrl+shift+space", PARAMETERS),
+            ("mod+k mod+i", "editor.action.showHover"),
+            ("f12", "editor.action.revealDefinition"),
+            ("shift+f12", "editor.action.goToReferences"),
+            ("alt+left", "workbench.action.navigateBack"),
             ("mod+i", "openide.inlineEdit.start"),
             ("mod+/", "editor.action.commentLine"),
             ("shift+alt+a", "editor.action.blockComment"),
@@ -1167,9 +1186,7 @@ mod tests {
         }
         // Kept for what is still to come. They do nothing, also as a step.
         for keys in [
-            "f12",
             "alt+f12",
-            "shift+f12",
             "ctrl+.",
             "shift+alt+f",
             "ctrl+k ctrl+f",
@@ -1180,7 +1197,6 @@ mod tests {
             "ctrl+k ctrl+right",
             "f5",
             "f9",
-            "alt+left",
             "alt+right",
         ] {
             let kept = Keys::parse(keys).unwrap();

@@ -31,7 +31,7 @@ use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::lsp::Lsp;
 use crate::lsp::client::Client;
-use crate::lsp::typing;
+use crate::lsp::{jump, typing};
 use crate::problems::{self, Problems};
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
@@ -42,6 +42,7 @@ use crate::settings::{self, Settings};
 use crate::status::{item, status_view};
 use crate::terminal::Terminal;
 use crate::terminal_view;
+use crate::text_pos::Spot;
 use crate::watch::Watch;
 use crate::{editor, explorer, keymap, lines, menu_bar};
 
@@ -116,6 +117,8 @@ pub struct Ide {
     sent: Option<KeyEvent>,
     /// The files of closed tabs, the last one last.
     closed: Vec<PathBuf>,
+    /// The documents and carets that jumps left, in bytes, for Go Back. The last one last.
+    pub places_back: Vec<(PathBuf, Spot)>,
     /// The tab that `timers` last brought into view.
     tab_in_view: Option<PathBuf>,
     /// What commands asked of the window, until `run_effects`.
@@ -202,6 +205,8 @@ pub enum Overlay {
     GoToLine(Picker),
     Models(Picker),
     Branches(Picker),
+    /// Definitions or references to go to. They are in `Lsp::places`.
+    Places(Picker),
     /// Its state is in `Ide::settings`.
     Settings,
     InlineEdit(InlineEdit),
@@ -291,6 +296,7 @@ impl Ide {
             chord: Chording::default(),
             sent: None,
             closed: Vec::new(),
+            places_back: Vec::new(),
             tab_in_view: None,
             effects: Vec::new(),
             sidebar: PaneState::new(260.0).range(180.0, 480.0),
@@ -533,6 +539,8 @@ impl Ide {
         self.cfg.open_files.clear();
         self.cfg.active_file = None;
         self.closed.clear();
+        self.places_back.clear();
+        self.close_hover();
         stopped
     }
 
@@ -858,6 +866,13 @@ impl Ide {
         key
     }
 
+    /// The element of the document in front. To scroll in "editor/body" is not enough: the editor of
+    /// the tab before stays there while it fades out, with highlights of the same keys.
+    fn front_key(&self) -> String {
+        self.active_doc()
+            .map_or_else(String::new, |d| editor::doc_key(self, d))
+    }
+
     /// What has the keyboard, given whether it is inside the element with a key.
     pub fn place(&self, focus_within: impl Fn(&str) -> bool) -> Place {
         if focus_within(terminal_view::VIEW) {
@@ -991,8 +1006,9 @@ impl Ide {
         // `pump_lsp` sees to it.
         let limit = self.lsp.clients.iter().filter_map(Client::next_limit).min();
         let sync = self.sync_docs(now, false);
-        let next = [save, bars, chord, limit, sync].into_iter().flatten().min();
-        (hit | over, next)
+        let (card, hover) = self.hover_due(now);
+        let next = [save, bars, chord, limit, sync, hover];
+        (hit | over | card, next.into_iter().flatten().min())
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -1346,15 +1362,15 @@ impl Ide {
                 }
                 Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
                 Effect::ShowMatch => tx.scroll_center_unless_visible_in(
-                    self.editor_key("editor/body"),
+                    self.front_key(),
                     self.editor_key(find::CURRENT),
                 ),
                 Effect::ShowCaret => tx.scroll_center_unless_visible_in(
-                    self.editor_key("editor/body"),
+                    self.front_key(),
                     self.editor_key(lines::CARET),
                 ),
                 Effect::ShowFollowed => tx.scroll_center_unless_visible_in(
-                    self.editor_key("editor/body"),
+                    self.front_key(),
                     self.editor_key(follow::FIRST_LINE),
                 ),
                 Effect::ShowChatEnd => tx.scroll_to_bottom("agent/chat"),
@@ -1517,7 +1533,7 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
         s.left = false;
         s.left_editor();
     }
-    let closed = s.check_typing(tx.focus_within(s.editor_key(EDITOR)));
+    let closed = s.check_typing(tx.focus_within(s.editor_key(EDITOR))) | s.check_hover();
     let (hit, next) = s.tick(now);
     match next {
         Some(at) => tx.wake_after_key(TIMERS, at.saturating_duration_since(now)),
@@ -1559,6 +1575,11 @@ fn run_answer(s: &mut Ide, id: &str, tx: &mut Tx) {
 pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sent.take().is_some_and(|sent| sent == *ev) {
         return false;
+    }
+    s.forget_jump();
+    // `typing::on_key` has Escape for the card in the editor, after a list and a hint.
+    if ev.key != Key::Escape || !tx.focus_within(s.editor_key(EDITOR)) {
+        s.close_hover();
     }
     if let Some(taken) = s.chord_key(ev, tx) {
         return taken;
@@ -1612,6 +1633,7 @@ pub fn on_focus(s: &mut Ide, focused: bool, _: &mut Tx) {
     } else {
         s.chord.end();
         s.close_completion();
+        s.close_hover();
         s.left_editor();
     }
 }
@@ -1706,6 +1728,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .child(activity_bar(s, k))
         .child(col().grow(1.0).min_w(0.0).h_full().child(panes));
     typing::view(s, cx, k, &mut layer);
+    jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
         confirm(c, k, &mut layer);
     }

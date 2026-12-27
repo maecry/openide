@@ -4,7 +4,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 
 **Status: pre-alpha.** Windows comes first; other systems are untested.
 
-**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, suggestions, parameter hints and problems from language servers, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
+**What works today:** a file tree with new folders, moving by drag, copy and paste, tabs, an editor with find and replace, untitled files and Save As, suggestions, parameter hints, problems, definitions and references from language servers, editor settings, your own keys, files from outside the open folder (Open File), search and replace across the open folder, quick open and a command palette, an agent panel that asks before it changes a file or runs a command, editing the selection with an instruction (Ctrl+I), a terminal, a Source Control view that shows what changed in a git repository, stages it and commits it, bars beside the lines that differ from the last commit, switching branches, and follow mode.
 
 **Follow mode:** while the built-in agent works, or Claude Code, opencode, Codex, aider, Gemini CLI, Amp or Goose runs in the terminal, each file it changes comes up in the editor as a diff and then settles with marks beside the changed lines. The keyboard stays where you are, and a file you are typing in is not covered. `N files changed` in the status bar lists the changes and can revert them one by one; the `Follow` switch turns it on or off by hand.
 
@@ -30,6 +30,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+Shift+\ | Go to the other bracket |
 | Ctrl+Space | Suggestions from the language server: Up and Down choose, Enter or Tab takes one, Escape closes the list |
 | Ctrl+Shift+Space | Show the parameters of the call around the caret |
+| Ctrl+K Ctrl+I | Show the card about the word at the caret |
+| Alt+click | Add a caret |
 | Ctrl+/, Shift+Alt+A | Line comment, block comment on or off |
 | Alt+Z | Word wrap |
 | Ctrl+I | Edit the selection: type an instruction, then accept (Enter) or reject (Escape) the change |
@@ -48,6 +50,9 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
 | Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
 | Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
+| F12, Ctrl+click | Go to the definition of the name at the caret, or of the one clicked |
+| Shift+F12 | List the places that use the name at the caret |
+| Alt+Left | Go back to where the last jump began |
 | F8, Shift+F8 | Next problem, previous problem: selects its place and shows the message above the editor. After the last one of a file it goes on to the next file that has any, in the order of the list, and after the last file to the first |
 | **Files** | |
 | Ctrl+N | New untitled file |
@@ -115,7 +120,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** what language servers can do besides problems, suggestions and parameter hints, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions and references, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -172,6 +177,10 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - **Problems** that a server finds are underlined in the editor, red for errors, yellow for warnings, blue for information, dotted for hints, and listed under Problems in the panel. Hints are not listed or counted. After an edit the lines may stand a little off until the server has looked again.
 - **Suggestions** come up as you type a word or a character such as `.`, or with Ctrl+Space. The first 2,000 of a server are looked at, and the best 100 show. One is put in only while the text around the word is still the one the server was asked about; with several carets or a selection there are none.
 - **Parameter hints** come up with the bracket of a call and go with its end, another line, or Escape.
+- **The card about a word** comes when the pointer rests on it for half a second: first the problems there, then what the server says, cut at 200 lines or 20,000 bytes. It goes with a key, a click, scrolling, or when the pointer leaves both. Its links do nothing and its pictures are not loaded. It does not come while suggestions or a parameter hint show.
+- **Go to Definition** opens the place, or lists the places if there are several. **Go to References** always lists them: the first 200, and of the first 1,000 those that go with what you type. The line's text shows for open files only. An answer that comes after you pressed another key, changed the text or went to another tab is dropped.
+- A definition outside the folder, such as in a library, opens as a file from outside: no server works there, so go back with Alt+Left. One on another computer (`\\server\share`) or in no file is not opened, and OpenIDE says so.
+- **Go Back** remembers the last 50 places that you left through a definition, a reference, a problem, a search result, Go to File or Go to Line, until another folder opens. There is no Go Forward, and also no peek view, no Go to Declaration, Type Definition or Implementation, and no list of the symbols in a file.
 - Not supported in suggestions: taking one by typing a character such as `(` or `;` (commit characters), places to fill in (snippets go in as plain text), documentation, and what a server only says about a single one when asked again, which for some servers is the import that goes with it.
 - A server is told what is in the open files of its kind, also unsaved text and files that an agent changed, 200 milliseconds after the last key. Files over 1 MiB, untitled ones and those outside the folder are not told about.
 - Problems outside the open folder are left out. At most 1,000 for a file (errors first), 10,000 in all and 2,000 files are kept; what comes after that is left out until a server reports the file again. A message is cut at 2,000 bytes. When a server ends, its problems go.

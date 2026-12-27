@@ -34,7 +34,7 @@ const MAX_SEEN: usize = 5000;
 /// Of a message, in bytes, of its source and of the name of a file.
 const MAX_MESSAGE: usize = 2000;
 const MAX_SOURCE: usize = 200;
-const MAX_URI: usize = 4096;
+pub const MAX_URI: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -132,7 +132,6 @@ impl Problems {
     }
 
     /// The problems at a byte of the text.
-    #[allow(dead_code)] // Task 20 uses it
     pub fn at(&self, path: &Path, text: &str, offset: usize) -> Vec<&Problem> {
         let all = self.in_file(path);
         let all = all.iter().zip(ranges(all, text));
@@ -203,16 +202,18 @@ impl Problems {
     }
 }
 
+/// A place as the protocol has it.
+pub fn spot(at: &Value) -> Option<Spot> {
+    let number = |v: &Value| Some(v.as_u64()?.min(u32::MAX.into()) as usize);
+    Some(Spot {
+        line: number(&at["line"])?,
+        col: number(&at["character"])?,
+    })
+}
+
 /// The first `max` problems of a server's list, errors first. What is not as the protocol has it is
 /// left out.
 fn read(list: &Value, max: usize) -> Vec<Problem> {
-    let spot = |at: &Value| {
-        let number = |v: &Value| Some(v.as_u64()?.min(u32::MAX.into()) as usize);
-        Some(Spot {
-            line: number(&at["line"])?,
-            col: number(&at["character"])?,
-        })
-    };
     let all = list.as_array().into_iter().flatten().take(MAX_SEEN);
     let mut all: Vec<_> = all
         .filter_map(|found| {
@@ -244,7 +245,7 @@ fn read(list: &Value, max: usize) -> Vec<Problem> {
 
 /// `path` in the folder's own letters. `None` if it is not below the folder. Looks at no disk: a
 /// server may name any path.
-fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+pub fn below(root: &Path, path: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     for own in root.components() {
         if !same_file(own.as_ref(), parts.next()?.as_ref()) {
@@ -405,6 +406,7 @@ impl Ide {
         else {
             return;
         };
+        self.note_place();
         if self.open_for_user(&path) {
             self.select_spots(start, end, Unit::Utf16);
         }
@@ -455,6 +457,7 @@ impl Ide {
             }
         };
         let (start, end, said) = to;
+        self.note_place();
         let failed = self.failed_save().cloned();
         if file.is_some_and(|path| !self.open_for_user(&path)) {
             return;

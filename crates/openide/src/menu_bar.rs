@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Menubar,
 
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Ide, Overlay, name, run_command};
-use crate::commands::{chord_label, edits, is_field};
+use crate::commands::{BACK, DEFINITION, REFERENCES, chord_label, edits, is_field};
 use crate::terminal_view::KILL;
 use crate::{problems, scm_view};
 
@@ -123,10 +123,15 @@ const MENUS: [Entry; 7] = [
         label: "Go",
         letter: 'g',
         rows: &[
+            BACK,
+            LINE,
             "workbench.action.nextEditor",
             "workbench.action.previousEditor",
             LINE,
             "workbench.action.quickOpen",
+            LINE,
+            DEFINITION,
+            REFERENCES,
             LINE,
             "workbench.action.gotoLine",
             "editor.action.jumpToBracket",
@@ -167,6 +172,8 @@ fn enabled(s: &Ide, id: &str) -> bool {
         "explorer.newFile" | "workbench.action.quickOpen" | "workbench.action.closeFolder" => {
             s.folder.is_some()
         }
+        DEFINITION | REFERENCES => s.active.is_some(),
+        BACK => !s.places_back.is_empty(),
         KILL => !s.terminals.is_empty(),
         "editor.action.marker.nextInFiles" | "editor.action.marker.prevInFiles" => {
             !s.problems.tree.is_empty()

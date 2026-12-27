@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, MultiCaretClick, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabStrip};
 use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, Kit, file_icon};
 use rune_theme_opencode::icons;
@@ -10,7 +10,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
 use crate::doc::Doc;
-use crate::lsp::typing;
+use crate::lsp::{jump, typing};
 use crate::{find, follow, lines, problems, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
@@ -20,6 +20,12 @@ pub fn font(size: f32, k: &Kit) -> TextStyle {
         line_height: (size * 1.5).round(),
         ..k.ty.mono
     }
+}
+
+/// The key of the element around a document's editor. By file, so that one file's scroll position is
+/// not used for another.
+pub fn doc_key(s: &Ide, doc: &Doc) -> String {
+    format!("editor/doc/{}", s.tab_id(&doc.path))
 }
 
 /// `strip_width` and `height` are what `tabs` and `editor/body` measured last frame.
@@ -63,13 +69,13 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
             let (path, changed) = (doc.path.clone(), doc.path.clone());
             let e = &s.cfg.editor;
             marks.extend(follow::first_line(s, doc, k));
+            marks.extend(jump::anchor(s, doc));
             if s.reveal {
                 marks.push(search_view::reveal_mark(&doc.text));
                 marks.push(lines::caret_mark(&doc.text));
             }
-            // Keyed by file, so that one file's scroll position is not used for another.
             col()
-                .key(format!("editor/doc/{}", s.tab_id(&doc.path)))
+                .key(doc_key(s, doc))
                 .w_full()
                 .h_full()
                 .child(
@@ -105,6 +111,10 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                             s.text_changed();
                         })
                         .on_key(typing::on_key)
+                        // Ctrl is for the definition.
+                        .multi_caret_click(MultiCaretClick::Alt)
+                        .on_input_press(jump::on_press)
+                        .on_hover_offset(jump::on_hover)
                         .build(k),
                 )
                 .children(follow::diff_view(s, &doc.path, k))

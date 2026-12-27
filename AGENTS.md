@@ -107,8 +107,8 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
   `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
   Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
-- Kept free for commands to come, as in VS Code: F12, Alt+F12, Shift+F12, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
-  Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
+- Kept free for commands to come, as in VS Code: Alt+F12, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
+  Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
 - A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited`, scrolls to the caret, and under follow mode's diff only takes that away. Add its id to `commands::edits`.
@@ -383,7 +383,15 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - The list and the hint never take the keyboard: `typing::on_key` gets the keys in the editor's `on_key`, and `check_typing` (each `timers`) closes both. What may only follow the user's typing hangs on `Lsp::typing`, set there:
   the editor's `on_change` also runs for a paste and an undo.
 - Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages or 64 MB read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
-  through `transport::short` or `fit`.
+  through `transport::short` or `fit`, Markdown and code through `fit_layout`, which keeps the lines.
+- `lsp/jump.rs` has the card about a word, definitions, references and Go Back. **A path from a server is not touched** (`exists`, `canonicalize`, reading a line for a list) before the user goes there: it may name a
+  file of another computer, and a look at that sends Windows' credentials there. All go through `Ide::may_open`: inside by `problems::below`, a network path refused, any other local one only for a jump of the user.
+- The places to go back to are `Ide::places_back` (`Ide::back` is where the keyboard was). A new command that takes the user elsewhere calls `Ide::note_place()` just before it.
+- Every key drops a definition or references still on their way (`Ide::forget_jump` in `app::on_key`). What needs an answer after a key must not be asked with those `Ask`s.
+- After a change of tab the editor before stays for about 0.3 s, fading out, with its highlights: scroll in `Ide::front_key()`, not in `editor/body`, or Rune takes the highlight of the wrong one.
+- Markdown from outside with lists or quotes some hundred levels deep overflows the stack in Rune and ends the app: `jump::is_deep` looks first.
+- Rune has no event for the scrolling of a `CodeEditor`: `lsp/hover-seat`, an element without size where the word is, has `on_layout`. A card of `HoverCard` that is pressed counts as nothing pressed, which
+  takes the keyboard from the field: it needs an `on_press` beside `.preserve_focus_on_press(true)`.
 - `lsp_types::Uri` has no paths: use `uri::uri_of` and `uri::path_of`. A `\\?\UNC\..` folder comes back as `\\server\share\..`.
 - The fake server: `lsp/fake.rs` (its script is described there) on a thread over `std::io::pipe()`, or the example `fake_lsp <script.json>`, whose script also takes
   `log` and `child`. `cargo test <name>` does not build examples: get the program from a function like `fake_lsp()` in `client.rs`, never from a guessed path.

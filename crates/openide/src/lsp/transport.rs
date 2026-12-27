@@ -537,12 +537,15 @@ pub fn short(text: &str) -> String {
     fit(text, MAX_ERROR, MAX_SEEN).replace('\n', " ")
 }
 
-/// A text from a server, fit to be shown: without the home folder and empty lines, at most `max`
-/// bytes. Looks only at the first `seen` bytes, of which more than `MAX_HOME` must be left to show.
-pub fn fit(text: &str, max: usize, seen: usize) -> String {
+/// The first `max` bytes at most.
+fn cut(text: &str, max: usize) -> String {
+    text[..text.floor_char_boundary(max)].to_owned()
+}
+
+/// The first `seen` bytes of a text without the home folder.
+fn without_home(text: &str, seen: usize) -> String {
     static HOME: LazyLock<Option<Regex>> =
         LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
-    let cut = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
     // It may be as long as a message.
     let mut seen = cut(text, seen);
     let whole = seen.len() == text.len();
@@ -553,12 +556,25 @@ pub fn fit(text: &str, max: usize, seen: usize) -> String {
         // The home folder may have been cut in two.
         seen = cut(&seen, seen.len().saturating_sub(MAX_HOME));
     }
+    seen
+}
+
+/// A text from a server, fit to be shown: without the home folder and empty lines, at most `max`
+/// bytes. Looks only at the first `seen` bytes, of which more than `MAX_HOME` must be left to show.
+pub fn fit(text: &str, max: usize, seen: usize) -> String {
+    let seen = without_home(text, seen);
     let lines = seen.lines().map(|line| {
         let words: Vec<_> = line.split_whitespace().collect();
         words.join(" ")
     });
     let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
     cut(&visible(&cut(&lines.join("\n"), max)), max)
+}
+
+/// `fit` for Markdown and code: spaces and empty lines stay. Looks only at the first `max` bytes.
+pub fn fit_layout(text: &str, max: usize) -> String {
+    let text = without_home(text, max).replace("\r\n", "\n");
+    cut(&visible(&text.replace('\r', "\n")), max)
 }
 
 #[cfg(test)]

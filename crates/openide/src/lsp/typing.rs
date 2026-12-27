@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, Position};
-use rune::{Align, Cx, El, Key, KeyEvent, Mods, ScrollSpec, Side, Span, Tx, col, text};
+use rune::{Align, Cx, El, Key, KeyEvent, Mods, ScrollSpec, Side, Span, TextEdit, Tx, col, text};
 use rune_kit::headless::score_combobox_match;
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{HoverCard, Kit, Placement, PopupItem, PopupList};
 use serde_json::{Value, json};
 
-use super::client::{Ask, Client};
+use super::client::Ask;
 use super::transport::fit;
 use super::uri::uri_of;
 use crate::app::{EDITOR, Ide};
@@ -101,7 +101,7 @@ enum Why {
     Again,
 }
 
-fn is_word(c: char) -> bool {
+pub(super) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -119,6 +119,23 @@ fn name(text: &str) -> String {
 }
 
 impl Completion {
+    /// For the tests of what else shows then.
+    #[cfg(test)]
+    pub(super) fn empty() -> Completion {
+        Completion {
+            path: PathBuf::new(),
+            start: 0,
+            before: String::new(),
+            after: String::new(),
+            asked: 0,
+            items: Vec::new(),
+            shown: Vec::new(),
+            active: 0,
+            incomplete: false,
+            query: None,
+        }
+    }
+
     /// What is typed of the word up to the caret. `None` if anything else changed, or if the caret
     /// is somewhere else.
     fn typed<'a>(&self, text: &'a str, caret: usize) -> Option<&'a str> {
@@ -396,16 +413,21 @@ fn line_of(doc: &Doc) -> usize {
 }
 
 impl Ide {
-    /// The document in front, if a list or a hint may come up at its one caret.
+    /// The document in front, if the user sees its text and nothing lies over that.
+    pub(super) fn shown_doc(&self) -> Option<&Doc> {
+        let hidden = |doc: &&Doc| {
+            self.has_overlay()
+                || self.scm.shown.is_some()
+                || self.following.covers(&doc.path)
+                || doc.text.is_composing()
+        };
+        self.active_doc().filter(|doc| !hidden(doc))
+    }
+
+    /// The same, if a list or a hint may come up at its one caret.
     fn typed_in(&self) -> Option<&Doc> {
-        let doc = self.active_doc()?;
-        let edit = &doc.text;
-        let hidden = self.has_overlay()
-            || self.scm.shown.is_some()
-            || self.following.covers(&doc.path)
-            || edit.is_composing();
-        let one = edit.anchor == edit.focus && edit.carets().len() == 1;
-        (!hidden && one).then_some(doc)
+        let one = |edit: &TextEdit| edit.anchor == edit.focus && edit.carets().len() == 1;
+        self.shown_doc().filter(|doc| one(&doc.text))
     }
 
     fn ask(&mut self, kind: Kind, why: Why) {
@@ -417,11 +439,8 @@ impl Ide {
         };
         let (path, sent, at) = (doc.path.clone(), doc.text.text.clone(), doc.text.focus);
         let now = Instant::now();
-        self.sync_docs(now, true);
         let retrigger = self.lsp.signature.is_some();
-        // One that takes no changes would answer about a text of long ago.
-        let same = |c: &&mut Client| c.docs.get(&path).is_some_and(|s| s.sent == sent);
-        let Some(client) = self.server_for(&path).filter(same) else {
+        let Some(client) = self.server_to_ask(&path, &sent, now) else {
             return;
         };
         let spot = Lines::new(&sent).spot(at, Unit::Utf16);
@@ -664,11 +683,15 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(c) = &mut s.lsp.completion else {
-        if ev.key == Key::Escape && s.lsp.signature.is_some() {
-            s.close_signature();
-            return true;
+        let hint = s.lsp.signature.is_some();
+        if ev.key != Key::Escape || !hint && s.lsp.hover.is_none() {
+            return false;
         }
-        return false;
+        match hint {
+            true => s.close_signature(),
+            false => s.close_hover(),
+        }
+        return true;
     };
     match NavPolicy::search_list(false).decode(ev, 10) {
         _ if ev.key == Key::Tab => s.accept_completion(),
@@ -759,11 +782,11 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Confirm, Effect, Overlay, on_key as capture, poll, timers};
+    use crate::app::{Confirm, Effect, Overlay};
     use crate::commands::{Place, applies};
     use crate::lsp::client::State;
     use crate::quick_open::Picker;
-    use crate::testing::{Fixture, click, place, poll_until, told, window};
+    use crate::testing::{Fixture, click, live_window, place, poll_until, told};
     use rune::{Ime, Runtime};
     use std::sync::{Arc, Mutex};
 
@@ -786,16 +809,11 @@ mod tests {
     fn list_at(text: &str, at: usize) -> Completion {
         let start = word_start(text, at);
         Completion {
-            path: PathBuf::new(),
             start,
             before: text[..start].into(),
             after: text[at..].into(),
             asked: Lines::new(text).spot(at, Unit::Utf16).col,
-            items: Vec::new(),
-            shown: Vec::new(),
-            active: 0,
-            incomplete: false,
-            query: None,
+            ..Completion::empty()
         }
     }
 
@@ -1417,16 +1435,7 @@ mod tests {
         let (mut f, log) = open(text);
         let none = f.path("no.json");
         let ide = std::mem::replace(&mut f.ide, Ide::new(none));
-        let mut rt = window(ide);
-        rt.hooks.on_key_capture = Some(capture);
-        rt.poll = Some(|s: &mut Ide, _, tx| {
-            let hit = poll(s) | timers(s, tx);
-            s.run_effects(tx);
-            hit
-        });
-        rt.update(|_, tx| tx.focus(EDITOR, false));
-        rt.frame(0.3);
-        (f, rt, log)
+        (f, live_window(ide), log)
     }
 
     fn press(rt: &mut Runtime<Ide>, key: Key, mods: Mods) {

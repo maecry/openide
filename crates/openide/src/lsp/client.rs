@@ -47,6 +47,20 @@ pub enum Ask {
         sent: String,
         at: usize,
     },
+    /// Here `at` is where the pointer or the caret is.
+    Hover {
+        path: PathBuf,
+        sent: String,
+        at: usize,
+    },
+    Definition {
+        path: PathBuf,
+        sent: String,
+    },
+    References {
+        path: PathBuf,
+        sent: String,
+    },
     #[cfg(test)]
     Test(u8),
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::app::{Ide, Overlay, name, poll};
+use crate::app::{EDITOR, Ide, Overlay, name, poll};
 use crate::commands::{Commands, Place};
 use crate::git::{self, GitError, Limit, Repo};
 
@@ -92,6 +92,20 @@ pub(crate) fn window(ide: Ide) -> rune::Runtime<Ide> {
     let env = rune::Env::new(true, 1.0);
     let mut rt = rune::Runtime::new(ide, crate::app::view, (1200.0, 760.0), env);
     rt.frame(0.0);
+    rt
+}
+
+/// `window` with all that runs in the real one, and the keyboard in the editor.
+pub(crate) fn live_window(ide: Ide) -> rune::Runtime<Ide> {
+    let mut rt = window(ide);
+    rt.hooks.on_key_capture = Some(crate::app::on_key);
+    rt.poll = Some(|s: &mut Ide, _, tx| {
+        let hit = poll(s) | crate::app::timers(s, tx);
+        s.run_effects(tx);
+        hit
+    });
+    rt.update(|_, tx| tx.focus(EDITOR, false));
+    rt.frame(0.3);
     rt
 }
 

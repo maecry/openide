@@ -427,7 +427,7 @@ pub fn caret_mark(edit: &TextEdit) -> TextHighlight {
 
 impl Ide {
     /// Changes the document in front, or only its selection. The change is one undo step.
-    // shortcut: only the first of several carets, which a click with Ctrl makes; go through
+    // shortcut: only the first of several carets, which a click with Alt makes; go through
     // `TextEdit::carets` when the app is to work with several.
     pub fn edit_text(&mut self, change: impl FnOnce(&Before) -> Option<After>) {
         let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {

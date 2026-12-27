@@ -339,6 +339,7 @@ impl Ide {
             return;
         };
         let (path, hit) = (file.path.clone(), file.hits[hit].clone());
+        self.note_place();
         if !self.open_for_user(&path) {
             return;
         }
@@ -682,6 +683,9 @@ mod tests {
         // The row of a file opens nothing.
         f.ide.open_hit("a.txt");
         assert_eq!(f.ide.active, Some(1));
+        assert!(f.ide.places_back.is_empty());
+        f.ide.open_hit("a.txt:0:4");
+        assert_eq!(f.ide.places_back.len(), 1);
     }
 
     #[test]

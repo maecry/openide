@@ -1,5 +1,5 @@
-//! The box at the top of the window: go to a file, run a command, go to a line, pick a model or a
-//! branch.
+//! The box at the top of the window: go to a file, run a command, go to a line, pick a model, a
+//! branch, or one of the places that a language server named.
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -97,7 +97,8 @@ pub struct Picker {
 }
 
 pub struct Row {
-    /// What `choose` gets: a path, a command id, a place in the file, a model's index, or a branch.
+    /// What `choose` gets: a path, a command id, a place in the file, a model's index, a branch, or the index
+    /// of a place in `Lsp::places`.
     pub id: String,
     pub label: String,
     pub detail: String,
@@ -237,6 +238,7 @@ impl Ide {
                     })
                     .collect()
             }
+            Overlay::Places(p) => self.place_rows(&p.input.text, MAX_ROWS),
             _ => return,
         };
         if let Some(p) = self.picker_mut() {
@@ -251,7 +253,8 @@ impl Ide {
             | Overlay::Palette(p)
             | Overlay::GoToLine(p)
             | Overlay::Models(p)
-            | Overlay::Branches(p) => Some(p),
+            | Overlay::Branches(p)
+            | Overlay::Places(p) => Some(p),
             _ => None,
         }
     }
@@ -295,6 +298,7 @@ pub fn choose(s: &mut Ide, id: &str) {
     match std::mem::replace(&mut s.overlay, Overlay::None) {
         Overlay::QuickOpen(_) => {
             let file = s.folder.as_ref().map(|folder| folder.join(id));
+            s.note_place();
             if !file.is_some_and(|file| s.open_for_user(&file)) {
                 // Rune would give the keyboard back to the editor, which shows another file.
                 s.effects.push(Effect::Blur);
@@ -310,6 +314,7 @@ pub fn choose(s: &mut Ide, id: &str) {
         }
         Overlay::GoToLine(_) => {
             if let Some((line, column)) = parse_place(id) {
+                s.note_place();
                 s.go_to(line, column);
             }
             s.effects.push(Effect::Focus("editor/code"));
@@ -329,6 +334,11 @@ pub fn choose(s: &mut Ide, id: &str) {
             s.effects.push(Effect::Focus(s.keyboard));
             s.switch_branch(id);
         }
+        Overlay::Places(p) => match id.parse() {
+            Ok(i) => s.go_to_place(i),
+            // The row that says how many more there are.
+            Err(_) => s.overlay = Overlay::Places(p),
+        },
         other => s.overlay = other,
     }
 }
@@ -376,6 +386,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
             };
             (p, "Switch to a branch", empty)
         }
+        Overlay::Places(p) => (p, "Go to one of these places", "No matching places"),
         _ => return,
     };
     let files = matches!(s.overlay, Overlay::QuickOpen(_));
