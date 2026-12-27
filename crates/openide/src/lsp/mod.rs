@@ -578,6 +578,10 @@ impl Ide {
                     Event::Reply(ask @ (Ask::Definition { .. } | Ask::References { .. }), _) => {
                         answers.push((ask, Value::Null));
                     }
+                    // The hint that shows is about an older text.
+                    Event::Reply(ask @ Ask::Signature { .. }, Err(_)) => {
+                        answers.push((ask, Value::Null));
+                    }
                     Event::Reply(..) | Event::Notification(..) => {}
                 }
             }
@@ -605,6 +609,8 @@ impl Ide {
     }
 
     fn server_stopped(&mut self, name: String, now: Instant) {
+        self.close_completion();
+        self.close_signature();
         let Some(mut run) = self.lsp.runs.remove(&name) else {
             return;
         };

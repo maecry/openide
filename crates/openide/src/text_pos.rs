@@ -77,14 +77,28 @@ impl<'a> Lines<'a> {
 
     /// `offset` of each of these. However long the lines are, it goes through the text only once.
     pub fn offsets(&self, spots: &[Spot], unit: Unit) -> Vec<usize> {
+        self.find(spots, unit).0
+    }
+
+    /// The same for places from outside. `None` if one is not in the text exactly, where `offset`
+    /// goes to the nearest.
+    pub fn exact(&self, spots: &[Spot], unit: Unit) -> Option<Vec<usize>> {
+        let (bytes, exact) = self.find(spots, unit);
+        exact.then_some(bytes)
+    }
+
+    /// The offsets, and whether all the places are there.
+    fn find(&self, spots: &[Spot], unit: Unit) -> (Vec<usize>, bool) {
         let mut order: Vec<_> = (0..spots.len()).collect();
         order.sort_by_key(|&i| spots[i]);
         let mut out = vec![self.text.len(); spots.len()];
         // Where the one before was: its place, and the byte of that.
         let (mut before, mut byte) = (Spot { line: 0, col: 0 }, 0);
+        let mut exact = true;
         for i in order {
             let at = spots[i];
             let Some(&start) = self.starts.get(at.line) else {
+                exact = false;
                 break;
             };
             if at.line != before.line {
@@ -103,9 +117,10 @@ impl<'a> Lines<'a> {
                 before.col += unit.len(c);
                 byte += c.len_utf8();
             }
+            exact &= before == at;
             out[i] = byte;
         }
-        out
+        (out, exact)
     }
 
     /// The reverse of `offset`, with the same rounding.
@@ -127,12 +142,12 @@ pub fn apply(text: &str, changes: &[Change], unit: Unit) -> Result<String, &'sta
     let first = text.find('\n');
     let crlf = first.is_some_and(|i| text[..i].ends_with('\r'));
     let eol = if crlf { "\r\n" } else { "\n" };
+    let spots: Vec<_> = changes.iter().flat_map(|c| [c.start, c.end]).collect();
+    let bytes = lines.offsets(&spots, unit);
     let mut found: Vec<_> = changes
         .iter()
-        .map(|c| {
-            let start = lines.offset(c.start, unit);
-            (start, lines.offset(c.end, unit), &c.new)
-        })
+        .zip(bytes.as_chunks::<2>().0)
+        .map(|(c, &[start, end])| (start, end, &c.new))
         .collect();
     // Stable: insertions at one place keep their order, and come before a replacement there.
     found.sort_by_key(|&(start, end, _)| (start, end));
@@ -181,6 +196,13 @@ mod tests {
         for unit in [Unit::Utf16, Unit::Bytes] {
             let each: Vec<_> = spots.iter().map(|&s| lines.offset(s, unit)).collect();
             assert_eq!(lines.offsets(&spots, unit), each);
+            for &s in &spots {
+                let byte = lines.offset(s, unit);
+                let there = (lines.spot(byte, unit) == s).then(|| vec![byte]);
+                assert_eq!(lines.exact(&[s], unit), there, "{s:?}");
+            }
+            assert_eq!(lines.exact(&spots, unit), None);
+            assert_eq!(lines.exact(&[at(1, 0), at(0, 0)], unit), Some(vec![8, 0]));
         }
         assert_eq!(lines.spot(5, Unit::Utf16), at(0, 3));
         assert_eq!(lines.spot(5, Unit::Bytes), at(0, 5));

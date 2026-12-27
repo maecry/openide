@@ -13,7 +13,7 @@ use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{HoverCard, Kit, Placement, PopupItem, PopupList};
 use serde_json::{Value, json};
 
-use super::client::Ask;
+use super::client::{Ask, Client};
 use super::transport::fit;
 use super::uri::uri_of;
 use crate::app::{EDITOR, Ide};
@@ -179,14 +179,9 @@ pub fn accept(
 ) -> Option<(String, usize)> {
     c.typed(text, caret)?;
     let lines = Lines::new(text);
-    // A place that is there. `offset` alone goes to the nearest.
-    let place = |at: Position| {
-        let spot = Spot {
-            line: at.line as usize,
-            col: at.character as usize,
-        };
-        let byte = lines.offset(spot, Unit::Utf16);
-        (lines.spot(byte, Unit::Utf16) == spot).then_some((spot, byte))
+    let spot = |at: Position| Spot {
+        line: at.line as usize,
+        col: at.character as usize,
     };
     let caret_spot = lines.spot(caret, Unit::Utf16);
     let edit = item.text_edit.as_ref().map(|edit| match edit {
@@ -196,7 +191,7 @@ pub fn accept(
     let (start, new) = match edit {
         None => {
             let new = item.insert_text.as_ref().unwrap_or(&item.label);
-            ((lines.spot(c.start, Unit::Utf16), c.start), new)
+            (lines.spot(c.start, Unit::Utf16), new)
         }
         Some((range, new)) => {
             // In the line as it was then, around the caret of then.
@@ -208,31 +203,35 @@ pub fn accept(
             {
                 return None;
             }
-            (place(range.start).filter(|(_, byte)| *byte <= caret)?, new)
+            (spot(range.start), new)
         }
     };
     let clean = |new: &str| {
         let new = new.replace("\r\n", "\n").replace('\r', "\n");
         new.replace('\0', "")
     };
-    let mut changes = Vec::new();
-    for e in item.additional_text_edits.iter().flatten() {
-        let ((from, first), (to, last)) = (place(e.range.start)?, place(e.range.end)?);
-        if first > last || last > start.1.min(c.start) {
-            return None;
-        }
-        changes.push(Change {
-            start: from,
-            end: to,
+    let more = item.additional_text_edits.iter().flatten();
+    let mut changes: Vec<_> = more
+        .map(|e| Change {
+            start: spot(e.range.start),
+            end: spot(e.range.end),
             new: clean(&e.new_text),
-        });
+        })
+        .collect();
+    let spots = changes.iter().flat_map(|c| [c.start, c.end]);
+    let spots: Vec<_> = spots.chain([start]).collect();
+    let bytes = lines.exact(&spots, Unit::Utf16)?;
+    let (first, more) = bytes.split_last()?;
+    let fits = |[from, to]: &[usize; 2]| from <= to && *to <= c.start.min(*first);
+    if *first > caret || !more.as_chunks::<2>().0.iter().all(fits) {
+        return None;
     }
     let mut new = clean(new);
     if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
         new = without_marks(&new);
     }
     changes.push(Change {
-        start: start.0,
+        start,
         end: caret_spot,
         new,
     });
@@ -437,12 +436,26 @@ impl Ide {
         let Some(doc) = self.typed_in() else {
             return;
         };
-        let (path, sent, at) = (doc.path.clone(), doc.text.text.clone(), doc.text.focus);
+        let (path, at) = (doc.path.clone(), doc.text.focus);
+        let able = |c: &Client| match kind {
+            Kind::Completion => c.caps.completion_provider.is_some(),
+            Kind::Signature => c.caps.signature_help_provider.is_some(),
+        };
+        // Before the text is copied and sent. A document that is not open there yet has no server.
+        if self.server_for(&path).is_some_and(|c| !able(c)) {
+            return;
+        }
+        let Some(sent) = self.active_doc().map(|d| d.text.text.clone()) else {
+            return;
+        };
         let now = Instant::now();
         let retrigger = self.lsp.signature.is_some();
         let Some(client) = self.server_to_ask(&path, &sent, now) else {
             return;
         };
+        if !able(client) {
+            return;
+        }
         let spot = Lines::new(&sent).spot(at, Unit::Utf16);
         let mut context = match why {
             Why::Invoked => json!({"triggerKind": 1}),
@@ -450,30 +463,32 @@ impl Ide {
             Why::Again => json!({"triggerKind": 3}),
         };
         let uri = uri_of(&path);
-        let (able, method, ask) = match kind {
+        let (method, ask) = match kind {
             Kind::Completion => (
-                client.caps.completion_provider.is_some(),
                 "textDocument/completion",
                 Ask::Completion { path, sent, at },
             ),
             Kind::Signature => {
                 context["isRetrigger"] = json!(retrigger);
                 (
-                    client.caps.signature_help_provider.is_some(),
                     "textDocument/signatureHelp",
                     Ask::Signature { path, sent, at },
                 )
             }
         };
-        if able {
-            client.cancel(|ask| kind.is(ask));
-            let params = json!({
-                "textDocument": {"uri": uri},
-                "position": {"line": spot.line, "character": spot.col},
-                "context": context,
-            });
-            client.request(method, params, ask, LIMIT, now);
-        }
+        client.cancel(|ask| kind.is(ask));
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": spot.line, "character": spot.col},
+            "context": context,
+        });
+        client.request(method, params, ask, LIMIT, now);
+    }
+
+    /// A hint shows, or is on its way: the call may end before the answer comes.
+    fn has_hint(&self) -> bool {
+        let mut all = self.lsp.clients.iter();
+        self.lsp.signature.is_some() || all.any(|c| c.is_waiting(|ask| Kind::Signature.is(ask)))
     }
 
     /// Asks for completions at the caret.
@@ -494,7 +509,7 @@ impl Ide {
                 if self.lsp.completion.as_ref().is_some_and(|c| c.incomplete) {
                     self.ask(Kind::Completion, Why::Again);
                 }
-                if self.lsp.signature.is_some() {
+                if self.has_hint() {
                     self.ask(Kind::Signature, Why::Again);
                 }
             }
@@ -536,7 +551,7 @@ impl Ide {
             _ => {}
         }
 
-        let shows = self.lsp.signature.is_some();
+        let shows = self.has_hint();
         if hint || shows && hint_again {
             self.ask(Kind::Signature, Why::Character(c));
         } else if shows && !is_word(c) {
@@ -563,7 +578,12 @@ impl Ide {
                     incomplete,
                     query: None,
                 });
+                // Letters typed since: the names for them may be among those left out.
+                let more = incomplete && self.is_past(at);
                 self.filter_completion();
+                if more {
+                    self.ask(Kind::Completion, Why::Again);
+                }
             }
             Ask::Signature { path, sent, at } => {
                 let line = self.typed_in().and_then(|doc| {
@@ -584,6 +604,16 @@ impl Ide {
         }
     }
 
+    /// Whether the caret is in the word of the list, but no longer at this byte.
+    fn is_past(&self, at: usize) -> bool {
+        let list = self.lsp.completion.as_ref();
+        let both = list.zip(self.typed_in()).filter(|(c, d)| c.path == d.path);
+        both.is_some_and(|(c, d)| {
+            let word = c.typed(&d.text.text, d.text.focus);
+            d.text.focus != at && word.is_some_and(|w| !w.is_empty() || self.opens_list(c))
+        })
+    }
+
     /// Makes the list go with what is typed now, or closes it. Whether it changed.
     fn filter_completion(&mut self) -> bool {
         let Some(mut c) = self.lsp.completion.take() else {
@@ -596,8 +626,9 @@ impl Ide {
             self.lsp.completion = Some(c);
             return false;
         }
-        // One that is erased is left.
-        let left = query == Some("") && old.is_some();
+        // One that is erased is left, but after a trigger character the list is there without one.
+        let erased = query == Some("") && old.is_some();
+        let left = erased && !self.opens_list(&c);
         if let Some(query) = query.filter(|_| !left).map(str::to_owned) {
             c.filter(query);
             if !c.shown.is_empty() {
@@ -607,6 +638,16 @@ impl Ide {
         }
         self.close_completion();
         true
+    }
+
+    /// Whether the character before the word is one that opens a list.
+    fn opens_list(&self, c: &Completion) -> bool {
+        let mut all = self.lsp.clients.iter();
+        let caps = all.find(|s| s.docs.contains_key(&c.path)).map(|s| &s.caps);
+        let caps = caps.and_then(|caps| caps.completion_provider.as_ref());
+        let before = c.before.chars().next_back();
+        caps.zip(before)
+            .is_some_and(|(o, c)| is_trigger(&o.trigger_characters, c))
     }
 
     /// For `app::timers`: closes the list and the hint once the caret or the keyboard has left them,
@@ -747,6 +788,8 @@ pub fn view(s: &Ide, cx: &Cx<Ide>, k: &Kit, layer: &mut Vec<El>) {
             .role("note")
             .anchor_rect(caret)
             .placement(Placement::TopStart)
+            // Not the body alone: above the first line there is no room in it.
+            .boundary(s.editor_key("editor/pane"))
             .max_width(560.0)
             .open(true)
             .child(col().gap(6.0).padding(4.0).child(label).children(doc))
@@ -940,6 +983,19 @@ mod tests {
     }
 
     #[test]
+    fn many_changes_on_a_long_line_are_quick() {
+        let text = format!("{}.le", "é".repeat(200_000));
+        let more: Vec<_> = (0..100)
+            .map(|i| edit(range(0, 1999 * i, 1999 * i), "x"))
+            .collect();
+        let item = item(json!({"label": "len", "additionalTextEdits": more}));
+        let start = Instant::now();
+        let (new, _) = accept(&text, text.len(), &list(&text), &item).unwrap();
+        assert_eq!(new.len(), text.len() + 101);
+        assert!(start.elapsed().as_millis() < 400);
+    }
+
+    #[test]
     fn snippet_marks_are_removed() {
         for (snippet, plain) in [
             ("foo(${1:x})$0", "foo(x)"),
@@ -1081,12 +1137,20 @@ mod tests {
         assert_eq!(shown(&f.ide), ["len", "push"]);
         type_in(&mut f.ide, "p");
         assert_eq!(shown(&f.ide), ["push"]);
-        // One that is not a letter closes it, and the word erased as well.
+        // The word erased, it is the whole list again. Another one than after the dot closes.
+        erase(&mut f.ide);
+        assert_eq!(shown(&f.ide), ["len", "push"]);
         erase(&mut f.ide);
         assert!(f.ide.lsp.completion.is_none());
-        f.ide.suggest();
+        type_in(&mut f.ide, " l");
+        settle(&mut f.ide, &log);
+        assert_eq!(shown(&f.ide), ["len"]);
+        erase(&mut f.ide);
+        assert!(f.ide.lsp.completion.is_none());
+        type_in(&mut f.ide, ".");
         settle(&mut f.ide, &log);
         assert_eq!(shown(&f.ide).len(), 2);
+        // One that is not a letter closes it.
         type_in(&mut f.ide, ";");
         assert!(f.ide.lsp.completion.is_none());
         assert_eq!(count(&settle(&mut f.ide, &log), COMPLETION), 0);
@@ -1187,6 +1251,83 @@ mod tests {
         erase(&mut f.ide);
         assert_eq!(count(&settle(&mut f.ide, &log), COMPLETION), 1);
         assert_eq!(shown(&f.ide), ["len"]);
+    }
+
+    /// All of the word is typed before the first answer comes.
+    #[test]
+    fn letters_before_an_incomplete_answer_are_asked_about() {
+        let list = json!({"isIncomplete": true, "items": two()});
+        // Of the first answer something goes with the word, or nothing.
+        for (word, left) in [("le", &["len"][..]), ("lx", &[])] {
+            let (mut f, log) = open_with("v ", json!({"replies": {COMPLETION: list}}));
+            type_in(&mut f.ide, word);
+            poll_until(&mut f.ide, |s| s.lsp.clients[0].next_limit().is_none());
+            let all = settle(&mut f.ide, &log);
+            let asked: Vec<_> = all.iter().filter(|(m, _)| m == COMPLETION).collect();
+            assert_eq!(asked.len(), 2, "{word}");
+            assert_eq!(asked[1].1["position"]["character"], 4);
+            assert_eq!(asked[1].1["context"], json!({"triggerKind": 3}));
+            assert_eq!(shown(&f.ide), left);
+            let c = f.ide.lsp.completion.as_ref();
+            assert!(c.is_none_or(|c| c.asked == 4), "the second answer");
+        }
+    }
+
+    /// No list shows as the letter is erased, and the answer is about it.
+    #[test]
+    fn a_letter_erased_before_an_incomplete_answer_is_asked_about() {
+        let list = json!({"isIncomplete": true, "items": two()});
+        let (mut f, log) = open_with("v", json!({"replies": {COMPLETION: list}}));
+        type_in(&mut f.ide, ".");
+        settle(&mut f.ide, &log);
+        type_in(&mut f.ide, "x");
+        assert!(f.ide.lsp.completion.is_none());
+        erase(&mut f.ide);
+        let all = settle(&mut f.ide, &log);
+        assert_eq!(count(&all, COMPLETION), 1);
+        assert_eq!(count(&settle(&mut f.ide, &log), COMPLETION), 1);
+        assert_eq!(f.ide.lsp.completion.as_ref().unwrap().asked, 2);
+    }
+
+    #[test]
+    fn a_call_that_ends_before_the_answer_shows_no_hint() {
+        let end: [fn(&mut Ide); 2] = [|s| type_in(s, ")"), erase];
+        for end in end {
+            let (mut f, log) = open("max");
+            type_in(&mut f.ide, "(");
+            end(&mut f.ide);
+            let all = settle(&mut f.ide, &log);
+            assert_eq!(count(&all, "$/cancelRequest"), 1);
+            let asked: Vec<_> = all.iter().filter(|(m, _)| m == SIGNATURE).collect();
+            assert_eq!(asked.len(), 2);
+            let at = f.ide.docs[0].text.focus;
+            assert_eq!(asked[1].1["position"]["character"], at);
+        }
+    }
+
+    #[test]
+    fn a_hint_goes_when_the_server_refuses_the_next() {
+        let (mut f, log) = open_with("max(", json!({"refuse": [SIGNATURE]}));
+        let (path, sent) = (f.ide.docs[0].path.clone(), "max(".to_owned());
+        let ask = Ask::Signature { path, sent, at: 4 };
+        f.ide.take_typing_answer(ask, hint(0));
+        assert!(f.ide.lsp.signature.is_some());
+        type_in(&mut f.ide, ",");
+        assert_eq!(count(&settle(&mut f.ide, &log), SIGNATURE), 1);
+        assert!(f.ide.lsp.signature.is_none());
+    }
+
+    #[test]
+    fn a_server_that_cannot_answer_costs_no_sync() {
+        let caps = json!({"textDocumentSync": 1});
+        let (mut f, log) = open_with("v", json!({"capabilities": caps}));
+        let path = f.ide.docs[0].path.clone();
+        told(&mut f.ide, &log);
+        type_in(&mut f.ide, " l(");
+        f.run(SUGGEST);
+        f.run(PARAMETERS);
+        assert_eq!(f.ide.lsp.clients[0].docs[&path].sent, "v");
+        assert_eq!(f.ide.lsp.clients[0].docs[&path].version, 1);
     }
 
     #[test]
@@ -1430,6 +1571,26 @@ mod tests {
         assert!(f.ide.lsp.completion.is_none() && f.ide.lsp.signature.is_none());
     }
 
+    /// It stays stopped after the last start that it is allowed, and nothing takes it out.
+    #[test]
+    fn a_server_that_gave_up_takes_its_list_along() {
+        let script = json!({
+            "replies": {COMPLETION: two(), SIGNATURE: hint(1)}, "exit_on": "x/end"
+        });
+        let (mut f, log) = open_with("max", script);
+        type_in(&mut f.ide, "( l");
+        settle(&mut f.ide, &log);
+        assert!(f.ide.lsp.completion.is_some() && f.ide.lsp.signature.is_some());
+        for run in f.ide.lsp.runs.values_mut() {
+            run.restarts = vec![Instant::now(); 3];
+        }
+        f.ide.lsp.clients[0].notify("x/end", Value::Null);
+        poll_until(&mut f.ide, |s| {
+            matches!(s.lsp.clients[0].state, State::Stopped(_))
+        });
+        assert!(f.ide.lsp.completion.is_none() && f.ide.lsp.signature.is_none());
+    }
+
     /// The window with the keyboard in the editor, and everything that runs there.
     fn in_window(text: &str) -> (Fixture, Runtime<Ide>, Log) {
         let (mut f, log) = open(text);
@@ -1580,6 +1741,22 @@ mod tests {
         press(&mut rt, Key::Escape, Mods::NONE);
         assert!(rt.state.lsp.signature.is_none());
         assert_eq!(place(&mut rt), Place::Editor);
+    }
+
+    /// Also in the first line, where there is little room above the caret.
+    #[test]
+    fn the_hint_stays_beside_the_agent_panel() {
+        let (_f, mut rt, _log) = in_window(&"m".repeat(48));
+        type_keys(&mut rt, "(");
+        wait(&mut rt);
+        let rect = |key: &str| {
+            let all = rt.elements();
+            let found = all.iter().find(|e| e.key.as_deref() == Some(key));
+            found.unwrap_or_else(|| panic!("no {key}")).rect
+        };
+        let (hint, pane) = (rect("lsp/signature-card"), rect("editor/pane"));
+        assert!(hint[0] + hint[2] <= pane[0] + pane[2]);
+        assert!(hint[1] + hint[3] <= rect("editor/body")[1] + 10.0);
     }
 
     #[test]

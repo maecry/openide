@@ -3,9 +3,9 @@
 //!
 //! The script, all of it optional; `$ROOT` in it stands for the `rootUri` of `initialize`:
 //! `{"capabilities": {..}, "replies": {"<method>": <result>}, "diagnostics": {"<path>": [..]},
-//! "send": [<message>, ..], "ignore": ["<method>"], "exit_on": "<method>", "log_env": true}`.
+//! "send": [<message>, ..], "ignore": ["<method>"], "refuse": ["<method>"], "exit_on": "<method>", "log_env": true}`.
 //! What is under `send` goes out after `initialized`.
-//! A request without a reply in it is answered with null. A path is from the root, or a whole URI.
+//! A request without a reply in it is answered with null, one under `refuse` with an error. A path is from the root, or a whole URI.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 
@@ -99,7 +99,11 @@ pub fn serve(
         }
         if !method.is_empty() && message.get("id").is_some() {
             let result = &script["replies"][method];
-            let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+            let mut reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+            let refused = script["refuse"].as_array();
+            if refused.is_some_and(|all| all.iter().any(|m| m == method)) {
+                reply = json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32803, "message": "no"}});
+            }
             write_message(&mut write, &reply)?;
         }
     }

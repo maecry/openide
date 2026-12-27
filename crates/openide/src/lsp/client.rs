@@ -148,6 +148,10 @@ impl Client {
         self.pending.values().map(|(_, until)| *until).min()
     }
 
+    pub fn is_waiting(&self, which: impl Fn(&Ask) -> bool) -> bool {
+        self.pending.values().any(|(ask, _)| which(ask))
+    }
+
     /// Tells the server, and drops the answers should they come all the same.
     pub fn cancel(&mut self, which: impl Fn(&Ask) -> bool) {
         // Without its limit a server that never gets ready would stay for good.

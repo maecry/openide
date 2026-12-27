@@ -377,9 +377,9 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread, so use `Ide::stop_servers`.
   A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
 - A request (`Ide::ask` in `typing.rs` is the pattern): `sync_docs(now, true)`, `server_for(&doc.path)`, and only if `client.docs[path].sent` is the editor's text, since a server without change sync still
-  gives a client. `cancel` the older one of its kind, and put path, `sent` and `at` into the `Ask`. The answer counts only against them: compare with the document as it is now, never just take it.
+  gives a client. Look at the capability before the text is copied and flushed. `cancel` the older one of its kind, and put path, `sent` and `at` into the `Ask`. The answer counts only against them: compare with the document as it is now, never just take it.
 - `typing::accept` is where a server's edit is refused: any place that is not exactly in the text, or a text around the word that changed, gives `None`. `Lines::offset` goes to the nearest place, so for an edit
-  check that `Lines::spot` gives the same back. Text to insert does not go through `fit`, which is for the screen.
+  use `Lines::exact`, once with all places. Text to insert does not go through `fit`, which is for the screen.
 - The list and the hint never take the keyboard: `typing::on_key` gets the keys in the editor's `on_key`, and `check_typing` (each `timers`) closes both. What may only follow the user's typing hangs on `Lsp::typing`, set there:
   the editor's `on_change` also runs for a paste and an undo.
 - Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages or 64 MB read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
