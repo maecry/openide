@@ -354,8 +354,9 @@ pub fn plan_write(ws: &Workspace, path: &str, content: &str) -> Result<Edit, Str
 // and a hard link to a file outside is written through; open once and check the handle if the
 // folder has to be safe from programs that run on this machine.
 pub fn apply(ws: &Workspace, edit: &Edit) -> Result<(), String> {
-    let shown = edit.path.display().to_string();
-    let full = writable(ws, &edit.path)?;
+    let inside = edit.path.strip_prefix(ws.root()).unwrap_or(&edit.path);
+    let shown = inside.display().to_string();
+    let full = writable(ws, inside)?;
     let unchanged = full == edit.path
         && if full.exists() {
             load_utf8(&full, &shown).is_ok_and(|now| now == edit.before)
@@ -760,7 +761,11 @@ mod tests {
         // Also if it became one while the user was asked.
         let edit = plan_write(&w, "cfg/new.json", "x").unwrap();
         w.keep_from_agent([w.root().join("cfg/new.json")]);
-        assert!(apply(&w, &edit).unwrap_err().contains("own settings"));
+        let refused = apply(&w, &edit).unwrap_err();
+        assert!(refused.contains("own settings"));
+        // The model need not know where the folder is, which may be in the user's home.
+        let root = w.root().display().to_string();
+        assert!(refused.contains("new.json") && !refused.contains(&root));
         // Reading is not refused, nor is what lies beside them.
         assert_eq!(read_file(&w, "cfg/config.json").unwrap(), "needle");
         apply(&w, &plan_write(&w, "cfg/other.json", "y").unwrap()).unwrap();

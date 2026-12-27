@@ -38,6 +38,9 @@ impl Workspace {
     }
 
     /// Whether `full`, from `confine`, is one of those files or would be below it.
+    // shortcut: goes by the path, so a hard link to one, or the same file through a network share of
+    // this computer, is not seen; compare volume and file index once std has them
+    // (`windows_by_handle`).
     pub(crate) fn is_kept(&self, full: &Path) -> bool {
         // Looked up each time: a link or a folder on the way may be new.
         let full = folded(full);
