@@ -77,10 +77,12 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Git refuses to switch if that would lose changes on the disk, and OpenIDE shows what it says. It also refuses if an ignored file would be replaced, which `git switch` in a terminal does not.
 - Open files follow the new branch. One that the branch does not have stays open with its text. A file with unsaved edits keeps them in its tab; saving it asks first if the switch changed the file, and auto save leaves it alone.
 - Switching runs the repository's `post-checkout` hook, without the variables that hold the keys of your providers, and its filters. Checked-out submodules stay as they are.
-- A switch may take 60 seconds, and the window cannot be closed meanwhile. What an agent writes during a switch and for 3 seconds after it does not show in follow mode.
+- A switch may take 60 seconds, and the window cannot be closed meanwhile. One that had to be stopped can leave files of both branches, so look at Source Control before you commit. What an agent writes during a switch and for 3 seconds after it does not show in follow mode.
+- If the open folder is only a part of the repository, a switch changes files in all of it, also outside the folder. If a link to another folder (a junction) stands in the place of a folder that Git tracks, Git writes through it, but only over text that equals the commit.
+- If commits made without a branch are on no branch after a switch, OpenIDE names the last one: `git branch <name> <that id>` in the terminal keeps them.
 - Branches named `-` or `@` cannot be picked, and branches of a server show only once there is one here.
 
-**Changed lines:** bars beside the line numbers show where the text in the editor, saved or not, differs from the last commit: added, changed, and lines missing just above. They go while you type and come back a moment after. Where follow mode marks what an agent changed, its marks show instead.
+**Changed lines:** bars beside the line numbers show where the text in the editor, saved or not, differs from the last commit: added, changed, and lines missing just above. They follow a moment after you type; when the number of lines changes they go until then. Where follow mode marks what an agent changed, its marks show instead.
 
 - There are none in a new file, a file outside the folder or without a name, one over 512 kB, and one that is not text in the last commit. Differences in line endings alone do not count.
 - For a file that Git converts, such as one in Git LFS or with `working-tree-encoding`, they can show differences that Git does not see.

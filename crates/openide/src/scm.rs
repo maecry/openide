@@ -26,7 +26,7 @@ use crate::bulk::{count, list, stamp_in};
 use crate::doc::{Doc, normalise};
 use crate::explorer::{self, deletable, entry};
 use crate::follow::{self, Kind};
-use crate::git::{self, Entry, GitError, Repo, State, Status, leads_out};
+use crate::git::{self, Entry, GitError, Repo, State, Status, Switched, leads_out};
 use crate::save::same_file;
 use crate::search::Stamp;
 use crate::watch::Changes;
@@ -92,6 +92,8 @@ struct Rest {
     left: Left,
     /// Git knows none of these. They go to the recycle bin.
     new: Vec<String>,
+    /// What else there is to say.
+    note: Option<String>,
 }
 
 /// Files and why each was passed over.
@@ -106,8 +108,9 @@ const PAUSE: Duration = Duration::from_millis(300);
 /// What the bars beside the lines are made of.
 #[derive(Default)]
 struct Bars {
-    /// The document and its text that were compared last. `marks` are about exactly these.
-    // shortcut: the bars go while the user types, until the next answer; shift them with the edits
+    /// The document and its text that were sent last. `marks` are about that text, or until its
+    /// answer comes about one before it with as many lines.
+    // shortcut: they go when the number of lines changes, until the answer; shift them with the edits
     // if missed.
     path: PathBuf,
     text: String,
@@ -392,10 +395,28 @@ fn change(repo: &Repo, job: &Job) -> Result<Rest, GitError> {
             })?;
         }
         Job::Commit(message) => git::commit(repo, message)?,
-        Job::Switch(name) => git::switch(repo, name)?,
+        Job::Switch(name) => rest.note = switched(name, git::switch(repo, name)?),
         Job::Head | Job::Status | Job::Diff { .. } | Job::Branches | Job::Lines { .. } => {}
     }
     Ok(rest)
+}
+
+/// `None` if nothing but the switch happened, which can be seen.
+fn switched(name: &str, got: Switched) -> Option<String> {
+    let done = match got.hook_failed {
+        true => SWITCHED.to_owned(),
+        false => format!("Switched to {}.", visible(name)),
+    };
+    match got.left {
+        Some(id) => Some(format!(
+            "{done} The commits up to {id} are on no branch now."
+        )),
+        None => got.hook_failed.then_some(done),
+    }
+}
+
+fn lines(text: &str) -> usize {
+    text.matches('\n').count()
 }
 
 /// Where `text` differs from the file in the last commit. `None` if that has no such text.
@@ -474,6 +495,8 @@ fn said(e: GitError) -> String {
 
 const SWITCHED: &str =
     "Switched, but the hook that ran after it (post-checkout) failed or took too long.";
+const MIXED: &str = "Some files may already be those of the other branch: \
+    look at Source Control before you commit.";
 const TOO_LARGE: &str = "The file is larger than 512 kB, so its changes are not shown.";
 const BINARY: &str = "This is a binary file, so its changes are not shown.";
 
@@ -735,10 +758,7 @@ impl Ide {
         let mut rest = match got {
             Ok(rest) => rest,
             Err(GitError::HookStopped) => {
-                self.notice = Some(match &job {
-                    Job::Switch(_) => SWITCHED.to_owned(),
-                    _ => said(GitError::HookStopped),
-                });
+                self.notice = Some(said(GitError::HookStopped));
                 Rest::default()
             }
             Err(GitError::Timeout) => {
@@ -746,6 +766,7 @@ impl Ide {
                 self.notice = Some(format!(
                     "Could not {what}: Git took too long and was stopped. {lock}"
                 ));
+                self.also_say(matches!(job, Job::Switch(_)).then(|| MIXED.to_owned()));
                 return;
             }
             Err(e) => {
@@ -767,6 +788,7 @@ impl Ide {
             self.scm.message = TextEdit::default();
         }
         self.also_say(left_alone(&rest.left));
+        self.also_say(rest.note);
     }
 
     /// Adds to the notice, which may tell what was left out as the job was sent.
@@ -956,7 +978,9 @@ impl Ide {
         let (path, text) = (doc.path.clone(), text.clone());
         let bars = &mut self.scm.bars;
         if !same {
-            bars.marks.clear();
+            if !same_doc || lines(&bars.text) != lines(&text) {
+                bars.marks.clear();
+            }
             (bars.path, bars.text) = (path.clone(), text.clone());
         }
         (bars.stale, bars.waits) = (false, true);
@@ -964,15 +988,19 @@ impl Ide {
         None
     }
 
-    /// What an agent changed, else what differs from the last commit. None if the answer is about
-    /// another text than the one there is.
+    /// What an agent changed, else what differs from the last commit. Those stay until
+    /// the next answer while the user types within a line, and go if the number of lines changed.
     fn marks_of(&self, doc: &Doc) -> &[Mark] {
         let agents = follow::marks_of(self, doc);
         if !agents.is_empty() {
             return agents;
         }
         let bars = &self.scm.bars;
-        let fits = bars.path == doc.path && bars.text == doc.text.text;
+        let text = &doc.text.text;
+        // A larger text gets no other answer.
+        let fits = bars.path == doc.path
+            && text.len() <= git::BLOB.bytes
+            && lines(&bars.text) == lines(text);
         match fits && self.scm.head.is_some() {
             true => &bars.marks,
             false => &[],
@@ -2537,6 +2565,63 @@ mod tests {
     }
 
     #[test]
+    fn bars_stay_while_no_line_moves() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "one\nTWO\n");
+        f.open_a();
+        let two = [(1..2, Kind::Changed)];
+        assert_eq!(f.marks(), two);
+        f.text(|t| t.insert("x"));
+        assert_eq!(f.ide.marks_of(&f.ide.docs[0]), two);
+        // Also while git is asked, which may take as long as a commit.
+        f.ide.tick(Instant::now() + PAUSE);
+        assert!(f.ide.scm.bars.waits);
+        assert_eq!(f.ide.marks_of(&f.ide.docs[0]), two);
+        let both = [(0..2, Kind::Changed)];
+        assert_eq!(f.marks(), both);
+        f.text(|t| t.insert("\n"));
+        assert_eq!(f.ide.marks_of(&f.ide.docs[0]), []);
+        f.ide.tick(Instant::now() + PAUSE);
+        assert!(f.ide.scm.bars.waits);
+        assert_eq!(f.ide.marks_of(&f.ide.docs[0]), []);
+        assert_eq!(f.marks(), [(0..1, Kind::Added), (2..3, Kind::Changed)]);
+        // One that got too large is not compared any more.
+        f.text(|t| t.insert(&"x".repeat(600_000)));
+        assert_eq!(f.marks(), []);
+    }
+
+    #[test]
+    fn commits_that_a_switch_leaves_behind_are_told() {
+        let Some(mut f) = fixture() else { return };
+        poll_until(&mut f.ide, |s| s.scm.head.is_some());
+        git(&f.repo, &["checkout", "--detach"]);
+        f.switch("main");
+        assert_eq!(f.ide.notice, None);
+        // By a tag they can still be found. One of something else is no reason to fail.
+        git(&f.repo, &["tag", "blob", "HEAD:a.txt"]);
+        for (hook, tag) in [("", true), ("", false), ("exit 1", false)] {
+            testing::hook(f.dir.path(), "post-checkout", "");
+            git(&f.repo, &["checkout", "--detach"]);
+            f.write("a.txt", format!("{hook}{tag}\n"));
+            git(&f.repo, &["commit", "-am", "two"]);
+            let short = git(&f.repo, &["rev-parse", "--short", "HEAD"]);
+            if tag {
+                git(&f.repo, &["tag", "kept"]);
+            }
+            testing::hook(f.dir.path(), "post-checkout", hook);
+            f.switch("main");
+            let start = if hook.is_empty() {
+                "Switched to main."
+            } else {
+                SWITCHED
+            };
+            let short = short.trim_end();
+            let said = format!("{start} The commits up to {short} are on no branch now.");
+            assert_eq!(f.ide.notice.take(), (!tag).then_some(said));
+        }
+    }
+
+    #[test]
     fn an_old_answer_is_dropped() {
         let Some(mut f) = fixture() else { return };
         f.open_a();
@@ -2711,6 +2796,10 @@ mod tests {
         let said = f.ide.notice.take().unwrap();
         assert!(said.starts_with("Could not switch: Git took too long"));
         assert!(said.contains("index.lock"));
+        assert!(said.contains(MIXED), "{said}");
+        let job = Job::Stage(vec!["a.txt".into()]);
+        f.ide.changed(job, Err(GitError::Timeout));
+        assert!(!f.ide.notice.take().unwrap().contains(MIXED));
     }
 
     #[test]
@@ -2725,13 +2814,13 @@ mod tests {
         f.switch("other");
         assert_eq!(f.ide.docs[0].text.text, "one\nother\n");
         // The news of it comes only now, and the next file is an agent's again after a while.
-        for _ in 0..100 {
-            poll(&mut f.ide);
-            f.ide.follow_step(Instant::now(), false);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let root = f.ide.folder.clone().unwrap();
+        let new = root.join("c.txt");
+        testing::until(&mut f.ide, false, |s| s.follow.knows(&new));
         assert!(f.ide.follow.session().is_empty());
-        std::thread::sleep(Duration::from_millis(1500));
+        testing::until(&mut f.ide, false, |s| {
+            s.follow.owned_until(&root) < Some(Instant::now())
+        });
         testing::sync(&mut f.ide, false);
         assert!(f.ide.follow.session().is_empty());
     }

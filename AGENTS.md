@@ -296,7 +296,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `Ide::menu` is for the view of `Ide::side`: read it through `menu_of`, and clear it when what it is on leaves, or no key works any more.
 - What discarding must find unchanged is looked at in the closure that `git::discard` takes: git's own checks before it can take seconds.
 - `%(refname:short)` and `--short` say `heads/x` if there is a tag `x`: branch names are cut from `refs/heads/`. `git switch` takes a name after `--end-of-options`,
-  also `-f`, but reads `-` and `@` as others. It fails if only its `post-checkout` hook did: `git::switch` then gives `HookStopped`, as the branch is another one.
+  also `-f`, but reads `-` and `@` as others. It fails if only its `post-checkout` hook did: `Switched::hook_failed`.
 - The bars beside lines (`Ide::compare_lines`, from `tick`) may run before the view was opened, so only `git::blob` may read for them: `git diff` and `cat-file --textconv`
   run programs. They are asked for by comparing with what was sent last, and again after every `Done::Head`. One `Job::Lines` at a time (`Bars::waits`).
 - `Scm::head` is the branch or a short commit: do not take it for a branch where that matters.

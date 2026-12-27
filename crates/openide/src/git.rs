@@ -136,8 +136,7 @@ pub enum GitError {
     NotText,
     /// What git said, fit to be shown.
     Failed(String),
-    /// The commit or the switch is made, but a hook that ran after it had to be stopped, or for a
-    /// switch failed.
+    /// The commit is made, but a hook that ran after it had to be stopped.
     HookStopped,
 }
 
@@ -156,7 +155,9 @@ pub struct Repo {
 
 fn failed(said: &str) -> GitError {
     let said = visible(said.trim());
-    GitError::Failed(said[..said.floor_char_boundary(MAX_ERROR)].to_owned())
+    let to = said.floor_char_boundary(MAX_ERROR);
+    let cut = if to < said.len() { "\u{2026}" } else { "" };
+    GitError::Failed(format!("{}{cut}", &said[..to]))
 }
 
 /// The end of what hooks said.
@@ -1000,12 +1001,21 @@ fn commit_within(repo: &Repo, message: &str, look: Duration, limit: Limit) -> Re
     }
 }
 
+/// What there is to say of a switch that is made.
+#[derive(Debug, PartialEq)]
+pub struct Switched {
+    /// The hook that ran after it failed or had to be stopped.
+    pub hook_failed: bool,
+    /// The short id of the commit that was checked out, if it is on no branch now.
+    pub left: Option<String>,
+}
+
 /// Checks out a branch that `branches` named. Git refuses if that would lose changes on the disk.
-pub fn switch(repo: &Repo, name: &str) -> Result<(), GitError> {
+pub fn switch(repo: &Repo, name: &str) -> Result<Switched, GitError> {
     switch_within(repo, name, SWITCH)
 }
 
-fn switch_within(repo: &Repo, name: &str, limit: Limit) -> Result<(), GitError> {
+fn switch_within(repo: &Repo, name: &str, limit: Limit) -> Result<Switched, GitError> {
     in_folder(repo)?;
     // For the branch before this one, and for HEAD.
     if ["-", "@"].contains(&name) {
@@ -1024,13 +1034,40 @@ fn switch_within(repo: &Repo, name: &str, limit: Limit) -> Result<(), GitError> 
         "--end-of-options",
         name,
     ];
-    let done = run(repo, &args, b"", limit).map(drop);
+    let before = checked_out(repo)?;
+    let commit = match before {
+        Some(_) => None,
+        None => object(repo, "HEAD", BLOB)?,
+    };
+    let done = run(repo, &args, b"", limit);
     // The hook comes last, and git fails if it does.
-    let branch = format!("{HEADS}{name}");
-    if done.is_err() && checked_out(repo) == Ok(Some(branch)) {
-        return Err(GitError::HookStopped);
+    let branch = Some(format!("{HEADS}{name}"));
+    let hook_failed = done.is_err() && before != branch && checked_out(repo) == Ok(branch);
+    if !hook_failed {
+        done?;
     }
-    done
+    Ok(Switched {
+        hook_failed,
+        left: commit.and_then(|id| on_no_branch(repo, id.trim_end())),
+    })
+}
+
+/// The short id of this commit if no branch or tag leads to it. `None` also if git does not say.
+fn on_no_branch(repo: &Repo, id: &str) -> Option<String> {
+    let args = [
+        "for-each-ref",
+        "--count=1",
+        "--contains",
+        id,
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ];
+    if !run(repo, &args, b"", BLOB).ok()?.is_empty() {
+        return None;
+    }
+    let short = run(repo, &["rev-parse", "--short", id], b"", BLOB).and_then(text);
+    Some(short.map_or(id.to_owned(), |s| s.trim_end().to_owned()))
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, GitError> {
@@ -1572,7 +1609,7 @@ mod tests {
             refuses("unstage", &|| unstage(&repo, &paths), n * 5 + 2);
             refuses("discard", &|| discard(&repo, || paths.to_vec()), n * 5 + 3);
             refuses("commit", &|| commit(&repo, "x"), n * 5 + 4);
-            refuses("switch", &|| switch(&repo, "main"), n * 5 + 4);
+            refuses("switch", &|| switch(&repo, "main").map(drop), n * 5 + 4);
         }
         write_index(dir.path(), 0o100644, "sub/b c:d.txt");
         assert_eq!(index_only_here(&repo), Ok(()));
@@ -1790,7 +1827,7 @@ mod tests {
 
         let say = "alias.e=!printf 'a\\033[31m'; printf '%0600d' 0 >&2; exit 3";
         let long = run(&repo, &["-c", say, "e"], b"", limit(1000));
-        assert_eq!(long, Err(GitError::Failed("0".repeat(500))));
+        assert_eq!(long, Err(GitError::Failed("0".repeat(500) + "\u{2026}")));
         let say = "alias.e=!printf 'a\\033[31mb' >&2; exit 3";
         let odd = run(&repo, &["-c", say, "e"], b"", limit(1000));
         assert_eq!(odd, Err(GitError::Failed("a\u{241b}[31mb".into())));
@@ -2088,6 +2125,32 @@ mod tests {
         assert_eq!(head(&repo).as_deref(), Some("main"));
     }
 
+    /// As after a switch that was stopped, when the user goes back to the branch before.
+    #[test]
+    fn a_switch_to_the_same_branch_can_fail_too() {
+        let Some((dir, repo)) = committed() else {
+            return;
+        };
+        fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+        let got = switch(&repo, "main");
+        let Err(GitError::Failed(why)) = got else {
+            panic!("{got:?}")
+        };
+        assert!(why.contains("index.lock"), "{why}");
+    }
+
+    #[test]
+    fn a_cut_error_says_so() {
+        let GitError::Failed(whole) = failed(&"x".repeat(MAX_ERROR)) else {
+            panic!()
+        };
+        assert_eq!(whole, "x".repeat(MAX_ERROR));
+        // The limit is in the middle of a character.
+        let long = "x".to_owned() + &"\u{fc}".repeat(MAX_ERROR);
+        let cut = format!("x{}\u{2026}", "\u{fc}".repeat(MAX_ERROR / 2 - 1));
+        assert_eq!(failed(&long), GitError::Failed(cut));
+    }
+
     #[test]
     fn a_switch_that_is_stopped_is_told_from_its_hook() {
         let Some((dir, repo)) = committed() else {
@@ -2102,8 +2165,8 @@ mod tests {
         };
         for (to, script) in [("main", "sleep 30"), ("other", "exit 1")] {
             testing::hook(dir.path(), "post-checkout", script);
-            let got = switch_within(&repo, to, limit());
-            assert_eq!(got, Err(GitError::HookStopped));
+            let got = switch_within(&repo, to, limit()).unwrap();
+            assert!(got.hook_failed && got.left.is_none());
             assert_eq!(head(&repo).as_deref(), Some(to));
         }
         fs::write(dir.path().join(".git/info/attributes"), "a.txt filter=x\n").unwrap();
@@ -2212,7 +2275,7 @@ mod tests {
         // First: what takes time must not come between the look at the files and git.
         assert_eq!(discard(&repo, || panic!("looked too early")), refused);
         assert_eq!(commit(&repo, "two"), refused);
-        assert_eq!(switch(&repo, "main"), refused);
+        assert_eq!(switch(&repo, "main").map(drop), refused);
         assert!(index() == before);
         for name in ["work", "other"] {
             assert_eq!(fs::read(file(name)).unwrap(), b"2");
