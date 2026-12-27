@@ -323,6 +323,33 @@ mod tests {
         }
     }
 
+    /// A file with two names is written in place, and another program's lock stops that after the old
+    /// text went.
+    #[cfg(windows)]
+    #[test]
+    fn a_text_whose_file_was_damaged_is_kept_and_asked_about() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let path = f.path("a.txt");
+        fs::hard_link(&path, f.path("b.txt")).unwrap();
+        f.open("a.txt");
+        let other = fs::File::open(&path).unwrap();
+        other.lock().unwrap();
+        f.run(SAVE);
+        drop(other);
+        let said = f.ide.notice.clone().unwrap();
+        assert!(said.contains("may be damaged now"), "{said}");
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        // As after any news of a change on the disk.
+        f.ide.reload_clean_docs();
+        assert_eq!(f.ide.docs[0].text.text, "text\n");
+        assert!(f.ide.docs[0].dirty());
+        f.run(SAVE);
+        assert!(f.asks());
+        f.answer("openide.save.overwrite");
+        assert_eq!(fs::read(&path).unwrap(), b"text\n");
+        assert!(!f.ide.docs[0].dirty());
+    }
+
     #[test]
     fn save_all_on_quit_tidies() {
         let mut f = tidying(b"a ");

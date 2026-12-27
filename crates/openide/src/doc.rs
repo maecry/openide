@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use rune::{Caret, TextEdit};
 
-use crate::bulk::{SYSTEM, stamp_in, write_doc};
+use crate::bulk::{SYSTEM, damage, stamp_in, write_doc};
 use crate::search::Stamp;
 
 /// Larger files are not opened for editing.
@@ -145,7 +145,8 @@ impl Doc {
         self.put(path, None, tidied)
     }
 
-    /// On an error nothing of the document changed. Makes the file's folder again if it is gone, so
+    /// On an error nothing of the document changed, but it counts as unsaved if its file was damaged:
+    /// else what is left of that would be read in its place, and the next save not ask. Makes the file's folder again if it is gone, so
     /// that unsaved text always has a place.
     fn put(
         &mut self,
@@ -163,7 +164,12 @@ impl Doc {
             denormalise(text, self.eol).as_bytes(),
             stamp,
             &mut self.kept,
-        )?;
+        )
+        .inspect_err(|e| {
+            if damage(e).is_some() && path == self.path {
+                self.saved.clear();
+            }
+        })?;
         let meta = fs::metadata(&path)?;
         if let Some((text, carets)) = tidied {
             self.text.replace_text_recorded(text);
