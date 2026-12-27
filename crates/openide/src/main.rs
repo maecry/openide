@@ -20,7 +20,6 @@ mod inline_edit;
 mod keymap;
 mod keys;
 mod lines;
-#[allow(dead_code)] // Task 17 uses it
 mod lsp;
 mod menu_bar;
 mod procs;

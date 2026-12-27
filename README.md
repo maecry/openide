@@ -75,7 +75,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
 - The panel with the terminals. Their list shows once there is more than one.
-- The status bar: the branch, then the line and column (a click asks for a line), indent, encoding, line endings and language, follow mode and the agent.
+- The status bar: the branch, then the line and column (a click asks for a line), indent, encoding, line endings, the state of the language server and language, follow mode and the agent.
 
 **Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
@@ -111,7 +111,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** language servers, extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers are for (they start, see "Language servers", but nothing they find is shown yet), extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -139,6 +139,35 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - There are none in a new file, a file outside the folder or without a name, one over 512 kB, and one that is not text in the last commit. Differences in line endings alone do not count.
 - For a file that Git converts, such as one in Git LFS or with `working-tree-encoding`, they can show differences that Git does not see.
 - They wait until a commit or a switch that is running has ended.
+
+**Language servers:** when you open a file of these kinds in the open folder and its server is installed, OpenIDE can start it. Nothing is downloaded: install the server yourself, so that it is on the `PATH`.
+
+| Files | Server |
+| --- | --- |
+| `.rs` | `rust-analyzer` |
+| `.ts` `.mts` `.cts` `.tsx` `.js` `.mjs` `.cjs` `.jsx` | `typescript-language-server` |
+| `.py` `.pyi` | `pyright-langserver` |
+| `.go` | `gopls` |
+| `.c` `.h` `.cc` `.cpp` `.cxx` `.hpp` `.hh` | `clangd` |
+
+- **OpenIDE asks once for each folder**, before the first server starts there, because a language server may run code from the folder, such as build scripts. The question names the server that is about to start, but **Start counts for the folder and so for all servers**: another one, for files of another kind, starts later without a question. A folder inside an allowed one is asked about by itself. Escape answers nothing, and the question comes again after the next start.
+- The answers are in `config.json` under `language_server_folders`: the path of each folder with `true` or `false`. Change or remove one there and save the file in OpenIDE. Without `true`, the servers of the open folder end at once; without an entry it is asked about again.
+- A server starts only for a file you go to yourself, never for one that an agent changed and follow mode shows, and not for untitled files and files outside the folder. A program that is in the open folder is never started as a server, even if the `PATH` leads there.
+- The status bar shows the server of the file in front, left of the language: its name, with `starting`, `stopped` or `not found`. One that stops is started again by itself, up to three times within three minutes. After that, or once you have installed a missing one, run Restart Language Server in the command palette. It does nothing in a folder you have not allowed.
+- To use another server or other arguments, add it to `config.json`. These entries come before the table, and an empty `command` switches the server for those extensions off:
+
+```json
+"language_servers": [
+  { "language": "rust", "command": "C:\\tools\\rust-analyzer.exe", "args": [], "extensions": ["rs"] },
+  { "language": "python", "command": "", "extensions": ["py", "pyi"] }
+]
+```
+
+- `command` is a name on the `PATH` or an absolute path. A server that runs already stays as it is until Restart Language Server or the next start. Nothing in the open folder, such as `.vscode/settings.json`, can name a server.
+- Servers run with your rights, but without the variables that hold the keys of your providers.
+- A server may miss changes made outside the editor until the file is opened or the server is restarted.
+- Closing the window ends the servers. One that does not listen holds the window up for about four seconds, five at most.
+- In a folder on a network drive no server starts.
 
 **Known limits:**
 

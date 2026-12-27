@@ -137,9 +137,9 @@ fn acts_unseen(id: &str) -> bool {
         )
 }
 
-/// Whether a command approves what an agent asks for. Only a click may.
+/// Whether a command lets an agent or the folder's language servers do something. Only a click may.
 fn approves(id: &str) -> bool {
-    id.starts_with("openide.agent.allow")
+    id.starts_with("openide.agent.allow") || id == "openide.lsp.allow"
 }
 
 pub struct Command {
@@ -622,7 +622,15 @@ impl Commands {
             s.bulk.asked = None;
             s.moving = None;
             s.scm.discarding.clear();
+            s.dismiss_servers();
         });
+        add("openide.lsp.allow", "", |s| s.answer_servers(true));
+        add("openide.lsp.deny", "", |s| s.answer_servers(false));
+        add(
+            "openide.lsp.restart",
+            "Restart Language Server",
+            Ide::restart_server,
+        );
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
         add("openide.save.overwrite", "", Ide::overwrite);
@@ -967,7 +975,12 @@ mod tests {
     #[test]
     fn no_key_and_no_list_approves_an_agent_action() {
         let commands = Commands::default_set();
-        for id in ["openide.agent.allow", "openide.agent.allowSession"] {
+        for id in [
+            "openide.agent.allow",
+            "openide.agent.allowSession",
+            "openide.lsp.allow",
+            "openide.lsp.deny",
+        ] {
             let command = commands.all().iter().find(|c| c.id == id).unwrap();
             assert_eq!(command.title, "", "{id}");
             assert_eq!(commands.keys_for(id), None);

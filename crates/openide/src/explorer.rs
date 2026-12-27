@@ -703,7 +703,9 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
             s.unfocus_docs();
             s.open_file(&path);
             if let (None, Some(i)) = (&s.notice, s.active) {
-                s.following.keep(&s.docs[i].path);
+                let path = s.docs[i].path.clone();
+                s.following.keep(&path);
+                s.want_server(&path);
             }
         } else {
             s.open_for_user(&path);

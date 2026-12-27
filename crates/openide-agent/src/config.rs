@@ -1,5 +1,6 @@
 //! The provider configuration file. API keys are never stored in it.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
@@ -125,6 +126,18 @@ impl EditorConfig {
     }
 }
 
+/// A language server of the user's own, or in place of one that the app knows.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// What the protocol calls the language, such as `rust`.
+    pub language: String,
+    /// A name on PATH or an absolute path. Empty: no server for these extensions.
+    pub command: String,
+    pub args: Vec<String>,
+    pub extensions: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
@@ -141,6 +154,11 @@ pub struct Config {
     /// It stays there until the user changes that setting.
     #[serde(skip)]
     pub editor_kept: Map<String, Value>,
+    /// These come before the ones that the app knows.
+    pub language_servers: Vec<ServerConfig>,
+    /// Whether language servers may run in a folder, by its real path. One that is not here was not
+    /// asked about.
+    pub language_server_folders: BTreeMap<String, bool>,
 }
 
 impl Config {
@@ -266,6 +284,13 @@ mod tests {
                 auto_save: AutoSave::OnFocusChange,
                 ..EditorConfig::default()
             },
+            language_servers: vec![ServerConfig {
+                language: "rust".into(),
+                command: "ra".into(),
+                args: vec!["-v".into()],
+                extensions: vec!["rs".into()],
+            }],
+            language_server_folders: [("a".into(), true), ("b".into(), false)].into(),
             ..Config::default()
         }
     }
@@ -346,6 +371,17 @@ mod tests {
         fs::write(&path, r#"{"dark":true}"#).unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.open_files.is_empty() && config.active_file.is_none());
+    }
+
+    #[test]
+    fn an_old_config_still_loads() {
+        let old = r#"{"providers":[{"name":"A"}],"dark":true,"editor":{"tab_size":2}}"#;
+        let config = load(old).unwrap();
+        assert!(config.language_servers.is_empty() && config.language_server_folders.is_empty());
+        assert_eq!((config.providers.len(), config.editor.tab_size), (1, 2));
+        // And an entry that says only what it must.
+        let own = r#"{"language_servers":[{"command":"x","extensions":["rs"]}]}"#;
+        assert_eq!(load(own).unwrap().language_servers[0].command, "x");
     }
 
     fn load(json: &str) -> io::Result<Config> {

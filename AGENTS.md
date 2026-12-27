@@ -350,11 +350,19 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 ## Language servers
 - `lsp/transport.rs` is the program and its pipes, `lsp/client.rs` one server. `Conn::start(Launch { .. }, ide.wake_handle())` returns at once, `Client::new(name, conn, root, now)`
   sends `initialize`. Send nothing else until `Event::Ready`: the client does not hold it back.
-- `Client::pump(now)` is the only place where anything happens, limits too, and nothing wakes for a limit: whoever has requests open needs a timer. `true` means there
+- `lsp/mod.rs` decides when one runs. Only `Ide::want_server(path)` starts one, or asks (`Overlay::Confirm`, answered by the untitled `openide.lsp.allow` and `.deny`). It is called where the
+  **user** brings a file up: `Ide::brought_up` (`open_for_user`, `go_to_tab`), a click in the file tree, `open_start`, `restore_tabs` (the tab in front only). Never call it from `open_file`, `show_tab`,
+  follow mode or for an agent. After it, `Effect::Focus` only while `overlay` is `None`: the question has the keyboard.
+- `Ide::servers_allowed(folder)` goes by the folder's real path in `Config::language_server_folders`, never by anything in the folder. The command comes from `SERVERS` or the user's settings, never from the folder.
+- Whatever takes the place of a question without `openide.confirm.cancel` (`close_window` does) clears `lsp.asked`, as it does `saving_all`.
+- A new part with clients' state: `Ide::stop_servers` takes clients out (another folder, settings, restart, a server that stopped and starts again). What belongs to a client goes there.
+- Tests: `Lsp::path` is empty, so no server is found. `ide.attach_fake("rs", script)` gives a client over pipes, `Starting` until `poll_until(.. State::Ready)`, and the log of what it got.
+  A fake that ends is started again as a program that is not there. For a real program put `client::tests::fake_lsp()` into `cfg.language_servers`.
+- `Client::pump(now)` is the only place where anything happens, limits too. `Ide::tick` wakes the window at `Client::next_limit`. `true` means there
   may be more: call `wake_handle()`. A request carries an `Ask` that comes back in `Event::Reply`: put the path and text it was about into it. No event at all comes
   for a request that ran out of time, was cancelled or outdated, or was open as the server stopped.
 - `Launch::program` is absolute, from `find_program`. Never build a `cmd /c` line for a `.cmd` server: Rust quotes for it, and refuses what it cannot quote.
-- End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread.
+- End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread, so use `Ide::stop_servers`.
   A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
 - Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
   through `transport::short`.

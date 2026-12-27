@@ -360,6 +360,7 @@ impl Ide {
         self.cfg = cfg;
         self.following.set_wrap(self.cfg.editor.word_wrap);
         self.scm.diff.set_wrap(self.cfg.editor.word_wrap);
+        self.check_servers();
     }
 
     /// Drops the request to this provider, if one is out, and what the last one said.

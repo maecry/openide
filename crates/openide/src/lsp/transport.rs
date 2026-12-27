@@ -154,6 +154,7 @@ impl Conn {
         conn
     }
 
+    #[cfg(test)]
     pub fn over(
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
@@ -415,11 +416,11 @@ pub fn find_program(name: &str, path: &OsStr) -> Option<PathBuf> {
 }
 
 fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
-    let ends: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
+    let ends = [".exe", ".cmd", ".bat"];
+    // One that is named in full is taken as it is.
+    let full = (name.get(name.len().saturating_sub(4)..))
+        .is_some_and(|end| ends.iter().any(|e| end.eq_ignore_ascii_case(e)));
+    let ends: &[&str] = if cfg!(windows) && !full { &ends } else { &[""] };
     let mut files = ends.iter().map(|end| dir.join(format!("{name}{end}")));
     files.find(|file| file.is_file())
 }
@@ -529,6 +530,11 @@ mod tests {
         assert_eq!(find_program("x", &path), Some(dir.path().join("x.cmd")));
         fs::write(dir.path().join("x.exe"), "").unwrap();
         assert_eq!(find_program("x", &path), Some(dir.path().join("x.exe")));
+        // Named in full, and not looked for as x.cmd.exe.
+        for name in ["x.cmd", "x.exe"] {
+            fs::write(dir.path().join(format!("{name}.exe")), "").unwrap();
+            assert_eq!(find_program(name, &path), Some(dir.path().join(name)));
+        }
         assert_eq!(find_program("y", &path), None);
         assert_eq!(find_program(r"..\x", &path), None);
         assert_eq!(

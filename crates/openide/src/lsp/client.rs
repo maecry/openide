@@ -100,6 +100,11 @@ impl Client {
         }
     }
 
+    /// When `pump` has to run at the latest: the limit that is next.
+    pub fn next_limit(&self) -> Option<Instant> {
+        self.pending.values().map(|(_, until)| *until).min()
+    }
+
     /// Tells the server, and drops the answers should they come all the same.
     pub fn cancel(&mut self, which: impl Fn(&Ask) -> bool) {
         // Without its limit a server that never gets ready would stay for good.
@@ -308,7 +313,7 @@ fn capabilities() -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lsp::fake::{read_message, serve, write_message};
     use crate::lsp::transport::Launch;
@@ -714,7 +719,7 @@ mod tests {
 
     /// The path of the example `fake_lsp`, built here: `cargo test <name>` leaves examples as they
     /// were, or out.
-    fn fake_lsp() -> PathBuf {
+    pub(crate) fn fake_lsp() -> PathBuf {
         static BUILT: OnceLock<PathBuf> = OnceLock::new();
         let build = || {
             let args = "build --offline -p openide --example fake_lsp --message-format=json";

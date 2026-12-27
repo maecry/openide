@@ -320,7 +320,12 @@ mod tests {
         let defaults = Commands::default_set();
         let untitled = (defaults.all().iter()).filter(|c| c.title.is_empty());
         let ids: Vec<_> = untitled.map(|c| c.id).collect();
-        for id in ["openide.agent.allow", "openide.agent.allowSession"] {
+        for id in [
+            "openide.agent.allow",
+            "openide.agent.allowSession",
+            "openide.lsp.allow",
+            "openide.lsp.deny",
+        ] {
             assert!(ids.contains(&id));
         }
         let f9 = KeyEvent {

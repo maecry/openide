@@ -8,7 +8,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, K
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{Effect, Ide, name, run_command};
+use crate::app::{Ide, name, run_command};
 use crate::doc::Doc;
 use crate::{find, follow, lines, scm, scm_view, search_view};
 
@@ -220,9 +220,7 @@ fn tabs(s: &Ide, docs: &[Doc], active: Option<&Doc>, width: Option<f32>, k: &Kit
         .drag_state(&s.tab_drag, |s: &mut Ide| &mut s.tab_drag)
         .on_select(|s: &mut Ide, id, tx| {
             if let Some(i) = s.tab_index(id) {
-                s.show_tab(i);
-                s.following.keep(&s.docs[i].path);
-                s.effects.push(Effect::Focus("editor/code"));
+                s.go_to_tab(i);
                 s.run_effects(tx);
             }
         })

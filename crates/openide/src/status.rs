@@ -85,6 +85,7 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .child(item("indent", indent, k))
             .child(item("encoding", "UTF-8".to_owned(), k))
             .child(item("eol", ends.to_owned(), k))
+            .children(s.server_status().map(|said| item("lsp", said, k)))
             .child(item("language", language(doc.language()), k));
     }
     bar.children(right)

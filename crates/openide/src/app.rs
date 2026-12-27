@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use openide_agent::config::Config;
@@ -28,6 +29,8 @@ use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
+use crate::lsp::Lsp;
+use crate::lsp::client::Client;
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
 use crate::scm::Scm;
@@ -126,6 +129,7 @@ pub struct Ide {
     pub find: Option<Find>,
     pub search: Search,
     pub scm: Scm,
+    pub lsp: Lsp,
     pub bulk: Bulk,
     /// Files and folders being pasted.
     pub copying: Option<CopyJob>,
@@ -284,6 +288,7 @@ impl Ide {
             find: None,
             search: Search::default(),
             scm: Scm::default(),
+            lsp: Lsp::new(),
             bulk: Bulk::default(),
             copying: None,
             moving: None,
@@ -333,8 +338,11 @@ impl Ide {
                     // Opening a file takes it away.
                     let said = self.notice.take();
                     self.open_file(&path);
+                    if let Some(doc) = self.active_doc() {
+                        self.want_server(&doc.path.clone());
+                    }
                     // No `Tx` yet for an effect; a field that starts focused takes the keyboard.
-                    if let Some(i) = self.active {
+                    if let (Some(i), Overlay::None) = (self.active, &self.overlay) {
                         self.docs[i].text.focused = true;
                     }
                     let said: Vec<_> = [said, self.notice.take()].into_iter().flatten().collect();
@@ -400,19 +408,19 @@ impl Ide {
         let front = |d: &Doc| Some(&d.path) == active.as_ref();
         let last = self.docs.len().checked_sub(1);
         self.active = self.docs.iter().position(front).or(last);
+        // For the others once the user comes to them.
+        if let Some(doc) = self.active_doc() {
+            self.want_server(&doc.path.clone());
+        }
     }
 
     /// The length of a file that may be opened again. Only a plain file, and only under its real
     /// path, as `remember_tabs` wrote it: a link put in its place since could lead anywhere.
     fn may_restore(&self, path: &Path) -> Option<u64> {
-        use std::path::{Component, Prefix};
         // Not even looked at: a server gets the user's credentials, and one that is away holds up
         // the start. Nor is a link followed that took the file's place. One that took the place of
         // a folder above it is: the system follows that before the real path is known.
-        if let Some(Component::Prefix(p)) = path.components().next()
-            && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            && !self.is_inside(path)
-        {
+        if is_on_network(path) && !self.is_inside(path) {
             return None;
         }
         let meta = path.symlink_metadata().ok().filter(|m| m.is_file())?;
@@ -493,6 +501,7 @@ impl Ide {
     /// Drops all that belongs to the folder before. What a copy that was cut short has to say.
     fn change_folder(&mut self, root: Option<PathBuf>, files: explorer::Files) -> Option<String> {
         let stopped = self.stop_copy();
+        self.leave_servers();
         self.files = files;
         self.folder.clone_from(&root);
         self.agent.new_chat();
@@ -633,8 +642,18 @@ impl Ide {
     pub fn open_for_user(&mut self, path: &Path) {
         self.open_file(path);
         if let (None, Some(i)) = (&self.notice, self.active) {
-            self.following.keep(&self.docs[i].path);
-            self.effects.push(Effect::Focus("editor/code"));
+            self.brought_up(i);
+        }
+    }
+
+    /// The user came to tab `i`, which is in front now, to work in it.
+    fn brought_up(&mut self, i: usize) {
+        let path = self.docs[i].path.clone();
+        self.following.keep(&path);
+        self.want_server(&path);
+        // Else the question it asked has the keyboard, and gives it to the editor.
+        if matches!(self.overlay, Overlay::None) {
+            self.effects.push(Effect::Focus(EDITOR));
         }
     }
 
@@ -676,8 +695,7 @@ impl Ide {
     pub fn go_to_tab(&mut self, i: usize) {
         if i < self.docs.len() {
             self.show_tab(i);
-            self.following.keep(&self.docs[i].path);
-            self.effects.push(Effect::Focus(EDITOR));
+            self.brought_up(i);
         }
     }
 
@@ -920,7 +938,10 @@ impl Ide {
         let (hit, save) = self.auto_save(now);
         let bars = self.compare_lines(now);
         let (over, chord) = self.chord.due(now);
-        (hit | over, [save, bars, chord].into_iter().flatten().min())
+        // `pump_lsp` sees to it.
+        let limit = self.lsp.clients.iter().filter_map(Client::next_limit).min();
+        let next = [save, bars, chord, limit].into_iter().flatten().min();
+        (hit | over, next)
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -1047,9 +1068,10 @@ impl Ide {
         if dirty.is_empty() {
             return self.effects.push(Effect::CloseWindow);
         }
-        // This may take the place of a question that Save All asked.
+        // This may take the place of a question that Save All or `want_server` asked.
         self.target = None;
         self.saving_all = None;
+        self.lsp.asked = None;
         self.overlay = Overlay::Confirm(Confirm {
             message: format!("Save the changes to {} before closing?", dirty.join(", ")),
             buttons: vec![
@@ -1152,6 +1174,9 @@ impl Ide {
             doc.edited = None;
         }
         self.remember_tabs();
+        // They end while the rest does.
+        let start = Instant::now();
+        self.stop_servers(|_| true);
         self.search.stop();
         self.bulk.stop();
         self.scm.stop();
@@ -1163,10 +1188,9 @@ impl Ide {
         let ending: Vec<_> = terminals
             .filter_map(|t| std::thread::Builder::new().spawn(move || drop(t)).ok())
             .collect();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) && ending.iter().any(|t| !t.is_finished()) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for(&ending, Instant::now() + Duration::from_secs(2));
+        // One that ignores `shutdown` and `exit` takes four. What is left then ends with us.
+        wait_for(&self.lsp.ending, start + Duration::from_secs(5));
     }
 
     /// The answer of a file dialog, if there is one. `notice` says if none could show.
@@ -1338,6 +1362,24 @@ impl Ide {
     }
 }
 
+fn wait_for(threads: &[JoinHandle<()>], until: Instant) {
+    while Instant::now() < until && threads.iter().any(|t| !t.is_finished()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether the path is not on a drive of its own. One for a network drive comes as such too, once
+/// it is the real path.
+pub fn is_on_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => {
+            !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    }
+}
+
 fn unreadable(path: &Path, e: &io::Error) -> String {
     format!(
         "Could not read {}: {e}. The file is kept, and settings are not saved until it can be read. \
@@ -1389,6 +1431,7 @@ pub fn poll(ide: &mut Ide) -> bool {
         | ide.pump_inline_edit()
         | ide.pump_terminals()
         | ide.pump_search()
+        | ide.pump_lsp()
 }
 
 /// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.
