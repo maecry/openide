@@ -395,7 +395,9 @@ fn read_all(mut read: impl Read, to_app: &ToApp) -> Option<String> {
                     }
                 }
                 let mut held = lock(&unread.bytes);
-                while *held > MAX_UNREAD_BYTES {
+                // With the message that comes next, but one alone always may.
+                let next = frames.length.unwrap_or(0);
+                while *held > 0 && *held + next > MAX_UNREAD_BYTES {
                     let less = unread.less.wait(held);
                     held = less.unwrap_or_else(PoisonError::into_inner);
                 }
@@ -827,12 +829,13 @@ mod tests {
             let conn = Conn::over(large, std::io::sink(), Arc::new(|| ()));
             let limit = Duration::from_secs(60);
             let start = Instant::now();
-            while read.load(Ordering::Relaxed) < 80 * MB {
+            while read.load(Ordering::Relaxed) < 40 * MB {
                 assert!(start.elapsed() < limit);
                 thread::sleep(TURN);
             }
             thread::sleep(Duration::from_millis(500));
-            assert!(read.load(Ordering::Relaxed) < 81 * MB);
+            // The second would be too much beside the first.
+            assert!(read.load(Ordering::Relaxed) < 41 * MB);
             if pumped {
                 for _ in 0..3 {
                     let got = conn.incoming.recv_timeout(limit);
