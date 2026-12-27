@@ -486,12 +486,12 @@ pub fn filter_stderr(text: &str) -> String {
 }
 
 /// The folder with either kind of separator, also doubled as in a text in quotes, as a URI spells
-/// it, and with a drive as MSYS writes it (`/c/Users`).
+/// it, also with the separators encoded, and with a drive as MSYS writes it (`/c/Users`).
 fn home_pattern(home: &Path) -> Option<Regex> {
     let home = home.to_str()?.trim_end_matches(['/', '\\']);
     let parts = home.split(['/', '\\']).map(|part| {
         if let Some(drive) = part.strip_suffix(':') {
-            return format!("(?:{drive}(?::|%3a)|/{drive})");
+            return format!("(?:{drive}(?::|%3a)|(?:/|%2f){drive})");
         }
         // Servers differ in which characters they encode.
         let either = |c: char| {
@@ -503,7 +503,7 @@ fn home_pattern(home: &Path) -> Option<Regex> {
     });
     let parts: Vec<_> = parts.collect();
     let case = if cfg!(windows) { "(?i)" } else { "" };
-    let pattern = format!("{case}{}", parts.join(r"[/\\]+"));
+    let pattern = format!("{case}{}", parts.join(r"(?:[/\\]|%2[Ff]|%5[Cc])+"));
     (parts.len() > 1).then(|| Regex::new(&pattern).ok())?
 }
 
@@ -727,6 +727,8 @@ mod tests {
             "/home/J%C3%B6rg%20X",
             "/home/J%C3%B6rg X",
             "/hom%65/Jörg%20X",
+            "%2Fhome%2FJ%C3%B6rg%20X",
+            "%2fhome%5CJ%C3%B6rg%20X",
         ] {
             assert_eq!(hide(&pattern, form), "~");
         }
@@ -779,6 +781,10 @@ mod tests {
             ("at C:/Users/a in", Some("at ~ in")),
             ("/c/Users/a/x", Some("~/x")),
             ("file:///c%3A/Users/a%2Fx", Some("file:///~%2Fx")),
+            (r"c%3A%5CUsers%5Ca%5Cx", Some("~%5Cx")),
+            ("%2Fc%3a%2fUsers%2Fa%2Fx", Some("%2F~%2Fx")),
+            ("%2Fc%2FUsers%2Fa", Some("~")),
+            ("c%3A%5CUsers%5Calice", None),
             (r"C:\Users\alice C:\Users\a", Some(r"C:\Users\alice ~")),
         ] {
             assert_eq!(hide(&pattern, text), shown.unwrap_or(text));
