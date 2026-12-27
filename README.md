@@ -100,7 +100,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - Only Delete Key and Remove Provider and Key, both in Settings, delete a key. Saving another key replaces it.
 - A provider removed only in `config.json` leaves its key in the store. To delete that, add a provider of the same name again and press Delete Key.
 
-**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start.
+**Settings file:** `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start. The agent's tools do not write these two files, also if they lie in the open folder; a command that you allow it can.
 
 **Your own keys:** Open Keyboard Shortcuts (JSON) in the File menu, or Ctrl+K Ctrl+S, opens `keybindings.json`, beside `config.json`. It is a list, and counts as soon as you save it in OpenIDE:
 

@@ -285,7 +285,8 @@ pub struct Edit {
     pub after: String,
 }
 
-/// Refuses `.git`: a hook or config written there runs code the user never sees in a diff.
+/// Refuses `.git`: a hook or config written there runs code the user never sees in a diff. And the
+/// files of `Workspace::keep_from_agent`.
 fn writable(ws: &Workspace, path: &Path) -> Result<PathBuf, String> {
     let full = ws.confine(path)?;
     if full
@@ -294,6 +295,12 @@ fn writable(ws: &Workspace, path: &Path) -> Result<PathBuf, String> {
     {
         return Err(format!(
             "{}: writing under .git is not allowed",
+            path.display()
+        ));
+    }
+    if ws.is_kept(&full) {
+        return Err(format!(
+            "{}: these are the editor's own settings, which only the user may change",
             path.display()
         ));
     }
@@ -711,6 +718,66 @@ mod tests {
         }
         assert!(list_dir(&ws, &format!("{name}4")).is_err());
         assert!(plan_write(&ws, &name.to_uppercase().replace('3', "9"), "x").is_err());
+    }
+
+    #[test]
+    fn the_apps_settings_are_the_users_to_change() {
+        let (_d, mut w) = ws();
+        put(&w, "cfg/config.json", "needle");
+        put(&w, "cfg/other.json", "x");
+        let own = ["config.json", "config.json.tmp", "keybindings.json"];
+        w.keep_from_agent(own.map(|name| w.root().join("cfg").join(name)));
+        // The folder is not there at all.
+        w.keep_from_agent([w.root().join("later/config.json")]);
+        let mut names = vec![
+            "cfg/config.json".to_owned(),
+            "cfg/config.json.tmp".to_owned(),
+            "cfg/keybindings.json".to_owned(),
+            // A folder in its place would keep the app from its settings.
+            "cfg/keybindings.json/x".to_owned(),
+            "later/config.json".to_owned(),
+            w.root().join("cfg/config.json").display().to_string(),
+        ];
+        if cfg!(windows) {
+            names.extend(["CFG/Config.JSON", "cfg/KEYBINDINGS.json"].map(str::to_owned));
+        }
+        if crate::workspace::tests::link_dir(&w.root().join("cfg"), &w.root().join("link")) {
+            names.push("link/config.json".into());
+            names.push("link/keybindings.json".into());
+            // The other way round: the app is told of the link.
+            w.keep_from_agent([w.root().join("link/linked.json")]);
+            names.push("cfg/linked.json".into());
+        }
+        #[cfg(windows)]
+        if let Some(short) = short_name(&w.root().join("cfg/config.json")) {
+            names.push(short);
+        }
+        for name in &names {
+            let refused = |e: Result<Edit, String>| e.err().unwrap().contains("own settings");
+            assert!(refused(plan_write(&w, name, "x")), "{name}");
+            assert!(refused(plan_edit(&w, name, "needle", "x")), "{name}");
+        }
+        // Also if it became one while the user was asked.
+        let edit = plan_write(&w, "cfg/new.json", "x").unwrap();
+        w.keep_from_agent([w.root().join("cfg/new.json")]);
+        assert!(apply(&w, &edit).unwrap_err().contains("own settings"));
+        // Reading is not refused, nor is what lies beside them.
+        assert_eq!(read_file(&w, "cfg/config.json").unwrap(), "needle");
+        apply(&w, &plan_write(&w, "cfg/other.json", "y").unwrap()).unwrap();
+        assert!(plan_write(&w, "cfg/config.json5", "x").is_ok());
+    }
+
+    /// The 8.3 name of a file, if the drive has one that is another.
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!(
+            "/D /S /C \"for %I in (\"{}\") do @echo %~sI\"",
+            path.display()
+        ));
+        let out = String::from_utf8(cmd.output().ok()?.stdout).ok()?;
+        Some(out.trim().to_owned()).filter(|s| s.contains('~'))
     }
 
     #[test]
