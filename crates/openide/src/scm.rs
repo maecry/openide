@@ -524,8 +524,10 @@ mod tests {
     #[test]
     fn status_waits_for_the_view() {
         let Some(mut f) = fixture() else { return };
-        let ran = spy(&f);
+        // First, as git cannot read its settings at the moment that `spy` replaces them.
         poll_until(&mut f.ide, |s| s.scm.head.as_deref() == Some("main"));
+        let ran = spy(&f);
+        assert!(!f.ide.scm.seen);
         // What else has git look again: the window's focus, news from the watcher, the command.
         crate::app::on_focus(&mut f.ide, true, &mut rune::Tx::default());
         f.write("new.txt", "x");
