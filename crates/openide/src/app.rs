@@ -85,6 +85,8 @@ pub struct Ide {
     pub active: Option<usize>,
     /// The document a tab command or an open question is about, if not the active one.
     pub target: Option<PathBuf>,
+    /// The question about a file that changed on disk came from `save_all`, with this `close`.
+    pub saving_all: Option<bool>,
     /// One message above the editor: a file that cannot be edited, or an error.
     pub notice: Option<String>,
     /// What in `keybindings.json` does not count, below the notice.
@@ -258,6 +260,7 @@ impl Ide {
             docs: Vec::new(),
             active: None,
             target: None,
+            saving_all: None,
             notice: cfg_error.clone(),
             key_problems: None,
             kept: Vec::new(),
@@ -752,6 +755,7 @@ impl Ide {
         self.effects.push(Effect::Focus(match side {
             Side::Explorer => "explorer/tree",
             Side::Search => "search/query",
+            Side::Scm if !self.scm.used => "scm/show",
             // Without a row there is no tree, and the keyboard must not stay in the editor.
             Side::Scm if self.scm.status.entries.is_empty() => "scm/refresh",
             Side::Scm => "scm/tree",
@@ -823,6 +827,10 @@ impl Ide {
             self.ask_save_as(i, then);
         } else if doc.changed_on_disk() {
             self.target = Some(doc.path.clone());
+            self.saving_all = match then {
+                Then::All { close } => Some(close),
+                _ => None,
+            };
             self.overlay = Overlay::Confirm(Confirm {
                 message: format!("{} changed on disk since you opened it.", name(&doc.path)),
                 buttons: vec![
@@ -1017,6 +1025,10 @@ impl Ide {
             (terminal_view::VIEW, _) => {}
             // As `commands::acts_unseen` has it.
             (EDITOR, _) if self.scm.shown.is_some() => self.close_change(),
+            // As `Ide::edit_text` has it.
+            (EDITOR, _) if (self.active_doc()).is_some_and(|d| self.following.covers(&d.path)) => {
+                self.following.leave()
+            }
             _ => self.effects.push(Effect::FieldKey(key)),
         }
     }
@@ -1079,17 +1091,28 @@ impl Ide {
 
     pub fn overwrite(&mut self) {
         // Also if it is refused: else the next command would be about this document.
-        let target = self.take_target();
+        let (target, all) = (self.take_target(), self.saving_all.take());
         if self.refuse_saving() {
             return;
         }
         if let Some(i) = target {
             self.notice = None;
             self.write_docs(&[i], true, true);
+            self.go_on_saving(i, all);
+        }
+    }
+
+    /// The rest of `save_all`, once the question about document `i` is answered.
+    fn go_on_saving(&mut self, i: usize, all: Option<bool>) {
+        if let Some(close) = all
+            && !self.docs[i].dirty()
+        {
+            self.save_all(close);
         }
     }
 
     pub fn revert(&mut self) {
+        let all = self.saving_all.take();
         let Some(i) = self.take_target_or_active() else {
             return;
         };
@@ -1098,6 +1121,7 @@ impl Ide {
             .reload()
             .err()
             .map(|e| format!("Could not reload {}: {e}", name(&doc.path)));
+        self.go_on_saving(i, all);
     }
 
     pub fn save_all_and_quit(&mut self) {

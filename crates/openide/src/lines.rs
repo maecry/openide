@@ -146,15 +146,17 @@ fn comments(language: &str) -> (Option<&'static str>, Option<(&'static str, &'st
 /// Comments the lines, or takes that back if each of them is a comment. Blank ones count only if
 /// there are no others.
 fn comment_lines(e: &Before, open: &str, close: Option<&str>) -> After {
+    // Other spaces are text: they have several bytes, and a column must not end inside one.
+    const SPACE: [char; 2] = [' ', '\t'];
     let mut lines = e.each();
-    let blank = |line: &str| line.trim().is_empty();
+    let blank = |line: &str| line.trim_matches(SPACE).is_empty();
     let all_blank = lines.iter().all(|(_, line)| blank(line));
     lines.retain(|(_, line)| all_blank || !blank(line));
     let inside = |line: &str| {
-        let line = line.trim().strip_prefix(open)?;
+        let line = line.trim_matches(SPACE).strip_prefix(open)?;
         line.strip_suffix(close.unwrap_or("")).map(str::len)
     };
-    let indent = |line: &str| line.len() - line.trim_start().len();
+    let indent = |line: &str| line.len() - line.trim_start_matches(SPACE).len();
     let mut changes = Vec::new();
     if lines.iter().all(|(_, line)| inside(line).is_some()) {
         for (at, line) in lines {
@@ -184,7 +186,7 @@ fn comment_lines(e: &Before, open: &str, close: Option<&str>) -> After {
                 pushes: true,
             });
             if let Some(close) = close {
-                let end = at + line.trim_end().len().max(column);
+                let end = at + line.trim_end_matches(SPACE).len().max(column);
                 changes.push(Change {
                     at: end..end,
                     new: format!(" {close}"),
@@ -431,6 +433,10 @@ impl Ide {
         let Some(doc) = self.active.and_then(|i| self.docs.get_mut(i)) else {
             return;
         };
+        // Follow mode's diff covers the text: it goes first, and the user sees what a command is about.
+        if self.following.covers(&doc.path) {
+            return self.following.leave();
+        }
         let (anchor, focus) = (doc.text.anchor, doc.text.focus);
         let Some(new) = change(&Part {
             text: &doc.text.text,
@@ -444,8 +450,6 @@ impl Ide {
             doc.edited = Some(Instant::now());
         }
         doc.text.set_selection(new.anchor, new.focus);
-        // Else follow mode's diff could cover text that is unsaved now.
-        self.following.leave();
         self.reveal = true;
         self.effects.push(Effect::ShowCaret);
     }
@@ -495,6 +499,7 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{edits, is_field};
     use crate::testing::Fixture;
 
     const COMMENT: &str = "editor.action.commentLine";
@@ -569,6 +574,13 @@ mod tests {
             // Backwards, over characters of several bytes, and without a last line break.
             ("a.rs", "x\n|ไทย\n\u{1f600}^", "x\n|// ไทย\n// \u{1f600}^"),
             ("a.rs", "|", "// |"),
+            // A space that is not one of the indent.
+            ("a.rs", "^ a\n\u{a0}b|", "^//  a\n// \u{a0}b|"),
+            ("a.rs", "^\ta\n\u{3000}b|", "^// \ta\n// \u{3000}b|"),
+            ("a.rs", "^ // a\n// \u{a0}b\u{a0}|", "^ a\n\u{a0}b\u{a0}|"),
+            ("a.rs", "\u{a0}// b|", "// \u{a0}// b|"),
+            ("a.html", "a\u{3000}|", "<!-- a\u{3000}| -->"),
+            ("a.html", "<!-- a -->\u{a0}|", "<!-- <!-- a -->\u{a0}| -->"),
             ("a.rs", "a\n|\nb", "a\n// |\nb"),
             ("a.py", "\tx|", "\t# x|"),
             ("a.sql", "x|", "-- x|"),
@@ -649,6 +661,8 @@ mod tests {
             (DOWN, "a\nb|", "a\nb|"),
             (DOWN, "|a\nb^\nc\nd", "c\n|a\nb^\nd"),
             (DOWN, "^a\n|b", "b\n^a|"),
+            (UP, "\u{a0}a\nไ|b", "ไ|b\n\u{a0}a"),
+            (DOWN, "\u{a0}|a\nไb", "ไb\n\u{a0}|a"),
         ] {
             check("a.txt", id, before, after);
         }
@@ -664,6 +678,7 @@ mod tests {
             (UP, "^a\nb|\n", "^a\nb|\na\nb\n"),
             (DOWN, "^a\n|b", "a\n^a\n|b"),
             (DOWN, "|", "\n|"),
+            (DOWN, "\u{a0}|a", "\u{a0}a\n\u{a0}|a"),
         ] {
             check("a.txt", id, before, after);
         }
@@ -680,6 +695,8 @@ mod tests {
             ("|", "|"),
             ("^a\nb\n|c", "|c"),
             ("x\n|a\nb^", "|x"),
+            ("ab|\n\u{a0}ไ", "\u{a0}ไ|"),
+            ("\u{a0}ไ|\nab", "ab|"),
         ] {
             check("a.txt", "editor.action.deleteLines", before, after);
         }
@@ -696,6 +713,9 @@ mod tests {
             (BELOW, "f |{\n}", "f {\n    |\n}"),
             (ABOVE, "x\n  a|b\nc", "x\n  |\n  ab\nc"),
             (ABOVE, "|", "|\n"),
+            (ABOVE, "\u{a0}a|", "\u{a0}|\n\u{a0}a"),
+            (ABOVE, "ไa|", "|\nไa"),
+            (BELOW, "\u{a0}a|b", "\u{a0}ab\n|"),
         ] {
             check("a.txt", id, before, after);
         }
@@ -714,6 +734,9 @@ mod tests {
             (LESS, "      ไ|", "    ไ|"),
             (LESS, "    ^a\n  b\n\tc|", "^a\nb\nc|"),
             (LESS, "a|", "a|"),
+            (MORE, "^\u{a0}a\nไ|", "^    \u{a0}a\n    ไ|"),
+            (LESS, " \u{a0}a|", "\u{a0}a|"),
+            (LESS, "^\u{3000}a\n ไ|", "^\u{3000}a\nไ|"),
         ] {
             check("a.txt", id, before, after);
         }
@@ -736,6 +759,12 @@ mod tests {
             assert_eq!(written(&f.ide.docs[0].text), after);
         }
         assert!(f.ide.docs[0].edited.is_none());
+        check(
+            "a.txt",
+            "expandLineSelection",
+            "\u{a0}|a\nไ",
+            "^\u{a0}a\n|ไ",
+        );
     }
 
     #[test]
@@ -754,12 +783,22 @@ mod tests {
         }
     }
 
-    /// While a change of Source Control covers the document, a command only takes that away.
+    /// While a change of Source Control or of an agent covers the document, a command only takes
+    /// that away.
     #[test]
     fn nothing_is_edited_out_of_sight() {
         let mut f = open("a.rs", "a|\nb");
-        let ids = [COMMENT, BLOCK, "editor.action.deleteLines", "undo"];
+        let all = f.ide.commands.all().iter().map(|c| c.id);
+        let ids: Vec<_> = all.filter(|id| edits(id) || is_field(id)).collect();
+        assert_eq!(ids.len(), 19);
+        let path = f.ide.docs[0].path.clone();
+        f.ide.effects.clear();
         for id in ids {
+            f.ide.following.cover(&path);
+            f.run(id);
+            assert!(!f.ide.following.covers(&path), "{id}");
+            assert_eq!(f.ide.effects, [], "{id}");
+            assert_eq!(written(&f.ide.docs[0].text), "a|\nb");
             f.ide.scm.shown = Some(crate::scm::Shown {
                 path: "a.rs".into(),
                 staged: false,
@@ -768,6 +807,7 @@ mod tests {
             f.run(id);
             assert!(f.ide.scm.shown.is_none(), "{id}");
             assert_eq!(written(&f.ide.docs[0].text), "a|\nb");
+            f.ide.effects.clear();
         }
     }
 

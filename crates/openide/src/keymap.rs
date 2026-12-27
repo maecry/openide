@@ -197,6 +197,8 @@ mod tests {
             ("ctrl+nokey", SAVE, false),
             ("ctrl+k ctrl+o", SAVE, true),
             ("Ctrl + K s", SAVE, true),
+            // More spaces are one.
+            ("ctrl+k   ctrl+o", SAVE, true),
             ("f9 f9", SAVE, true),
             ("ctrl+numpad0", SAVE, true),
             ("k ctrl+o", SAVE, false),

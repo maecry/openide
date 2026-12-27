@@ -608,8 +608,8 @@ impl Ide {
 
     /// Opens the view. From here on git may look for changes in this folder.
     pub fn show_scm(&mut self) {
-        self.go_to_side(Side::Scm);
         self.scm.used = true;
+        self.go_to_side(Side::Scm);
         self.refresh_scm();
     }
 
@@ -2943,5 +2943,22 @@ mod tests {
         assert_eq!(entry_of(&entries, "to.txt", false), Some(&entries[0]));
         let why = compare(&f.repo, "to.txt", true, entry).err();
         assert_eq!(why.as_deref(), Some("The text is the same."));
+    }
+    /// What is typed next must not go into the file.
+    #[test]
+    fn the_side_bar_takes_the_keyboard_before_the_view_is_used() {
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.side = Side::Scm;
+        let mut rt = window(f.ide);
+        rt.update(|_, tx| tx.focus("editor/code", false));
+        rt.frame(0.1);
+        rt.update(|s, tx| crate::app::run_command(s, "workbench.action.focusSideBar", tx));
+        rt.frame(0.1);
+        rt.update(|s, tx| assert!(tx.focus_within("scm/show") && !s.scm.used));
+        rt.update(|s, tx| crate::app::run_command(s, "workbench.view.scm", tx));
+        assert!(rt.state.scm.used);
+        rt.frame(0.1);
+        rt.update(|_, tx| assert!(tx.focus_within("scm/refresh")));
     }
 }

@@ -17,6 +17,7 @@ const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
 const COPY: &str = "workbench.action.terminal.copySelection";
 const PASTE: &str = "workbench.action.terminal.paste";
+const CTRL_E: &str = "mod+e";
 
 /// What has the keyboard, as far as key bindings care.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,9 +180,10 @@ impl Bound {
     }
 
     /// Whether the keys count in this place. No chord starts in a terminal: its first key belongs to
-    /// the program there.
+    /// the program there. So does Ctrl+E, which goes to the end of a shell's line.
     fn works(&self, place: Place) -> bool {
-        applies(self.id, place) && (self.keys.second.is_none() || place != Place::Terminal)
+        let shells = self.keys.second.is_some() || self.text == CTRL_E;
+        applies(self.id, place) && (!shells || place != Place::Terminal)
     }
 }
 
@@ -614,6 +616,7 @@ impl Commands {
         add("openide.confirm.cancel", "", |s| {
             s.overlay = Overlay::None;
             s.target = None;
+            s.saving_all = None;
             s.bulk.asked = None;
             s.moving = None;
             s.scm.discarding.clear();
@@ -668,6 +671,7 @@ impl Commands {
             ("mod+shift+p", "workbench.action.showCommands"),
             ("f1", "workbench.action.showCommands"),
             ("mod+p", "workbench.action.quickOpen"),
+            (CTRL_E, "workbench.action.quickOpen"),
             ("mod+,", "workbench.action.openSettings"),
             ("mod+k mod+s", "workbench.action.openGlobalKeybindingsFile"),
             // Files and tabs. Alt+F4 is the window's own.
@@ -983,6 +987,7 @@ mod tests {
             ("mod+shift+p", "workbench.action.showCommands"),
             ("f1", "workbench.action.showCommands"),
             ("mod+p", "workbench.action.quickOpen"),
+            ("mod+e", "workbench.action.quickOpen"),
             ("mod+,", "workbench.action.openSettings"),
             ("mod+k mod+s", "workbench.action.openGlobalKeybindingsFile"),
             ("mod+w", "workbench.action.closeActiveEditor"),
@@ -1017,7 +1022,9 @@ mod tests {
             ("mod+alt+i", "workbench.action.chat.open"),
             ("alt+z", "editor.action.toggleWordWrap"),
             ("mod+=", "editor.action.fontZoomIn"),
+            ("mod+plus", "editor.action.fontZoomIn"),
             ("mod+-", "editor.action.fontZoomOut"),
+            ("mod+shift+-", "editor.action.fontZoomOut"),
             ("mod+numpad0", "editor.action.fontZoomReset"),
             ("f11", "workbench.action.toggleFullScreen"),
             ("mod+g", "workbench.action.gotoLine"),
@@ -1026,6 +1033,13 @@ mod tests {
             ("mod+pagedown", "workbench.action.nextEditor"),
             ("mod+pageup", "workbench.action.previousEditor"),
             ("alt+1", "workbench.action.openEditorAtIndex1"),
+            ("alt+2", "workbench.action.openEditorAtIndex2"),
+            ("alt+3", "workbench.action.openEditorAtIndex3"),
+            ("alt+4", "workbench.action.openEditorAtIndex4"),
+            ("alt+5", "workbench.action.openEditorAtIndex5"),
+            ("alt+6", "workbench.action.openEditorAtIndex6"),
+            ("alt+7", "workbench.action.openEditorAtIndex7"),
+            ("alt+8", "workbench.action.openEditorAtIndex8"),
             ("alt+9", "workbench.action.openEditorAtIndex9"),
             ("alt+0", "workbench.action.lastEditorInGroup"),
             ("mod+0", "workbench.action.focusSideBar"),
@@ -1063,7 +1077,7 @@ mod tests {
             assert_eq!(commands.for_keys(keys), Some(id), "{keys}");
         }
         // One key for two places.
-        for (keys, ids) in [
+        let twice = [
             (
                 "mod+c",
                 ["filesExplorer.copy", "editor.action.clipboardCopyAction"],
@@ -1072,14 +1086,24 @@ mod tests {
                 "mod+v",
                 ["filesExplorer.paste", "editor.action.clipboardPasteAction"],
             ),
-        ] {
+        ];
+        for (keys, ids) in twice {
             let bound = commands.keys.iter().filter(|b| b.text == keys);
             assert_eq!(bound.map(|b| b.id).collect::<Vec<_>>(), ids);
+        }
+        // And there is no other default.
+        for b in &commands.keys {
+            let known = table.contains(&(b.text.as_str(), b.id))
+                || twice
+                    .iter()
+                    .any(|(keys, ids)| b.text == *keys && ids.contains(&b.id));
+            assert!(known, "{} {}", b.text, b.id);
         }
         // Menus and the palette show the first.
         for (id, keys) in [
             ("workbench.action.showCommands", "mod+shift+p"),
             ("workbench.action.closeActiveEditor", "mod+w"),
+            ("workbench.action.quickOpen", "mod+p"),
             ("workbench.action.nextEditor", "mod+pagedown"),
             ("editor.action.fontZoomIn", "mod+="),
             ("undo", "mod+z"),
@@ -1117,6 +1141,17 @@ mod tests {
             );
         }
         assert!(!applies("renameFile", Place::Editor));
+    }
+
+    /// The shell goes to the end of the line with it.
+    #[test]
+    fn ctrl_e_goes_to_a_file_but_not_in_a_terminal() {
+        let commands = Commands::default_set();
+        let e = event(rune::Key::Command('e'), CTRL);
+        for place in PLACES {
+            let want = (place != Place::Terminal).then_some("workbench.action.quickOpen");
+            assert_eq!(commands.for_event(&e, &Tx::default(), place), want);
+        }
     }
 
     /// Their keys are shown, and pressed they go to the field, whichever it is.

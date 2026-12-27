@@ -1566,4 +1566,62 @@ mod tests {
         assert!(f.ide.docs.is_empty());
         assert_eq!(disk(&f, "n.txt"), "new ");
     }
+    #[test]
+    fn save_all_goes_on_after_a_conflict() {
+        const NAMES: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+        let open = |f: &mut Fixture| {
+            for name in NAMES {
+                f.open(name);
+                f.edit();
+                fs::write(f.path(name), "outside").unwrap();
+            }
+        };
+        let mut f = Fixture::new(&NAMES);
+        open(&mut f);
+        f.run("workbench.action.files.saveAll");
+        for answer in [
+            "openide.save.overwrite",
+            "workbench.action.files.revert",
+            "openide.save.overwrite",
+        ] {
+            assert!(f.asks());
+            f.answer(answer);
+        }
+        assert!(!f.asks() && f.ide.docs.iter().all(|d| !d.dirty()));
+        assert_eq!(
+            NAMES.map(|n| disk(&f, n) == "outside"),
+            [false, true, false]
+        );
+        assert_eq!(f.names(), NAMES);
+
+        // Cancel ends it, also for an answer to another question later.
+        open(&mut f);
+        f.run("workbench.action.closeAllEditors");
+        f.answer("openide.closeAll.save");
+        f.answer("openide.save.overwrite");
+        assert_eq!(f.names(), ["b.txt", "c.txt"]);
+        f.answer("openide.confirm.cancel");
+        assert!(!f.asks());
+        f.ide.active = Some(0);
+        f.run("workbench.action.files.revert");
+        assert!(!f.asks() && f.names().len() == 2);
+        f.edit();
+        fs::write(f.path("b.txt"), "outside").unwrap();
+        f.run("workbench.action.files.save");
+        f.answer("openide.save.overwrite");
+        assert!(!f.asks());
+        assert_eq!(
+            (f.names().len(), disk(&f, "c.txt").as_str()),
+            (2, "outside")
+        );
+        // The untitled one is asked about too.
+        untitled(&mut f);
+        f.run("workbench.action.closeAllEditors");
+        f.answer("openide.closeAll.save");
+        effects(&mut f);
+        f.answer("openide.save.overwrite");
+        let all = Then::All { close: true };
+        assert_eq!(effects(&mut f).last(), Some(&asked("Untitled-1", all)));
+        assert_eq!(f.names(), ["Untitled-1"]);
+    }
 }

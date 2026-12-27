@@ -684,7 +684,7 @@ impl Following {
         });
     }
 
-    #[cfg(test)]
+    /// Whether a change of an agent is over the text of this file.
     pub fn covers(&self, path: &Path) -> bool {
         self.stage_for(path).is_some()
     }

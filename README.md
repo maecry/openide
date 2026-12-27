@@ -14,7 +14,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | --- | --- |
 | **General** | |
 | Ctrl+Shift+P, F1 | Show all commands |
-| Ctrl+P | Go to file |
+| Ctrl+P, Ctrl+E | Go to file |
 | Ctrl+, | Settings |
 | Ctrl+K Ctrl+S | Your own keys (`keybindings.json`) |
 | Ctrl+Shift+W, Alt+F4 | Close window |
@@ -100,8 +100,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 ```
 
 - The commands have VS Code's names where it has the same one; the others start with `openide.`. Every command in the palette can have a key. The answers to a question cannot, and nothing can be bound that approves what the agent wants to do.
-- A key is one key with its modifiers. It needs Ctrl or Alt, except F1 to F24. Two of them with a space between, such as `ctrl+k ctrl+o`, are pressed one after the other; the second can be any key but Escape. The 0 of the number pad is `numpad0`. VS Code's `when` and `args`, and a command with `-` before it, are not supported.
-- Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else. If you bind `ctrl+k` alone, the default keys that begin with Ctrl+K are gone.
+- A key is one key with its modifiers. It needs Ctrl or Alt, except F1 to F24. Two of them with a space between (more spaces count as one), such as `ctrl+k ctrl+o`, are pressed one after the other; the second can be any key but Escape. The 0 of the number pad is `numpad0`. With Alt, the digits of the number pad type a character by its code and are never a key. VS Code's `when` and `args`, and a command with `-` before it, are not supported.
+- Your key comes before a default on the same key, wherever your command works. A command keeps its default key too, unless you give that key to another command. A default key cannot be switched off without giving it to something else. If you bind `ctrl+k` alone, the default keys that begin with Ctrl+K are gone wherever that command works. If you bind keys in two steps that begin with `ctrl+s`, Ctrl+S no longer saves there but waits for the second key.
 - A key does not change where a command works. In the terminal only the commands listed above for it have keys, and none in two steps.
 - An entry that cannot be used is left out, and OpenIDE says why. If the file is not valid JSON, the default keys count. OpenIDE never changes this file. Comments and a comma after the last entry are allowed. The first 1,000 entries count, and a file over 1 MB is not read.
 

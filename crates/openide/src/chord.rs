@@ -10,6 +10,13 @@ use crate::app::Ide;
 /// How long the second step may take, and how long it shows that there is no such command.
 const WAIT: Duration = Duration::from_secs(5);
 
+const NUMPAD: [PhysicalKeyCode; 10] = {
+    use PhysicalKeyCode::*;
+    [
+        Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+    ]
+};
+
 /// One key with its modifiers.
 #[derive(Clone, Copy, Debug)]
 pub struct Step {
@@ -44,7 +51,12 @@ impl Step {
         if ev.mods.ctrl && ev.mods.alt && matches!(&ev.key, Key::Text(t) if t != " ") {
             return false;
         }
-        let pad = tx.physical_key() == Some(PhysicalKeyCode::Numpad0);
+        let code = tx.physical_key();
+        // Alt and digits there are the code of a character: Alt+0233.
+        if ev.mods.alt && code.is_some_and(|c| NUMPAD.contains(&c)) {
+            return false;
+        }
+        let pad = code == Some(PhysicalKeyCode::Numpad0);
         let zero = self.chord.key() == ChordKey::Char('0');
         self.chord.matches_tx(ev, tx) && (!zero || pad == self.numpad0)
     }
@@ -407,6 +419,65 @@ mod tests {
         assert!(!rt.state.chord_ime(&Ime::Commit("x".into())));
     }
 
+    /// Alt and the digits of the number pad type a character by its code.
+    #[test]
+    fn an_alt_code_is_no_key() {
+        let (f, mut rt) = editing();
+        rt.update(|s, _| s.open_for_user(&f.path("b.txt")));
+        rt.frame(0.3);
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        let mut takes = |digit: char, code| {
+            let taken = std::cell::Cell::new(false);
+            rt.update(|s, tx| {
+                tx.with_physical_key(Some(code), |tx| {
+                    taken.set(on_key(s, &event(digit, alt), tx));
+                });
+            });
+            (taken.get(), rt.state.active)
+        };
+        assert_eq!(takes('1', PhysicalKeyCode::Numpad1), (false, Some(1)));
+        assert_eq!(takes('0', PhysicalKeyCode::Numpad0), (false, Some(1)));
+        assert_eq!(takes('1', PhysicalKeyCode::Digit1), (true, Some(0)));
+    }
+
+    /// The second key does nothing of its own: this one would delete a file.
+    #[test]
+    fn a_wrong_second_key_deletes_nothing() {
+        let (f, mut rt) = editing();
+        for key in [Key::Enter, Key::Backspace, Key::Delete] {
+            press(&mut rt, 'k', CTRL);
+            rt.key(KeyEvent {
+                key: key.clone(),
+                mods: Mods::NONE,
+            });
+            rt.frame(0.1);
+            assert_eq!(text(&rt), "text\n", "{key:?}");
+            assert!(said(&rt).unwrap().contains("is not a command"));
+        }
+        rt.update(|s, tx| {
+            s.files.select("a.txt");
+            tx.focus("explorer/tree", false);
+        });
+        rt.frame(0.1);
+        assert_eq!(place(&mut rt), Place::Explorer);
+        let delete = KeyEvent {
+            key: Key::Delete,
+            mods: Mods::NONE,
+        };
+        press(&mut rt, 'k', CTRL);
+        rt.key(delete.clone());
+        rt.frame(0.1);
+        assert!(matches!(rt.state.overlay, Overlay::None));
+        assert!(f.path("a.txt").exists());
+        // Without the chord it asks.
+        rt.key(delete);
+        rt.frame(0.1);
+        assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
+    }
+
     #[test]
     fn escape_ends_a_chord() {
         let (_f, mut rt) = editing();
@@ -566,6 +637,9 @@ mod tests {
             assert_eq!(crate::commands::chord_label(keys), label);
         }
         assert!(Keys::parse("ctrl+k ctrl+s ctrl+a").is_none());
+        let (one, two) = (Keys::parse("ctrl+k ctrl+s"), Keys::parse("ctrl+k  ctrl+s"));
+        assert_eq!(two.unwrap().label(), "Ctrl+K Ctrl+S");
+        assert!(one.unwrap().overlaps(&two.unwrap()));
         // The two zeros are two keys, and only one of them has the side bar.
         let (pad, row) = (Step::parse("ctrl+numpad0"), Step::parse("ctrl+0"));
         assert!(!pad.unwrap().same(&row.unwrap()));

@@ -111,7 +111,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   Ctrl+K Ctrl+Left and Right, F5, F9, F8, Shift+F8, Ctrl+Shift+M, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
-- A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited` and scrolls to the caret. Add its id to `commands::edits`.
+- A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited`, scrolls to the caret, and under follow mode's diff only takes that away. Add its id to `commands::edits`.
 - When a popup closes, Rune gives the keyboard back to the field that had it, unless the handler calls `tx.focus` or `tx.blur()`.
 - `tx.focus` on an element without room (or not shown) does nothing: the keyboard stays where it was, so typing can go into the file. To notice, look at
   `tx.focus_within(key)` in `tx.after_presented(..)`; `tx.read_layout` runs before the frame, too early for that. A `tx.blur()` beside a `tx.focus` is lost:
