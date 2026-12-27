@@ -361,6 +361,7 @@ impl Ide {
             Some((active, at))
         };
         self.agent.forget_allows |= asked(&self.cfg) != asked(&cfg);
+        self.cfg_was = cfg.clone();
         // Only a closed window has a list, which is of files that opened well.
         cfg.open_files.clear();
         cfg.active_file = None;
@@ -1354,6 +1355,37 @@ mod tests {
             poll(ide);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// "What another program writes counts at the next start."
+    #[test]
+    fn saving_a_setting_keeps_what_another_program_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        let path = dir.path().join("config.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["myOwnKey"] = 5.into();
+        let new = serde_json::to_value(provider("C", "https://c/v1", &[])).unwrap();
+        json["providers"].as_array_mut().unwrap().push(new);
+        std::fs::write(&path, json.to_string()).unwrap();
+        let names = || {
+            let all = saved(dir.path()).providers.into_iter();
+            all.map(|p| p.name).collect::<Vec<_>>()
+        };
+
+        ide.set_editor(|e| e.font_size = 20.0);
+        assert_eq!(saved(dir.path()).editor.font_size, 20.0);
+        assert_eq!(names(), ["A", "B", "C"]);
+        // The one that is removed here stays so.
+        ide.open_settings();
+        ide.select_provider(0);
+        ide.remove_provider();
+        assert_eq!(names(), ["B", "C"]);
+        ide.set_editor(|e| e.font_size = 21.0);
+        ide.remember_tabs();
+        assert_eq!(names(), ["B", "C"]);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("myOwnKey"));
     }
 
     #[test]

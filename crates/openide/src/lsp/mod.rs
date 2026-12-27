@@ -534,9 +534,10 @@ impl Ide {
             Some(why) => Err(why.clone()),
             // Not `self.cfg`: another window or an editor may have written settings since.
             None => Config::load(&self.cfg_path)
-                .and_then(|mut cfg| {
+                .and_then(|was| {
+                    let mut cfg = was.clone();
                     cfg.language_server_folders.insert(key.clone(), allow);
-                    cfg.save(&self.cfg_path)
+                    cfg.save_changes(&was, &self.cfg_path)
                 })
                 .map_err(|e| format!("Could not save the settings: {e}")),
         };

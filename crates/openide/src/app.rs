@@ -89,6 +89,8 @@ pub struct Ide {
     /// Why the settings file could not be read. While set, nothing is saved over it.
     pub cfg_error: Option<String>,
     pub cfg: Config,
+    /// `cfg` as the file was last read or saved: what differs is what this window changed.
+    pub(crate) cfg_was: Config,
     pub commands: Commands,
     pub folder: Option<PathBuf>,
     pub files: explorer::Files,
@@ -285,6 +287,7 @@ impl Ide {
         };
         Ide {
             agent: AgentPanel::new(wake_with(&waker)),
+            cfg_was: cfg.clone(),
             cfg,
             cfg_path,
             commands: Commands::default_set(),
@@ -469,9 +472,10 @@ impl Ide {
             return;
         };
         // Not `self.cfg`: another window or an editor may have written settings since.
-        let Ok(mut cfg) = Config::load(&self.cfg_path) else {
+        let Ok(was) = Config::load(&self.cfg_path) else {
             return;
         };
+        let mut cfg = was.clone();
         // A path that is no Unicode would make the whole file unwritable.
         let kept = |d: &&Doc| {
             !d.untitled && !self.following.is_preview(&d.path) && d.path.to_str().is_some()
@@ -483,7 +487,7 @@ impl Ide {
         let front = (self.active_doc()).or_else(|| self.front_of(1 - self.groups.focused));
         cfg.active_file = front.filter(kept).map(|d| d.path.clone());
         cfg.last_folder = Some(folder.clone());
-        if let Err(e) = cfg.save(&self.cfg_path) {
+        if let Err(e) = cfg.save_changes(&was, &self.cfg_path) {
             self.notice = Some(format!("Could not save the settings: {e}"));
         }
     }
@@ -555,7 +559,7 @@ impl Ide {
         stopped
     }
 
-    /// Writes `cfg`. False on failure, and `notice` says why.
+    /// Writes what changed in `cfg` into the file. False on failure, and `notice` says why.
     pub fn save_cfg(&mut self) -> bool {
         if self.cfg_error.is_some() {
             self.forget_folders();
@@ -568,7 +572,7 @@ impl Ide {
                 // must not come back: it lets programs run.
                 self.cfg.language_server_folders = disk.language_server_folders;
                 self.check_servers();
-                self.cfg.save(&self.cfg_path)
+                self.cfg.save_changes(&self.cfg_was, &self.cfg_path)
             }
             Err(e) => {
                 self.forget_folders();
@@ -579,6 +583,7 @@ impl Ide {
             self.notice = Some(format!("Could not save the settings: {e}"));
             return false;
         }
+        self.cfg_was = self.cfg.clone();
         true
     }
 

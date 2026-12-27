@@ -1,6 +1,6 @@
 //! The provider configuration file. API keys are never stored in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
@@ -208,8 +208,13 @@ impl Config {
     /// A missing file gives the default. After an error the caller must not `save` over the file,
     /// which is still there with everything in it.
     pub fn load(path: &Path) -> io::Result<Config> {
+        Ok(Config::read(path)?.map_or_else(Config::default, |(config, _)| config))
+    }
+
+    /// The settings and all that the file says, or `None` if there is no file.
+    fn read(path: &Path) -> io::Result<Option<(Config, Map<String, Value>)>> {
         let bytes = match fs::read(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             read => read?,
         };
         // Some editors on Windows put a byte order mark in front.
@@ -220,13 +225,13 @@ impl Config {
             io::Error::new(io::ErrorKind::InvalidData, at)
         })?;
         let used = config.editor.fields();
-        if let Ok(Value::Object(mut all)) = serde_json::from_slice(json)
-            && let Some(Value::Object(read)) = all.remove("editor")
-        {
-            let odd = |(key, v): &(String, Value)| used.get(key).is_some_and(|used| used != v);
-            config.editor_kept = read.into_iter().filter(odd).collect();
+        let all: Map<_, _> = serde_json::from_slice(json).unwrap_or_default();
+        if let Some(Value::Object(read)) = all.get("editor") {
+            let odd = |(key, v): &(&String, &Value)| used.get(*key).is_some_and(|used| used != *v);
+            let odd = read.iter().filter(odd);
+            config.editor_kept = odd.map(|(key, v)| (key.clone(), v.clone())).collect();
         }
-        Ok(config)
+        Ok(Some((config, all)))
     }
 
     /// Changes the editor settings. False if they were like that.
@@ -244,31 +249,112 @@ impl Config {
         path.with_extension("json.tmp")
     }
 
-    /// Writes pretty JSON to a temp file, then renames it over `path`.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = Config::temp(path);
-        let mut file = fs::File::create(&tmp)?;
-        let json = if self.editor_kept.is_empty() {
-            serde_json::to_vec_pretty(self)?
-        } else {
-            let mut json = serde_json::to_value(self)?;
-            for (key, value) in &self.editor_kept {
-                json["editor"][key] = value.clone();
-            }
-            serde_json::to_vec_pretty(&json)?
+    /// Changes in the file only what differs from `was`, which is how the caller last read or saved
+    /// these settings. What another program wrote there since stays, and so does what we do not know.
+    pub fn save_changes(&self, was: &Config, path: &Path) -> io::Result<()> {
+        let Some((_, mut disk)) = Config::read(path)? else {
+            return self.save(path);
         };
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, path)
+        let (was, is) = (was.json()?, self.json()?);
+        merge(&was, &is, &mut disk);
+        // The tabs are those of that folder, whoever wrote them.
+        let tabs = ["last_folder", "open_files", "active_file"];
+        if tabs.iter().any(|key| was.get(*key) != is.get(*key)) {
+            for key in tabs {
+                disk.insert(key.into(), is[key].clone());
+            }
+        }
+        write(&disk, path)
+    }
+
+    /// Writes all of it, whatever the file says. For changes there is `save_changes`.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write(&self.json()?, path)
+    }
+
+    /// As the file has it.
+    fn json(&self) -> io::Result<Map<String, Value>> {
+        let mut json = serde_json::to_value(self)?;
+        for (key, value) in &self.editor_kept {
+            json["editor"][key] = value.clone();
+        }
+        Ok(serde_json::from_value(json)?)
     }
 
     pub fn provider(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|p| p.name == name)
     }
+}
+
+/// Does to `disk` what was done to `was` to make it `is`.
+fn merge(was: &Map<String, Value>, is: &Map<String, Value>, disk: &mut Map<String, Value>) {
+    let keys: BTreeSet<_> = was.keys().chain(is.keys()).collect();
+    for key in keys.into_iter().filter(|key| was.get(*key) != is.get(*key)) {
+        let Some(new) = is.get(key) else {
+            disk.remove(key);
+            continue;
+        };
+        match (key.as_str(), was.get(key), new, disk.get_mut(key)) {
+            (
+                "editor" | "language_server_folders",
+                Some(Value::Object(was)),
+                Value::Object(is),
+                Some(Value::Object(disk)),
+            ) => merge(was, is, disk),
+            (
+                "providers" | "models",
+                Some(Value::Array(was)),
+                Value::Array(is),
+                Some(Value::Array(disk)),
+            ) => *disk = merge_list(was, is, disk),
+            _ => {
+                disk.insert(key.clone(), new.clone());
+            }
+        }
+    }
+}
+
+/// The same for providers, each of which is known by its name, and for names of models.
+fn merge_list(was: &[Value], is: &[Value], disk: &[Value]) -> Vec<Value> {
+    fn find<'a>(list: &'a [Value], entry: &Value) -> Option<&'a Value> {
+        let name = |v: &'a Value| v.get("name").unwrap_or(v);
+        let wanted = entry.get("name").unwrap_or(entry);
+        list.iter().find(|v| name(v) == wanted)
+    }
+    let ours = is.iter().filter_map(|new| {
+        let old = find(was, new);
+        match (find(disk, new), new) {
+            (Some(Value::Object(there)), Value::Object(new)) => {
+                let mut there = there.clone();
+                let none = Map::new();
+                merge(
+                    old.and_then(Value::as_object).unwrap_or(&none),
+                    new,
+                    &mut there,
+                );
+                Some(Value::Object(there))
+            }
+            // Another program took it out.
+            (None, new) if old == Some(new) => None,
+            (_, new) => Some(new.clone()),
+        }
+    });
+    let theirs = disk.iter();
+    let theirs = theirs.filter(|v| find(was, v).is_none() && find(is, v).is_none());
+    ours.chain(theirs.cloned()).collect()
+}
+
+/// Writes pretty JSON to a temp file, then renames it over `path`.
+fn write(json: &Map<String, Value>, path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = Config::temp(path);
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(json)?)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)
 }
 
 /// `$OPENIDE_CONFIG_DIR/config.json` if set, else `<config dir>/openide/config.json`.
@@ -583,6 +669,48 @@ mod tests {
             assert!(config.change_editor(|e| e.auto_save = AutoSave::AfterDelay));
             assert!(config.editor_kept.is_empty());
         }
+    }
+
+    #[test]
+    fn only_changes_are_saved() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let file = |json: &Value| fs::write(&path, json.to_string()).unwrap();
+        let read = || -> Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        let p = |name: &str, url: &str, models: &[&str]| json!({"name": name, "base_url": url, "models": models, "note": "mine"});
+
+        file(
+            &json!({"providers": [p("A", "a", &["1"]), p("B", "b", &[]), p("C", "c", &[])],
+            "editor": {"font_size": 12}, "myOwnKey": [1]}),
+        );
+        let was = Config::load(&path).unwrap();
+        // Another program: a new provider, one that goes, another address, a model, two settings.
+        file(
+            &json!({"providers": [p("A", "z", &["1", "2"]), p("B", "b", &[]), p("D", "d", &[])],
+            "editor": {"font_size": 12, "tab_size": 2, "own": 1}, "dark": true, "myOwnKey": [2]}),
+        );
+        let mut is = was.clone();
+        assert!(is.change_editor(|e| e.font_size = 20.0));
+        is.providers[0].models.push("3".into());
+        is.providers.remove(1);
+        is.save_changes(&was, &path).unwrap();
+        let want = json!({"providers": [p("A", "z", &["1", "3", "2"]), p("D", "d", &[])],
+            "editor": {"font_size": 20.0, "tab_size": 2, "own": 1}, "dark": true, "myOwnKey": [2]});
+        assert_eq!(read(), want);
+        // Nothing new: nothing changes, and what the other took out does not come back.
+        is.save_changes(&is, &path).unwrap();
+        assert_eq!(read(), want);
+
+        // The tabs go with their folder.
+        file(&json!({"last_folder": "theirs", "open_files": ["x"], "active_file": "x"}));
+        let mut other = is.clone();
+        other.last_folder = Some("ours".into());
+        other.save_changes(&is, &path).unwrap();
+        assert_eq!(
+            read(),
+            json!({"last_folder": "ours", "open_files": [], "active_file": null})
+        );
     }
 
     #[test]
