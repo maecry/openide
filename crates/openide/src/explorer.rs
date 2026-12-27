@@ -78,11 +78,13 @@ pub fn id_of(path: &Path) -> String {
 pub fn load(files: &mut Files, root: &Path, id: Option<&str>) -> Result<(), ignore::Error> {
     let dir = id.map_or(root.to_owned(), |id| root.join(id));
     let git = in_git_repo(root);
+    // Asked about `root`: links above the user's home do not count for a folder below it.
+    let no_rules = tools::no_rules_by(root).is_some();
     // Without git the walk knows no rules from above `dir`, so those up to the root are applied here,
     // the nearest first. Those of `dir` itself come first of all: they can take back one from above.
     let rules: Vec<_> = dir
         .ancestors()
-        .take_while(|above| !git && above.starts_with(root))
+        .take_while(|above| !git && !no_rules && above.starts_with(root))
         .filter(|above| has_plain_rules(above))
         .map(|above| Gitignore::new(above.join(".gitignore")).0)
         .collect();
@@ -91,7 +93,11 @@ pub fn load(files: &mut Files, root: &Path, id: Option<&str>) -> Result<(), igno
         found.find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
     };
     // The rules of the folders in it are not read, so one with a link there can show.
-    let walk = tools::walk(&dir, git, |_| true)
+    let mut walk = tools::walk(&dir, git, |_| true);
+    if no_rules {
+        walk.git_ignore(false);
+    }
+    let walk = walk
         .ignore(false)
         .filter_entry(|e| e.depth() == 0 || !self::hidden(e.file_name()))
         .max_depth(Some(1))
@@ -724,6 +730,46 @@ mod tests {
         let is_branch = |id| files.is_branch(id) == cfg!(windows);
         assert!(is_branch("link") && is_branch("gone"));
         assert!(files.is_branch("sub") && !files.contains("plain"));
+    }
+
+    /// The opened folder is above the user's home and its rules are a link: a subfolder on its own
+    /// would not count that link, and a walk of it would read the rules above.
+    #[test]
+    fn a_subfolder_has_no_rules_if_the_opened_folder_has_none() {
+        const ROOT: &str = "OPENIDE_TEST_ABOVE_HOME";
+        // The home folder is that of the process, so another one runs the rest.
+        let Some(root) = std::env::var_os(ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |path: &str| dir.path().join(path);
+            for folder in ["sub/home", ".git", "out"] {
+                fs::create_dir_all(at(folder)).unwrap();
+            }
+            fs::write(at("sub/.gitignore"), "b.txt\n").unwrap();
+            fs::write(at("sub/b.txt"), "").unwrap();
+            if !link_dir(&at("out"), &at(".gitignore")) {
+                println!("no links: not tested");
+                return;
+            }
+            let test = "explorer::tests::a_subfolder_has_no_rules_if_the_opened_folder_has_none";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(ROOT, dir.path())
+                .env("HOME", at("sub/home"))
+                .env("USERPROFILE", at("sub/home"))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        };
+        let ws = Workspace::new(Path::new(&root)).unwrap();
+        let root = ws.root();
+        assert!(tools::no_rules_by(root).is_some());
+        assert!(tools::no_rules_by(&root.join("sub")).is_none());
+        let mut files = open(root).unwrap();
+        load(&mut files, root, Some("sub")).unwrap();
+        // Its own rules do not count either: none were read.
+        assert!(files.contains("sub/b.txt"));
     }
 
     #[test]

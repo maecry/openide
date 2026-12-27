@@ -297,7 +297,11 @@ impl Ide {
                         self.docs[i].text.focused = true;
                     }
                     let said: Vec<_> = [said, self.notice.take()].into_iter().flatten().collect();
-                    self.notice = (!said.is_empty()).then(|| said.join("\n"));
+                    let mut said = said.join("\n");
+                    if let Some(why) = self.cfg_error.as_ref().filter(|why| !said.contains(*why)) {
+                        said = format!("{said}\n{why}").trim_start().to_owned();
+                    }
+                    self.notice = Some(said).filter(|said| !said.is_empty());
                 }
                 Err(e) => self.notice = Some(format!("Could not open {}: {e}", path.display())),
             },
@@ -983,8 +987,9 @@ impl Ide {
         self.agent.shut_down();
         // Killing takes a moment each, or for ever if the start of another program hangs.
         let terminals = self.terminals.drain(..);
+        // If no thread can be had, this drops them here.
         let ending: Vec<_> = terminals
-            .map(|t| std::thread::spawn(move || drop(t)))
+            .filter_map(|t| std::thread::Builder::new().spawn(move || drop(t)).ok())
             .collect();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) && ending.iter().any(|t| !t.is_finished()) {
@@ -1514,6 +1519,22 @@ mod tests {
 
     fn start_notice(f: &Fixture, file: &str) -> String {
         start(f, Some(&f.path(file))).notice.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_start_with_a_file_tells_of_unreadable_settings() {
+        let f = Fixture::new(&["a.txt"]);
+        let cfg = f.dir.path().join("cfg/config.json");
+        fs::write(&cfg, "{").unwrap();
+        let unreadable = "Could not read";
+        assert_eq!(start_notice(&f, "a.txt").matches(unreadable).count(), 1);
+        // What opening the folder says takes the place of it.
+        let mut ide = Ide::new(cfg);
+        ide.bulk = Bulk::busy();
+        ide.open_start(Some(&f.path("a.txt")));
+        let said = ide.notice.unwrap();
+        assert!(said.contains("Still writing files"), "{said}");
+        assert_eq!(said.matches(unreadable).count(), 1, "{said}");
     }
 
     fn tabs(ide: &Ide) -> Vec<String> {
