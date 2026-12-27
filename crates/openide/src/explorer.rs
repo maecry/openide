@@ -899,11 +899,12 @@ mod tests {
             let naming = rt.state.files.editing();
             let goes_on = match button {
                 "explorer/new-folder" => Some("src//newdir"),
-                "panel/close" => Some("src//new"),
+                "panel/close" | "terminal/kill" => Some("src//new"),
                 _ => None,
             };
             assert_eq!(naming, goes_on, "{button}");
-            assert_eq!(rt.state.files.contains("src//new"), button == "panel/close");
+            let stays = ["panel/close", "terminal/kill"].contains(&button);
+            assert_eq!(rt.state.files.contains("src//new"), stays);
             assert_eq!(in_sight(&rt), shown);
             assert_eq!(
                 rt.state.files.is_expanded("src"),

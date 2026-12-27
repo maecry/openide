@@ -72,7 +72,7 @@ const KEEPS: [&str; 10] = [
 ];
 
 /// More fields that get the keyboard back from a menu, which only passes through.
-const FIELDS: [&str; 4] = [
+pub const FIELDS: [&str; 4] = [
     find::QUERY,
     "find/replace",
     "search/include",
@@ -1145,10 +1145,15 @@ impl Ide {
         }
     }
 
-    /// Closes tab `i`, or asks first if it has unsaved changes.
+    /// Closes tab `i`, or shows it and asks first if it has unsaved changes.
     pub fn close_tab(&mut self, i: usize) {
-        let doc = &self.docs[i];
-        if doc.dirty() {
+        if self.docs[i].dirty() {
+            // The question is about what the user sees.
+            if self.active != Some(i) {
+                self.unfocus_docs();
+                self.show_tab(i);
+            }
+            let doc = &self.docs[i];
             self.target = Some(doc.path.clone());
             self.overlay = Overlay::Confirm(Confirm {
                 message: format!("Save the changes to {}?", name(&doc.path)),

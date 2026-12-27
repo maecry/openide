@@ -15,7 +15,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{EDITOR, Effect, Ide, Panel, run_command};
+use crate::app::{EDITOR, Effect, FIELDS, Ide, Panel, run_command};
 use crate::problems;
 use crate::terminal::{
     Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
@@ -67,7 +67,9 @@ impl Ide {
     pub fn close_panel(&mut self) {
         self.panel_open = false;
         // Elsewhere it stays, with a name being typed in the tree.
-        if [VIEW, EDITOR, problems::TREE, problems::NONE].contains(&self.keyboard) {
+        if [VIEW, EDITOR, problems::TREE, problems::NONE].contains(&self.keyboard)
+            && !FIELDS.contains(&self.back)
+        {
             self.focus_editor();
         }
     }
@@ -126,9 +128,7 @@ impl Ide {
         if self.panel != Panel::Terminal {
             // The panel has something else to show, and the keyboard is not in it for this one.
         } else if self.terminals.is_empty() {
-            self.panel_open = false;
-            self.drop_typed_name();
-            self.focus_editor();
+            self.close_panel();
         } else if self.panel_open {
             self.effects.push(Effect::Focus(VIEW));
         }
@@ -896,6 +896,35 @@ mod tests {
         assert!(Commands::run(&mut ide, KILL));
         assert!(ide.terminals.is_empty() && !ide.panel_open);
         assert!(Commands::run(&mut ide, KILL));
+    }
+
+    #[test]
+    fn closing_the_panel_leaves_a_field_the_keyboard() {
+        let mut f = crate::testing::Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.side = crate::app::Side::Search;
+        start(&mut f.ide, f.dir.path());
+        let mut rt = crate::testing::live_window(f.ide);
+        let toggle = "workbench.action.terminal.toggleTerminal";
+        for (field, id) in [
+            ("search/include", toggle),
+            ("agent/input", toggle),
+            ("search/exclude", KILL),
+            ("agent/input", KILL),
+        ] {
+            if rt.state.terminals.is_empty() {
+                let dir = f.dir.path().to_owned();
+                rt.update(move |s, _| start(s, &dir));
+            }
+            rt.update(|s, _| s.panel_open = true);
+            rt.frame(0.3);
+            rt.update(move |_, tx| tx.focus(field, false));
+            rt.frame(0.3);
+            rt.update(move |s, tx| run_command(s, id, tx));
+            rt.frame(0.3);
+            assert!(!rt.state.panel_open, "{field} {id}");
+            rt.update(move |_, tx| assert!(tx.focus_within(field), "{field} {id}"));
+        }
     }
 
     #[test]
