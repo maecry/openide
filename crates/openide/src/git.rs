@@ -995,7 +995,12 @@ fn commit_within(repo: &Repo, message: &str, look: Duration, limit: Limit) -> Re
         },
         Ok(ended) if ended.code != Some(0) => match String::from_utf8_lossy(&ended.last) {
             said if said.trim().is_empty() => ended.answer().map(drop),
-            said => Err(failed_last(&said)),
+            // A hook spoke, and git may have said on its own that there is nothing to commit.
+            said => Err(failed_last(&format!(
+                "{}\n{}",
+                said.trim_end(),
+                String::from_utf8_lossy(&ended.out)
+            ))),
         },
         got => got.map(drop),
     }
@@ -2232,6 +2237,14 @@ mod tests {
             panic!("there was nothing to commit")
         };
         assert!(why.contains("nothing to commit"), "{why}");
+        testing::hook(dir.path(), "pre-commit", "echo looked at it >&2");
+        let Err(GitError::Failed(why)) = commit(&repo, "two") else {
+            panic!("there was nothing to commit")
+        };
+        assert!(
+            why.contains("looked at it") && why.contains("nothing to commit"),
+            "{why}"
+        );
         // As a git that was ended leaves it. It may be another's, so it stays.
         let lock = dir.path().join(".git/index.lock");
         fs::write(&lock, "").unwrap();
