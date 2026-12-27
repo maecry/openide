@@ -38,7 +38,7 @@ pub fn uri_of(path: &Path) -> Option<Uri> {
     uri.parse().ok()
 }
 
-pub(super) fn encode(part: &str, uri: &mut String) {
+fn encode(part: &str, uri: &mut String) {
     for b in part.bytes() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {

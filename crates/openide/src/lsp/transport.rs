@@ -16,7 +16,6 @@ use serde_json::Value;
 
 use crate::agent_panel::visible;
 use crate::app::Wake;
-use crate::lsp::uri::encode;
 
 /// Of one message, in bytes.
 // shortcut: 64 MB of small values (`[0,0,..]`) take about 1.1 GB once parsed; read into types, or
@@ -494,9 +493,13 @@ fn home_pattern(home: &Path) -> Option<Regex> {
         if let Some(drive) = part.strip_suffix(':') {
             return format!("(?:{drive}(?::|%3a)|/{drive})");
         }
-        let mut uri = String::new();
-        encode(part, &mut uri);
-        format!("(?:{}|{})", regex::escape(part), regex::escape(&uri))
+        // Servers differ in which characters they encode.
+        let either = |c: char| {
+            let c = c.to_string();
+            let uri: String = c.bytes().map(|b| format!("%{b:02X}")).collect();
+            format!("(?:{}|{uri})", regex::escape(&c))
+        };
+        part.chars().map(either).collect()
     });
     let parts: Vec<_> = parts.collect();
     let case = if cfg!(windows) { "(?i)" } else { "" };
@@ -719,7 +722,12 @@ mod tests {
         }
         // As a URI spells it.
         let pattern = home_pattern(Path::new("/home/Jörg X")).unwrap();
-        for form in ["/home/Jörg X", "/home/J%C3%B6rg%20X"] {
+        for form in [
+            "/home/Jörg X",
+            "/home/J%C3%B6rg%20X",
+            "/home/J%C3%B6rg X",
+            "/hom%65/Jörg%20X",
+        ] {
             assert_eq!(hide(&pattern, form), "~");
         }
     }
