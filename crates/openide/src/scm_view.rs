@@ -148,6 +148,29 @@ fn commit_form(s: &Ide, idle: bool, k: &Kit) -> El {
 }
 
 pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
+    let item = |label: &'static str, id: &'static str| {
+        MenuItem::new(label)
+            .key(format!("scm/menu/{id}"))
+            .on_select_tx(move |s: &mut Ide, tx: &mut Tx| {
+                s.menu = None;
+                run_command(s, id, tx);
+            })
+    };
+    let tree = &s.scm.tree;
+    let picked = tree.selected().next().and_then(|id| tree.get(id));
+    // Around the pane in every state: Rune takes the keyboard from an element whose place changes.
+    let menu = context_menu("scm/menu", pane(s, k), s.menu_of(Side::Scm));
+    let menu = match picked.is_some_and(|row| row.staged) {
+        true => menu.item(item("Unstage", "git.unstage")),
+        false => menu
+            .item(item("Stage", "git.stage"))
+            .item(item("Discard", "git.clean").danger(true)),
+    };
+    let menu = menu.on_close(|s: &mut Ide| s.menu = None);
+    menu.build(k, layer).grow(1.0).min_h(0.0)
+}
+
+fn pane(s: &Ide, k: &'static Kit) -> El {
     let mut title = side_title("Source Control", k);
     let pane = col().w_full().h_full();
     let line = |t: String, color| {
@@ -243,25 +266,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) -> El {
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
-    let pane = pane.child(tree).children(more);
-    let item = |label: &'static str, id: &'static str| {
-        MenuItem::new(label)
-            .key(format!("scm/menu/{id}"))
-            .on_select_tx(move |s: &mut Ide, tx: &mut Tx| {
-                s.menu = None;
-                run_command(s, id, tx);
-            })
-    };
-    let picked = scm.tree.selected().next().and_then(|id| scm.tree.get(id));
-    let menu = context_menu("scm/menu", pane, s.menu_of(Side::Scm));
-    let menu = match picked.is_some_and(|row| row.staged) {
-        true => menu.item(item("Unstage", "git.unstage")),
-        false => menu
-            .item(item("Stage", "git.stage"))
-            .item(item("Discard", "git.clean").danger(true)),
-    };
-    let menu = menu.on_close(|s: &mut Ide| s.menu = None);
-    menu.build(k, layer).grow(1.0).min_h(0.0)
+    pane.child(tree).children(more)
 }
 
 /// The change over the editor. `bars`: the messages above the editor, which must stay in sight.

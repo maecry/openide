@@ -950,4 +950,43 @@ mod tests {
         s.skipped = 0;
         assert_eq!(s.status().unwrap(), "No results");
     }
+
+    /// Rune gives the keyboard to an editor if what has it goes, and then typing goes into a file.
+    #[test]
+    fn the_keyboard_stays_as_the_results_or_the_folder_go() {
+        let mut f = fixture();
+        f.open("a.txt");
+        f.ide.side = Side::Search;
+        search(&mut f, "needle");
+        let mut rt = crate::testing::live_window(f.ide);
+        let at = |rt: &mut rune::Runtime<Ide>, key: &'static str| {
+            for _ in 0..3 {
+                rt.update(|_, _| ());
+                rt.frame(0.3);
+            }
+            rt.update(move |_, tx| {
+                assert!(tx.focus_within(key), "{key}: it is at {:?}", tx.focused())
+            });
+        };
+        rt.update(|_, tx| tx.focus("search/tree", false));
+        at(&mut rt, "search/tree");
+        rt.update(|s, _| s.search.query = TextEdit::new("nowhere"));
+        rt.update(|s, tx| run_command(s, "openide.search.run", tx));
+        at(&mut rt, "search/query");
+
+        rt.update(|s, tx| run_command(s, "workbench.view.explorer", tx));
+        at(&mut rt, "explorer/tree");
+        rt.update(|s, tx| run_command(s, "workbench.action.closeFolder", tx));
+        for _ in 0..3 {
+            rt.update(|_, _| ());
+            rt.frame(0.3);
+        }
+        rt.update(|s, tx| {
+            assert!(
+                s.folder.is_none() && tx.focused().is_none(),
+                "{:?}",
+                tx.focused()
+            )
+        });
+    }
 }

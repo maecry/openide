@@ -920,6 +920,26 @@ impl Ide {
         }));
     }
 
+    /// If what has the keyboard in the side bar is about to leave: Rune would give it to an editor,
+    /// of the other group too, and what is typed next would go into that file.
+    fn keep_in_side(&mut self) {
+        let (scm, search) = (&self.scm, &self.search);
+        let to = match self.back {
+            "explorer/tree" | "search/query" | "search/replace" | "search/include"
+            | "search/exclude" | "search/tree" | "scm/tree" | "scm/message"
+                if self.folder.is_none() =>
+            {
+                Effect::Blur
+            }
+            "scm/tree" | "scm/message" if !scm.used => Effect::Focus("scm/show"),
+            "scm/tree" if scm.status.entries.is_empty() => Effect::Focus("scm/refresh"),
+            "scm/message" if !scm.seen || scm.error.is_some() => Effect::Focus("scm/refresh"),
+            "search/tree" if search.files.is_empty() => Effect::Focus("search/query"),
+            _ => return,
+        };
+        self.effects.push(to);
+    }
+
     /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it
     /// before the field loses the keyboard, which would create or rename the file. False if none
     /// was typed.
@@ -1431,6 +1451,10 @@ impl Ide {
                 }
                 // An empty group has nothing to take it, and it must not stay in the other's text.
                 Effect::Focus(EDITOR) if self.groups.split && self.active.is_none() => tx.blur(),
+                // They went while a question was open.
+                Effect::Focus("scm/tree") if self.scm.status.entries.is_empty() => {
+                    tx.focus("scm/refresh", false)
+                }
                 Effect::Focus(key) => {
                     if key == terminal_view::VIEW {
                         // The tree would take the name as it loses the keyboard.
@@ -1642,6 +1666,7 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     }
     if matches!(s.overlay, Overlay::None) && !in_menus {
         s.keep_in_list();
+        s.keep_in_side();
     }
     // Nowhere is not elsewhere: the find bar is about to get it, or Escape took it.
     let left = s.left && !s.settling && !s.writing() && tx.focused().is_some();

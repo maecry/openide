@@ -2986,4 +2986,75 @@ mod tests {
         rt.frame(0.1);
         rt.update(|_, tx| assert!(tx.focus_within("scm/refresh")));
     }
+
+    /// Two groups, the right one in use. Rune gives the keyboard to something else if what has it
+    /// goes, and an editor that gets it takes the group along.
+    fn two_groups(mut ide: Ide, root: &Path) -> rune::Runtime<Ide> {
+        ide.open_file(&root.join("a.txt"));
+        ide.open_file(&root.join("b.txt"));
+        assert!(Commands::run(&mut ide, "workbench.action.splitEditor"));
+        let mut rt = crate::testing::live_window(ide);
+        rt.update(|_, tx| tx.focus("editor2/code", false));
+        rt.frame(0.3);
+        assert!(rt.state.groups.split && rt.state.groups.focused == 1);
+        rt
+    }
+
+    fn keyboard_at(rt: &mut rune::Runtime<Ide>, key: &'static str) {
+        for _ in 0..3 {
+            rt.update(|_, _| ());
+            rt.frame(0.3);
+        }
+        rt.update(move |s, tx| {
+            assert!(tx.focus_within(key), "{key}: it is at {:?}", tx.focused());
+            assert_eq!(s.groups.focused, 1);
+        });
+    }
+
+    fn wait_in(rt: &mut rune::Runtime<Ide>, want: &[&str]) {
+        poll_until(&mut rt.state, |s| {
+            s.scm.busy.is_none() && s.scm.seen && ids(s) == want
+        });
+    }
+
+    #[test]
+    fn the_keyboard_stays_as_the_first_changes_come() {
+        let Some(f) = fixture() else { return };
+        f.write("a.txt", "2\n");
+        let mut rt = two_groups(f.ide, f.dir.path());
+        rt.update(|s, tx| crate::app::run_command(s, "workbench.view.scm", tx));
+        keyboard_at(&mut rt, "scm/refresh");
+        wait_in(&mut rt, &["changed:a.txt"]);
+        keyboard_at(&mut rt, "scm/refresh");
+        assert!(rt.find("scm/tree").is_some());
+    }
+
+    #[test]
+    fn the_keyboard_stays_as_the_last_change_goes() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "2\n");
+        f.show(&["changed:a.txt"]);
+        let mut rt = two_groups(f.ide, f.dir.path());
+        // Typing a message while an agent undoes the change.
+        rt.update(|_, tx| tx.focus("scm/message", false));
+        keyboard_at(&mut rt, "scm/message");
+        git(&f.repo, &["checkout", "a.txt"]);
+        wait_in(&mut rt, &[]);
+        keyboard_at(&mut rt, "scm/message");
+        fs::write(f.dir.path().join("a.txt"), "3\n").unwrap();
+        wait_in(&mut rt, &["changed:a.txt"]);
+        keyboard_at(&mut rt, "scm/message");
+        // The tree itself goes.
+        rt.update(|_, tx| tx.focus("scm/tree", false));
+        keyboard_at(&mut rt, "scm/tree");
+        rt.update(|s, tx| {
+            s.scm.tree.select("changed:a.txt");
+            crate::app::run_command(s, "git.clean", tx);
+        });
+        rt.frame(0.3);
+        click(&mut rt, "confirm/openide.git.confirmDiscard");
+        rt.frame(0.3);
+        wait_in(&mut rt, &[]);
+        keyboard_at(&mut rt, "scm/refresh");
+    }
 }
