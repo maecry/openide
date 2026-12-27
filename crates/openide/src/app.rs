@@ -525,7 +525,14 @@ impl Ide {
             self.notice.clone_from(&self.cfg_error);
             return false;
         }
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
+        let saved = Config::load(&self.cfg_path).and_then(|disk| {
+            // Every answer is on the disk already, so what is not there was taken away since, and must
+            // not come back: it lets programs run.
+            self.cfg.language_server_folders = disk.language_server_folders;
+            self.check_servers();
+            self.cfg.save(&self.cfg_path)
+        });
+        if let Err(e) = saved {
             self.notice = Some(format!("Could not save the settings: {e}"));
             return false;
         }
@@ -609,7 +616,9 @@ impl Ide {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                 self.notice = Some(format!("Could not make {}: {e}", path.display()));
             }
-            _ => self.open_for_user(&path),
+            _ => {
+                self.open_for_user(&path);
+            }
         }
     }
 
@@ -638,12 +647,15 @@ impl Ide {
     }
 
     /// `open_file` for something the user chose. The keyboard goes to the editor only if the file
-    /// opened: otherwise the editor shows another document, which must not get the typing.
-    pub fn open_for_user(&mut self, path: &Path) {
+    /// opened: otherwise the editor shows another document, which must not get the typing. Whether it
+    /// did; the notice does not tell, as it may be about the file's language server.
+    pub fn open_for_user(&mut self, path: &Path) -> bool {
         self.open_file(path);
-        if let (None, Some(i)) = (&self.notice, self.active) {
-            self.brought_up(i);
-        }
+        let (None, Some(i)) = (&self.notice, self.active) else {
+            return false;
+        };
+        self.brought_up(i);
+        true
     }
 
     /// The user came to tab `i`, which is in front now, to work in it.
@@ -1031,7 +1043,8 @@ impl Ide {
     pub fn reopen_tab(&mut self) {
         while let Some(path) = self.closed.pop() {
             if path.is_file() && self.docs.iter().all(|d| d.path != path) {
-                return self.open_for_user(&path);
+                self.open_for_user(&path);
+                return;
             }
         }
     }

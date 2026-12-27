@@ -339,8 +339,10 @@ impl Ide {
             return;
         };
         let (path, hit) = (file.path.clone(), file.hits[hit].clone());
-        self.open_for_user(&path);
-        let (None, Some(doc)) = (&self.notice, self.active_doc()) else {
+        if !self.open_for_user(&path) {
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
             return;
         };
         let line = doc.text.text.split('\n').nth(hit.line).unwrap_or_default();

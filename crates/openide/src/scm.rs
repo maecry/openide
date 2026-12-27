@@ -1154,7 +1154,9 @@ impl Ide {
         let ws = Workspace::new(root).map_err(|e| e.to_string());
         // Refuses what leads out of the folder.
         match ws.and_then(|ws| ws.resolve(&shown.path)) {
-            Ok(path) => self.open_for_user(&path),
+            Ok(path) => {
+                self.open_for_user(&path);
+            }
             Err(e) => self.notice = Some(format!("Could not open the file: {}", visible(&e))),
         }
     }

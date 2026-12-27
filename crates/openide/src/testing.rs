@@ -89,9 +89,13 @@ pub(crate) fn place(rt: &mut rune::Runtime<Ide>) -> Place {
 
 /// Polls as the window does, until `done` or five seconds have passed.
 pub(crate) fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
+    poll_for(ide, 5, done);
+}
+
+pub(crate) fn poll_for(ide: &mut Ide, seconds: u64, done: impl Fn(&Ide) -> bool) {
     let start = Instant::now();
     while !done(ide) {
-        assert!(start.elapsed().as_secs() < 5, "nothing arrived");
+        assert!(start.elapsed().as_secs() < seconds, "nothing arrived");
         poll(ide);
         std::thread::sleep(Duration::from_millis(10));
     }

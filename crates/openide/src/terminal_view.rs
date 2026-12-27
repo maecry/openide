@@ -203,8 +203,7 @@ impl Ide {
         let Some(file) = bases.map(|b| b.join(path)).find(|p| p.is_file()) else {
             return false;
         };
-        self.open_for_user(&file);
-        if self.notice.is_none()
+        if self.open_for_user(&file)
             && let Some(line) = line
         {
             self.go_to(line as usize, 1);
@@ -981,6 +980,17 @@ mod tests {
         assert!(ide.docs.is_empty() && ide.notice.is_none());
         assert!(ide.open_terminal_link("a.txt", Some(2)));
         assert_eq!(ide.docs[0].text.focus, 4);
+        // Also with a notice about the file's language server.
+        std::fs::write(dir.path().join("a.rs"), "one\ntwo\n").unwrap();
+        ide.open_folder(dir.path().to_owned());
+        ide.cfg.language_servers = vec![openide_agent::config::ServerConfig {
+            command: "tools/x".into(),
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        }];
+        assert!(ide.open_terminal_link("a.rs", Some(2)));
+        assert!(ide.notice.is_some());
+        assert_eq!(ide.active_doc().unwrap().text.focus, 4);
     }
 
     #[test]

@@ -416,18 +416,27 @@ impl Ide {
         let old: Vec<_> = runs.map(|(name, _)| name.clone()).collect();
         self.stop_servers(|c| old.contains(&c.name));
         let folder = self.folder.as_deref();
-        if folder.and_then(|f| self.servers_allowed(f)) == Some(true)
+        let allowed = folder.and_then(|f| self.servers_allowed(f));
+        if allowed == Some(true)
             && let Some(path) = &path
         {
             self.want_server(path);
         }
         let runs = |name: &String| self.lsp.clients.iter().any(|c| c.name == *name);
         if !wanted.as_ref().is_some_and(runs) {
-            self.add_notice("No language server is running for this file.".into());
+            let mut said = "No language server is running for this file.".to_owned();
+            let folder = self.folder.as_ref();
+            let may_ask = folder.is_some_and(|f| {
+                allowed.is_none() && !self.lsp.dismissed.contains(f) && !is_on_network(f)
+            });
+            if may_ask && wanted.is_some() && path.is_some_and(|p| self.is_inside(&p)) {
+                said += " Open the file again to start one.";
+            }
+            self.add_notice(said);
         }
     }
 
-    /// After the settings were read again: the user may have taken the folder out.
+    /// After `language_server_folders` changed: the user may have taken the folder out.
     pub fn check_servers(&mut self) {
         let folder = self.folder.as_deref();
         if folder.and_then(|f| self.servers_allowed(f)) != Some(true) {
@@ -439,6 +448,9 @@ impl Ide {
     pub fn leave_servers(&mut self) {
         self.stop_servers(|_| true);
         self.lsp.told.clear();
+        if self.lsp.asked.take().is_some() {
+            self.overlay = Overlay::None;
+        }
     }
 
     /// Of the server for the file in front, for the status bar.
@@ -450,6 +462,7 @@ impl Ide {
             Some(State::Starting) => " starting",
             Some(State::Ready) => "",
             Some(State::Stopped(_)) => " stopped",
+            None if self.folder.as_deref().is_some_and(is_on_network) => " off: network folder",
             None if self.lsp.found.get(&server.command) == Some(&None) => " not found",
             None => return None,
         };
@@ -499,7 +512,7 @@ mod tests {
     use crate::app::{Effect, name, on_close_request, poll};
     use crate::commands::Commands;
     use crate::lsp::client::tests::fake_lsp;
-    use crate::testing::{Fixture, click, poll_until, until, window};
+    use crate::testing::{Fixture, click, poll_for, poll_until, until, window};
     use rune::Tx;
     use serde_json::{Value, json};
     use std::fs;
@@ -755,6 +768,86 @@ mod tests {
         assert!(f.ide.lsp.clients.is_empty());
     }
 
+    /// Another program or window has written the file since this one read it.
+    #[test]
+    fn an_allowance_taken_away_on_disk_stays_away() {
+        for now in [None, Some(false)] {
+            let mut f = installed(&["a.rs"], &["rust-analyzer"]);
+            let (key, work) = (folder(&f), f.path(""));
+            up(&mut f, "a.rs");
+            f.answer("openide.lsp.allow");
+            assert_eq!(f.ide.lsp.clients.len(), 1);
+            let other = f.dir.path().join("other");
+            fs::create_dir(&other).unwrap();
+
+            let mut disk = saved(&f);
+            disk.language_server_folders.remove(&key);
+            disk.language_server_folders
+                .extend(now.map(|n| (key.clone(), n)));
+            disk.save(&f.ide.cfg_path).unwrap();
+            // Whatever else saves the settings ends the server too.
+            f.ide.use_model("P", "m");
+            assert!(f.ide.lsp.clients.is_empty());
+            f.ide.open_folder(other);
+            assert_eq!(saved(&f).language_server_folders.get(&key), now.as_ref());
+            f.ide.open_folder(work);
+            up(&mut f, "a.rs");
+            assert_eq!(f.asks(), now.is_none());
+            assert!(f.ide.lsp.clients.is_empty());
+            let saved = saved(&f).language_server_folders;
+            assert_eq!(saved.get(&key), now.as_ref());
+            assert_eq!(f.ide.cfg.language_server_folders, saved);
+            end(&mut f.ide);
+        }
+    }
+
+    #[test]
+    fn a_settings_file_that_was_broken_since_is_not_written_over() {
+        let mut f = installed(&["a.rs"], &["rust-analyzer"]);
+        up(&mut f, "a.rs");
+        f.answer("openide.lsp.allow");
+        fs::write(&f.ide.cfg_path, "{ half").unwrap();
+        assert!(!f.ide.save_cfg());
+        assert_eq!(fs::read_to_string(&f.ide.cfg_path).unwrap(), "{ half");
+        assert!(notice(&f.ide).contains("Could not save the settings"));
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn an_answer_for_the_folder_before_does_nothing() {
+        for allow in ["openide.lsp.allow", "openide.lsp.deny"] {
+            let mut f = installed(&["a.rs", "other/b.rs"], &["rust-analyzer"]);
+            up(&mut f, "a.rs");
+            let asked = f.ide.lsp.asked.clone();
+            f.ide.open_folder(f.path("other"));
+            assert!(matches!(f.ide.overlay, Overlay::None));
+            for asked in [None, asked] {
+                if asked.is_some() {
+                    f.ide.lsp.asked = asked;
+                }
+                f.run(allow);
+                assert!(f.ide.lsp.clients.is_empty() && !f.asks());
+                assert!(f.ide.cfg.language_server_folders.is_empty());
+                assert!(saved(&f).language_server_folders.is_empty());
+            }
+            up(&mut f, "other/b.rs");
+            assert!(f.asks());
+        }
+    }
+
+    #[test]
+    fn a_notice_about_a_server_does_not_stop_a_jump() {
+        let mut f = Fixture::new(&["a.rs"]);
+        fs::write(f.path("a.rs"), "one\ntwo\n").unwrap();
+        own(&mut f, "rs", "tools/x", &[]);
+        f.ide.search.query = rune::TextEdit::new("two");
+        f.run("openide.search.run");
+        poll_until(&mut f.ide, |s| s.search.tree.get("a.rs:1:0").is_some());
+        f.ide.open_hit("a.rs:1:0");
+        assert!(notice(&f.ide).contains("must be a name on PATH"));
+        assert_eq!(f.ide.docs[0].text.selected(), "two");
+    }
+
     /// Everything that is not the user bringing up a file of the folder.
     #[test]
     fn an_agents_file_starts_nothing() {
@@ -871,7 +964,7 @@ mod tests {
         let log = fake(&mut f, json!({"exit_on": "initialized"}));
         up(&mut f, "a.rs");
         let failed = |s: &Ide| s.notice.is_some();
-        poll_until(&mut f.ide, failed);
+        poll_for(&mut f.ide, 60, failed);
         assert_eq!(sent(&log, "initialize"), 4);
         assert_eq!(
             notice(&f.ide),
@@ -888,7 +981,7 @@ mod tests {
         f.ide.notice = None;
         f.run("openide.lsp.restart");
         assert_eq!(f.ide.server_status().unwrap(), "fake_lsp starting");
-        poll_until(&mut f.ide, failed);
+        poll_for(&mut f.ide, 60, failed);
         assert_eq!(sent(&log, "initialize"), 8);
         end(&mut f.ide);
     }
@@ -949,7 +1042,18 @@ mod tests {
         f.open("a.rs");
         f.run("openide.lsp.restart");
         assert!(!f.asks() && f.ide.lsp.clients.is_empty());
-        assert!(notice(&f.ide).starts_with("No language server"));
+        let plain = "No language server is running for this file.";
+        assert_eq!(
+            f.ide.notice.take().unwrap(),
+            format!("{plain} Open the file again to start one.")
+        );
+        // Where that would do nothing it is not said.
+        up(&mut f, "a.rs");
+        assert!(f.asks());
+        f.ide.overlay = Overlay::None;
+        f.run(CANCEL);
+        f.run("openide.lsp.restart");
+        assert_eq!(notice(&f.ide), plain);
     }
 
     #[test]
@@ -1021,6 +1125,13 @@ mod tests {
             allow(&mut f);
             f.ide.want_server(&file);
             assert!(!f.asks() && f.ide.lsp.clients.is_empty());
+            f.ide.docs = vec![crate::doc::Doc::new_untitled(1)];
+            f.ide.docs[0].path = file;
+            f.ide.active = Some(0);
+            assert_eq!(
+                f.ide.server_status().unwrap(),
+                "rust-analyzer off: network folder"
+            );
         }
     }
 

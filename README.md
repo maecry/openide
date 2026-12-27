@@ -151,9 +151,9 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 | `.c` `.h` `.cc` `.cpp` `.cxx` `.hpp` `.hh` | `clangd` |
 
 - **OpenIDE asks once for each folder**, before the first server starts there, because a language server may run code from the folder, such as build scripts. The question names the server that is about to start, but **Start counts for the folder and so for all servers**: another one, for files of another kind, starts later without a question. A folder inside an allowed one is asked about by itself. Escape answers nothing, and the question comes again after the next start.
-- The answers are in `config.json` under `language_server_folders`: the path of each folder with `true` or `false`. Change or remove one there and save the file in OpenIDE. Without `true`, the servers of the open folder end at once; without an entry it is asked about again.
+- The answers are in `config.json` under `language_server_folders`: the path of each folder with `true` or `false`. Change or remove one there and save the file in OpenIDE. Without `true`, the servers of the open folder end at once; without an entry it is asked about again. What another program or another OpenIDE window changes there counts as soon as this window saves any setting or opens a folder. If Start could not be written because the settings file was unreadable, the folder stays allowed until OpenIDE ends, also if the file is repaired without the entry.
 - A server starts only for a file you go to yourself, never for one that an agent changed and follow mode shows, and not for untitled files and files outside the folder. A program that is in the open folder is never started as a server, even if the `PATH` leads there.
-- The status bar shows the server of the file in front, left of the language: its name, with `starting`, `stopped` or `not found`. One that stops is started again by itself, up to three times within three minutes. After that, or once you have installed a missing one, run Restart Language Server in the command palette. It does nothing in a folder you have not allowed.
+- The status bar shows the server of the file in front, left of the language: its name, with `starting`, `stopped` or `not found`. One that stops is started again by itself, up to three times within three minutes. After that, or once you have installed a missing one, run Restart Language Server in the command palette. In a folder that was not asked about yet it starts nothing: open the file again, and OpenIDE asks.
 - To use another server or other arguments, add it to `config.json`. These entries come before the table, and an empty `command` switches the server for those extensions off:
 
 ```json
@@ -167,7 +167,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - Servers run with your rights, but without the variables that hold the keys of your providers.
 - A server may miss changes made outside the editor until the file is opened or the server is restarted.
 - Closing the window ends the servers. One that does not listen holds the window up for about four seconds, five at most.
-- In a folder on a network drive no server starts.
+- In a folder on a network drive, or one of WSL (`\\wsl$`, `\\wsl.localhost`), no server starts, and the status bar says `off: network folder`.
 
 **Known limits:**
 
@@ -189,7 +189,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - With auto save on, a file that Replace All or Ctrl+I changed in the editor is saved soon after like any other edit.
 - Tidying on save also removes the two spaces that make a line break in Markdown. It is off unless you turn it on.
 - Font size and line wrapping count for the editor and for the diffs of follow mode. The agent's questions, the review of a Ctrl+I edit, the chat and the terminal keep their own size.
-- With two OpenIDE windows open, a setting changed in one replaces what the other saved since the first one started.
+- With two OpenIDE windows open, a setting changed in one replaces what the other saved since the first one started. Only the answers about language servers are taken from the file each time.
 - Untitled files and files outside the open folder are not searched by Ctrl+Shift+F and not followed. A change that another program makes to a file outside the folder shows when you come back to the window.
 - Untitled files are not kept when OpenIDE closes; it asks first.
 - Only the folder that was open last gets its tabs back, at most 100 and 20 MB of text, and only if OpenIDE was closed properly: after a crash it starts without tabs. Starting with a file or another folder opens without the last tabs and forgets them. The paths of the open files are kept in the settings file, also of files outside the folder. A file that is gone, cannot be edited, is now a link, or lies on a network drive outside the folder is left out without a message.

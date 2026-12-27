@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn an_alt_code_is_no_key() {
         let (f, mut rt) = editing();
-        rt.update(|s, _| s.open_for_user(&f.path("b.txt")));
+        rt.update(|s, _| _ = s.open_for_user(&f.path("b.txt")));
         rt.frame(0.3);
         let alt = Mods {
             alt: true,
