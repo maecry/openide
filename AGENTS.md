@@ -115,7 +115,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
   `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
   Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
-- Kept free for commands to come, as in VS Code: Alt+F12, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
+- Kept free for commands to come, as in VS Code: Alt+F12, `Ctrl+.`, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
   Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
@@ -394,6 +394,11 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   through `transport::short` or `fit`, Markdown and code through `fit_layout`, which keeps the lines.
 - `lsp/jump.rs` has the card about a word, definitions, references and Go Back. **A path from a server is not touched** (`exists`, `canonicalize`, reading a line for a list) before the user goes there: it may name a
   file of another computer, and a look at that sends Windows' credentials there. All go through `Ide::may_open`: inside by `problems::below`, a network path refused, any other local one only for a jump of the user.
+- `lsp/edits.rs` has rename and format. **A server's edit is refused whole or made whole**, never without a file. The places of a rename are never clamped (`apply_exact`); those of a format past the end
+  of a line or the text count as that end, as the protocol says (`apply`). A closed file with a byte order mark is refused for a place in its first line: servers differ in whether they count the mark. As the answer comes: `file_edits` (bounds, no file operations, `below`, no `.git`), the
+  settings files, links (`bulk::is_behind_link`, from the root down), texts and versions of open documents, times of closed ones, exact places in open ones. Closed files are read only after the user's answer:
+  `bulk_edit(RENAME, ..)` runs `bulk::check` over all of them on a thread before the first is written. A `FileEdit` without a `matcher` must fit exactly.
+- `Lsp::edits_for` is the document that such an answer is awaited for. `Client` gives no event for a request that is lost, so `check_edits` (each `pump_lsp`) sees that none waits any more and says so.
 - The places to go back to are `Ide::places_back` (`Ide::back` is where the keyboard was). A new command that takes the user elsewhere calls `Ide::note_place()` just before it.
 - Every key drops a definition or references still on their way (`Ide::forget_jump` in `app::on_key`). What needs an answer after a key must not be asked with those `Ask`s.
 - After a change of tab the editor before stays for about 0.3 s, fading out, with its highlights: scroll in `Ide::front_key()`, not in `editor/body`, or Rune takes the highlight of the wrong one.

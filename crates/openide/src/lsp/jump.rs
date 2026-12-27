@@ -134,8 +134,17 @@ fn is_jump(ask: &Ask) -> bool {
     matches!(ask, Ask::Definition { .. } | Ask::References { .. })
 }
 
+/// At the end of a word, the byte of its last letter: a caret there is about that word.
+pub(super) fn on_word(text: &str, at: usize) -> usize {
+    let before = text[..at].chars().next_back().filter(|c| is_word(*c));
+    match text[at..].starts_with(is_word) {
+        true => at,
+        false => at - before.map_or(0, char::len_utf8),
+    }
+}
+
 /// The word around a byte, or the sign there. `None` for a space.
-fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
+pub(super) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let rest = text.get(at..)?;
     let c = rest.chars().next().filter(|c| !c.is_whitespace())?;
     if !is_word(c) {
@@ -366,7 +375,7 @@ impl Ide {
     }
 
     /// But not in place of what says that a file was not saved.
-    fn say(&mut self, said: String) {
+    pub(super) fn say(&mut self, said: String) {
         if self.failed_save().is_none() {
             self.notice = Some(said);
         }
@@ -520,12 +529,7 @@ impl Ide {
     pub fn show_hover(&mut self) {
         self.close_hover();
         let Some(doc) = self.shown_doc() else { return };
-        let (text, mut at) = (&doc.text.text, doc.text.focus);
-        // At the end of a word it is about that.
-        let before = text[..at].chars().next_back().filter(|c| is_word(*c));
-        if !text[at..].starts_with(is_word) {
-            at -= before.map_or(0, char::len_utf8);
-        }
+        let at = on_word(&doc.text.text, doc.text.focus);
         self.ask_hover(at, Instant::now());
     }
 

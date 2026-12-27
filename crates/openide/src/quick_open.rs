@@ -1,5 +1,5 @@
 //! The box at the top of the window: go to a file, run a command, go to a line, pick a model, a
-//! branch, or one of the places that a language server named.
+//! branch, one of the places that a language server named, or a new name for a symbol.
 
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
 use crate::icons::for_file;
+use crate::lsp::edits::new_name;
 use crate::settings;
 
 /// More rows than anyone scrolls through; typing narrows them.
@@ -98,8 +99,8 @@ pub struct Picker {
 }
 
 pub struct Row {
-    /// What `choose` gets: a path, a command id, a place in the file, a model's index, a branch, or the index
-    /// of a place in `Lsp::places`.
+    /// What `choose` gets: a path, a command id, a place in the file, a model's index, a branch, the index of
+    /// a place in `Lsp::places`, or a symbol's new name.
     pub id: String,
     pub label: String,
     pub detail: String,
@@ -240,6 +241,15 @@ impl Ide {
                     .collect()
             }
             Overlay::Places(p) => self.place_rows(&p.input.text, MAX_ROWS),
+            Overlay::RenameSymbol(p) => new_name(&p.input.text)
+                .map(|name| Row {
+                    id: name.to_owned(),
+                    label: format!("Rename to {}", visible(name)),
+                    detail: String::new(),
+                    keys: None,
+                })
+                .into_iter()
+                .collect(),
             _ => return,
         };
         if let Some(p) = self.picker_mut() {
@@ -255,7 +265,8 @@ impl Ide {
             | Overlay::GoToLine(p)
             | Overlay::Models(p)
             | Overlay::Branches(p)
-            | Overlay::Places(p) => Some(p),
+            | Overlay::Places(p)
+            | Overlay::RenameSymbol(p) => Some(p),
             _ => None,
         }
     }
@@ -344,6 +355,10 @@ pub fn choose(s: &mut Ide, id: &str) {
             // The row that says how many more there are.
             Err(_) => s.overlay = Overlay::Places(p),
         },
+        Overlay::RenameSymbol(_) => {
+            s.effects.push(Effect::Focus(EDITOR));
+            s.rename_symbol(id);
+        }
         other => s.overlay = other,
     }
 }
@@ -392,6 +407,7 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
             (p, "Switch to a branch", empty)
         }
         Overlay::Places(p) => (p, "Go to one of these places", "No matching places"),
+        Overlay::RenameSymbol(p) => (p, "New name", "Type a name of at most 200 bytes"),
         _ => return,
     };
     let files = matches!(s.overlay, Overlay::QuickOpen(_));
