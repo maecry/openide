@@ -77,6 +77,8 @@ pub enum GitError {
     NoRepository,
     Timeout,
     TooLong,
+    /// The answer is not UTF-8.
+    NotText,
     /// What git said, fit to be shown.
     Failed(String),
 }
@@ -552,7 +554,7 @@ pub fn blob(repo: &Repo, rev: &str, path: &str) -> Result<Option<String>, GitErr
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, GitError> {
-    String::from_utf8(bytes).map_err(|_| failed("not UTF-8 text"))
+    String::from_utf8(bytes).map_err(|_| GitError::NotText)
 }
 
 #[cfg(test)]
@@ -707,7 +709,7 @@ mod tests {
         assert_eq!(blob("HEAD", "none"), Ok(None));
         assert_eq!(blob("", "none"), Ok(None));
         assert_eq!(blob("HEAD", "big"), Err(GitError::TooLong));
-        assert!(matches!(blob("HEAD", "odd"), Err(GitError::Failed(_))));
+        assert_eq!(blob("HEAD", "odd"), Err(GitError::NotText));
 
         testing::git(&repo, &["checkout", "--detach"]);
         let short = testing::git(&repo, &["rev-parse", "--short", "HEAD"]);

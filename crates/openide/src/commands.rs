@@ -47,7 +47,8 @@ pub fn clash(a: &str, b: &str) -> bool {
     PLACES.iter().any(|&p| applies(a, p) && applies(b, p))
 }
 
-/// Whether a command is about the text in front, so that a change over the editor has to go.
+/// Whether a command is about the text in front, so that a change over the editor has to go first.
+/// Not for one that writes or loses text, see `acts_unseen`.
 fn about_text(id: &str) -> bool {
     matches!(
         id,
@@ -56,8 +57,19 @@ fn about_text(id: &str) -> bool {
             | "editor.action.nextMatchFindAction"
             | "editor.action.previousMatchFindAction"
             | "workbench.action.gotoLine"
-            | "workbench.action.files.revert"
             | "openide.inlineEdit.start"
+    )
+}
+
+/// Whether a command does something to the document in front that the user has to see before. While
+/// a change covers that document, it only closes the change.
+fn acts_unseen(id: &str) -> bool {
+    matches!(
+        id,
+        "workbench.action.files.save"
+            | "workbench.action.files.saveAs"
+            | "workbench.action.files.revert"
+            | "workbench.action.closeActiveEditor"
     )
 }
 
@@ -120,10 +132,6 @@ impl Commands {
         });
         add("workbench.action.files.revert", "Revert File", Ide::revert);
         add("workbench.action.closeActiveEditor", "Close Editor", |s| {
-            // The tab in front is out of sight.
-            if s.target.is_none() && s.scm.shown.is_some() {
-                return s.close_change();
-            }
             if let Some(i) = s.take_target_or_active() {
                 s.close_tab(i);
                 // Elsewhere the next Delete is for a file, not for text.
@@ -410,6 +418,11 @@ impl Commands {
         else {
             return false;
         };
+        // With a target it is the answer to a question, which names the document.
+        if acts_unseen(id) && app.target.is_none() && app.scm.shown.is_some() {
+            app.close_change();
+            return true;
+        }
         if about_text(id) {
             app.scm.shown = None;
         }

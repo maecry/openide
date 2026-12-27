@@ -280,7 +280,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `Row::entry` is a place in `Status::entries`: change both together, through `rows`. For a group it is the count. Row ids are raw paths of git; show them through `visible`.
 - While `Scm::shown` is set, all of `editor/pane` but the cover and the message bars is `.inert()`, which drops the keyboard and refuses it, and keeps the scroll position.
   `Effect::Focus("editor/code")` then goes to `scm/close-diff`. Whatever sets `Ide::active` other than through `show_tab` sets `scm.shown = None` too, and a
-  command about the text in front belongs in `commands::about_text`.
+  command about the text in front belongs in `commands::about_text`, or, if it writes or loses text, in `commands::acts_unseen`, which only closes the change.
+  What takes the selection of the document in front must not take it then (`AgentPanel`'s context, `find_in_files`).
 - `Changes::git` can come with no paths at all: a batch is not always about files.
 - In a test, state changed past `rt.update` does not run the view again: call `rt.update(|_, _| ())` before `rt.frame`.
 

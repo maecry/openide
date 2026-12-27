@@ -180,8 +180,14 @@ pub fn change_view(s: &Ide, bars: Vec<El>, k: &Kit) -> Option<El> {
         .child(row().grow(1.0))
         .child(open)
         .child(close);
-    let note = shown.note.as_ref().map(|note| {
-        text(note.clone())
+    let waits = s
+        .scm
+        .diff
+        .files()
+        .is_empty()
+        .then_some("Reading the change");
+    let note = shown.note.as_deref().or(waits).map(|note| {
+        text(note.to_owned())
             .key("scm/note")
             .font(k.ty.ui)
             .color(k.c.text_muted)

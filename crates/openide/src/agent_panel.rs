@@ -708,8 +708,10 @@ impl Ide {
         self.agent.include_selection = active.filter(|_| !self.selection_included());
     }
 
+    /// Nothing while a change of Source Control covers the document: nobody sees what would be sent.
     fn selected_text(&self) -> Option<&str> {
-        let edit = &self.active_doc()?.text;
+        let doc = self.active_doc().filter(|_| self.scm.shown.is_none());
+        let edit = &doc?.text;
         let (a, b) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
         Some(&edit.text[a..b]).filter(|t| !t.is_empty())
     }

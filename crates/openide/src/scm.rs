@@ -5,10 +5,11 @@
 
 use std::fs;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use openide_agent::workspace::Workspace;
 use rune_kit::TreeModel;
@@ -45,6 +46,23 @@ enum Done {
     },
 }
 
+/// Whether there is such a job in the queue, which will see what changes until it is taken out.
+#[derive(Default)]
+struct Waits {
+    head: AtomicBool,
+    status: AtomicBool,
+}
+
+impl Waits {
+    fn of(&self, job: &Job) -> Option<&AtomicBool> {
+        match job {
+            Job::Head => Some(&self.head),
+            Job::Status => Some(&self.status),
+            Job::Diff { .. } => None,
+        }
+    }
+}
+
 type Worker = (Sender<(Job, Repo)>, Receiver<Done>);
 
 /// A row of the tree.
@@ -75,8 +93,7 @@ pub struct Scm {
     /// One for good: a new one starts its `rev` over, and Rune would draw rows of the old one.
     pub diff: DiffState,
     worker: Option<Worker>,
-    /// A `Job::Status` is in the queue, and will see what changed until it is taken out.
-    waits: Arc<AtomicBool>,
+    waits: Arc<Waits>,
 }
 
 impl Default for Scm {
@@ -108,28 +125,50 @@ impl Scm {
     }
 
     fn send(&mut self, job: Job, repo: Repo, wake: Wake) {
-        if job == Job::Status && self.waits.swap(true, Ordering::Relaxed) {
+        let waits = self.waits.of(&job);
+        if waits.is_some_and(|w| w.swap(true, Ordering::Relaxed)) {
             return;
         }
         let waits = self.waits.clone();
         let (jobs, _) = self.worker.get_or_insert_with(|| {
             let (tx, jobs) = channel();
             let (done, rx) = channel();
-            std::thread::spawn(move || work(jobs, done, waits, wake));
+            std::thread::spawn(move || {
+                let wakes = wake.clone();
+                // The channels close with it, which `pump_scm` has to see.
+                catch_unwind(AssertUnwindSafe(|| work(jobs, done, waits, wakes))).ok();
+                wake();
+            });
             (tx, rx)
         });
-        jobs.send((job, repo)).ok();
+        if jobs.send((job, repo)).is_err() {
+            self.lost();
+        }
+    }
+
+    /// The worker is gone, by a mistake in it. The next job starts another.
+    fn lost(&mut self) {
+        let error = "OpenIDE could not read what git says. Press Refresh to try again.";
+        self.worker = None;
+        self.waits = Arc::default();
+        self.seen = true;
+        self.error = Some(error.into());
+        if let Some(shown) = &mut self.shown {
+            shown.note.get_or_insert(error.into());
+        }
     }
 }
 
-fn work(jobs: Receiver<(Job, Repo)>, done: Sender<Done>, waits: Arc<AtomicBool>, wake: Wake) {
+fn work(jobs: Receiver<(Job, Repo)>, done: Sender<Done>, waits: Arc<Waits>, wake: Wake) {
     // What the last status said, for the diffs.
     let mut entries: Vec<Entry> = Vec::new();
     while let Ok((job, repo)) = jobs.recv() {
+        if let Some(waits) = waits.of(&job) {
+            waits.store(false, Ordering::Relaxed);
+        }
         let result = match job {
             Job::Head => Done::Head(git::head(&repo)),
             Job::Status => {
-                waits.store(false, Ordering::Relaxed);
                 let got = git::status(&repo);
                 entries = got.as_ref().map_or(Vec::new(), |s| s.entries.clone());
                 Done::Status(got)
@@ -181,6 +220,8 @@ fn said(e: GitError) -> String {
         GitError::NoRepository => "This folder is not in a git repository.".into(),
         GitError::Timeout => "Git took too long to answer.".into(),
         GitError::TooLong => "There are too many changes to show.".into(),
+        GitError::NotText => "Git did not answer with UTF-8 text.".into(),
+        GitError::Failed(said) if said.trim().is_empty() => "Git failed without saying why.".into(),
         GitError::Failed(said) => said,
     }
 }
@@ -192,7 +233,8 @@ fn blob(repo: &Repo, rev: &str, path: &str) -> Result<String, String> {
     match git::blob(repo, rev, path) {
         Ok(text) => Ok(text.unwrap_or_default()),
         Err(GitError::TooLong) => Err(TOO_LARGE.into()),
-        Err(GitError::Failed(said)) => Err(format!("The changes cannot be shown: {said}")),
+        Err(GitError::NotText) => Err(BINARY.into()),
+        Err(e @ GitError::Failed(_)) => Err(format!("The changes cannot be shown: {}", said(e))),
         Err(e) => Err(said(e)),
     }
 }
@@ -208,6 +250,10 @@ fn on_disk(root: &Path, path: &str) -> Result<String, String> {
     };
     if meta.is_symlink() {
         return Err("This is a link, so its changes are not shown.".into());
+    }
+    // The file is gone: a folder took its place.
+    if meta.is_dir() {
+        return Ok(String::new());
     }
     if !meta.is_file() {
         return Err("This is no file.".into());
@@ -240,9 +286,9 @@ fn compare(
     if !plain(path) || !plain(from) {
         return Err("The file is outside the open folder.".into());
     }
-    // Git tracks no folder but another repository.
-    let meta = repo.root.join(path).symlink_metadata();
-    if meta.is_ok_and(|m| m.is_dir()) {
+    // Not each folder: one can take the place of a file.
+    let inner = repo.root.join(path).join(".git");
+    if inner.symlink_metadata().is_ok() {
         return Err("This is another repository, so its changes are not shown.".into());
     }
     let after = match staged {
@@ -318,7 +364,15 @@ impl Ide {
 
     pub fn pump_scm(&mut self) -> bool {
         let mut hit = false;
-        while let Some(done) = (self.scm.worker.as_ref()).and_then(|(_, rx)| rx.try_recv().ok()) {
+        while let Some((_, rx)) = &self.scm.worker {
+            let done = match rx.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.scm.lost();
+                    return true;
+                }
+            };
             hit = true;
             let scm = &mut self.scm;
             match done {
@@ -650,6 +704,8 @@ mod tests {
         f.write("big.txt", "x".repeat(600_000));
         f.write("bin", b"a\0b");
         f.write("latin", b"a\xff");
+        f.write("image", b"a\xff");
+        git(&f.repo, &["add", "image"]);
         f.write("new.txt", "new\n");
         f.write("long.txt", "x".repeat(9000));
         fs::create_dir(f.dir.path().join("sub")).unwrap();
@@ -658,6 +714,7 @@ mod tests {
         git(&sub, &["init"]);
         f.show(&[
             "staged:a.txt",
+            "staged:image",
             "staged:to.txt",
             "changed:a.txt",
             "changed:big.txt",
@@ -680,6 +737,7 @@ mod tests {
             ("changed:big.txt", TOO_LARGE),
             ("changed:bin", BINARY),
             ("changed:latin", BINARY),
+            ("staged:image", BINARY),
             (
                 "changed:sub/",
                 "This is another repository, so its changes are not shown.",
@@ -696,6 +754,60 @@ mod tests {
         f.ide.scm.shown = None;
         assert_eq!(f.open("changed:a.txt"), (None, true));
         assert_eq!(f.lines(), ["-one", "-staged"]);
+        // A plain folder in its place is no other repository.
+        fs::create_dir(f.dir.path().join("a.txt")).unwrap();
+        f.write("a.txt/x", "x");
+        poll_until(&mut f.ide, |s| ids(s).contains(&"changed:a.txt/x".into()));
+        f.ide.scm.shown = None;
+        assert_eq!(f.open("changed:a.txt"), (None, true));
+        assert_eq!(f.lines(), ["-one", "-staged"]);
+    }
+
+    #[test]
+    fn no_error_is_empty() {
+        for empty in ["", " \n"] {
+            let why = said(GitError::Failed(empty.into()));
+            assert_eq!(why, "Git failed without saying why.");
+        }
+        assert_eq!(said(GitError::Failed("why".into())), "why");
+    }
+
+    #[test]
+    fn a_worker_that_is_gone_is_said_and_replaced() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "changed\n");
+        f.show(&["changed:a.txt"]);
+        // Seen by the poll, with a job still in the queue.
+        f.ide.scm.worker = Some((channel().0, channel().1));
+        f.ide.scm.waits.status.store(true, Ordering::Relaxed);
+        f.ide.scm.shown = Some(Shown {
+            path: "a.txt".into(),
+            staged: false,
+            note: None,
+        });
+        assert!(f.ide.pump_scm());
+        assert!(f.ide.scm.error.as_ref().unwrap().contains("Refresh"));
+        assert!(f.ide.scm.shown.as_ref().unwrap().note.is_some());
+        f.run("git.refresh");
+        poll_until(&mut f.ide, |s| {
+            s.scm.error.is_none() && !s.scm.diff.files().is_empty()
+        });
+        assert_eq!(ids(&f.ide), ["changed:a.txt"]);
+        // Seen as a job is sent.
+        f.ide.scm.worker = Some((channel().0, channel().1));
+        f.ide.open_change("changed:a.txt");
+        assert!(f.ide.scm.error.is_some() && f.ide.scm.worker.is_none());
+    }
+
+    #[test]
+    fn a_name_that_changes_the_order_is_spelled_out_in_the_notice() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a\u{202e}b", b"a\0b");
+        f.show(&["changed:a\u{202e}b"]);
+        f.open("changed:a\u{202e}b");
+        f.run("git.openFile");
+        let said = f.ide.notice.unwrap();
+        assert_eq!(said, "Can't edit a<U+202E>b: it is a binary file");
     }
 
     #[test]
@@ -708,18 +820,24 @@ mod tests {
             "../{}/secret.txt",
             crate::app::name(&outside.path().canonicalize().unwrap())
         );
-        for path in [secret.to_str().unwrap(), &up, "../a.txt", "/a.txt"] {
+        // `compare` has other reasons to show no diff.
+        let refused = |repo: &Repo, path: &str| {
             for staged in [true, false] {
-                assert!(compare(&f.repo, path, staged, None).is_err(), "{path}");
+                let why = compare(repo, path, staged, None).err();
+                let want = "The file is outside the open folder.";
+                assert_eq!(why.as_deref(), Some(want), "{path} {staged}");
             }
+        };
+        for path in [secret.to_str().unwrap(), &up, "../a.txt", "/a.txt"] {
+            refused(&f.repo, path);
         }
         // Not even a file of the same repository, if it is above the open folder.
         let mut below = f.repo.clone();
         below.root = f.dir.path().join("sub");
         fs::create_dir(&below.root).unwrap();
-        for staged in [true, false] {
-            assert!(compare(&below, "../a.txt", staged, None).is_err());
-        }
+        f.write("a.txt", "one\nstaged\n");
+        git(&f.repo, &["add", "a.txt"]);
+        refused(&below, "../a.txt");
         let link = f.dir.path().join("link");
         if testing::link_dir(outside.path(), &link) {
             assert!(on_disk(f.dir.path(), "link/secret.txt").is_err());
@@ -786,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn one_status_waits_at_most() {
+    fn one_job_of_a_kind_waits_at_most() {
         let mut scm = Scm::default();
         let (tx, jobs) = channel();
         scm.worker = Some((tx, channel().1));
@@ -795,11 +913,13 @@ mod tests {
             scrub_env: Vec::new(),
         };
         for _ in 0..3 {
+            scm.send(Job::Head, repo.clone(), Arc::new(|| {}));
             scm.send(Job::Status, repo.clone(), Arc::new(|| {}));
         }
-        assert_eq!(jobs.try_iter().count(), 1);
+        let sent: Vec<_> = jobs.try_iter().map(|(job, _)| job).collect();
+        assert_eq!(sent, [Job::Head, Job::Status]);
         // The worker took it, so what changes from now on needs another.
-        scm.waits.store(false, Ordering::Relaxed);
+        scm.waits.status.store(false, Ordering::Relaxed);
         scm.send(Job::Status, repo, Arc::new(|| {}));
         assert_eq!(jobs.try_iter().count(), 1);
     }
@@ -925,5 +1045,37 @@ mod tests {
         assert!(f.ide.scm.shown.is_some() && f.ide.docs.is_empty());
         f.ide.close_change();
         testing::until(&mut f.ide, false, |s| s.active_doc().is_some());
+    }
+
+    #[test]
+    fn no_command_changes_the_document_under_a_change() {
+        let Some(mut f) = fixture() else { return };
+        let b = f.dir.path().join("b.txt");
+        f.ide.open_file(&b);
+        f.ide.docs[0].text.insert("unsaved  ");
+        f.ide.docs[0].text.set_selection(0, 7);
+        f.ide.cfg.editor.trim_trailing_whitespace = true;
+        f.write("a.txt", "one\nchanged\n");
+        f.show(&["changed:a.txt"]);
+        for id in ["save", "saveAs", "revert"] {
+            f.ide.open_change("changed:a.txt");
+            f.ide.effects.clear();
+            f.run(&format!("workbench.action.files.{id}"));
+            assert_eq!(f.ide.docs[0].text.text, "unsaved  one\ntwo\n", "{id}");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "one\ntwo\n", "{id}");
+            assert!(f.ide.scm.shown.is_none(), "{id}");
+            assert_eq!(f.ide.effects, [Effect::Focus(f.ide.keyboard)], "{id}");
+        }
+        // Nor is what is selected there used, which nobody sees.
+        f.ide.agent.include_selection = Some(f.ide.docs[0].path.clone());
+        assert!(f.ide.agent_context().contains("unsaved"));
+        f.ide.open_change("changed:a.txt");
+        assert!(!f.ide.agent_context().contains("unsaved"));
+        f.run("workbench.action.findInFiles");
+        assert_eq!(f.ide.search.query.text, "");
+        // The answer to a question names its document, so that one is meant.
+        f.ide.target = Some(f.ide.docs[0].path.clone());
+        f.run("workbench.action.files.revert");
+        assert_eq!(f.ide.docs[0].text.text, "one\ntwo\n");
     }
 }

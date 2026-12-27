@@ -202,7 +202,9 @@ impl Ide {
     /// Goes to the search field, with the editor's selection in it if that is within one line.
     pub fn find_in_files(&mut self) {
         self.go_to_side(Side::Search);
-        let selected = self.active_doc().and_then(|d| {
+        // Not what is selected below a change that covers the document.
+        let doc = self.active_doc().filter(|_| self.scm.shown.is_none());
+        let selected = doc.and_then(|d| {
             let (a, b) = (d.text.anchor, d.text.focus);
             let selected = &d.text.text[a.min(b)..a.max(b)];
             (!selected.is_empty() && !selected.contains('\n')).then(|| selected.to_owned())

@@ -546,7 +546,10 @@ impl Ide {
             Ok(Opened::NotUtf8) => "it is not UTF-8 text".to_owned(),
             Err(e) => e.to_string(),
         };
-        self.notice = Some(format!("Can't edit {}: {problem}", name(&path)));
+        self.notice = Some(format!(
+            "Can't edit {}: {problem}",
+            agent_panel::visible(&name(&path))
+        ));
     }
 
     /// `open_file` for something the user chose. The keyboard goes to the editor only if the file
