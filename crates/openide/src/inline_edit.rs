@@ -521,7 +521,7 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit, layer: &mut Vec<El>) {
             // In a low window the diff gives way, not the buttons.
             body.shrink()
                 .min_h(0.0)
-                .child(diff_box(s, k).shrink().min_h(0.0))
+                .child(diff_box(s, k).clip_rounded(k.radius.sm).shrink().min_h(0.0))
                 .child(row().w_full().child(line(&hint)))
                 .child(
                     row()

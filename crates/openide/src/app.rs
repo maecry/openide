@@ -19,7 +19,10 @@ use rune::{
 };
 use rune_kit::diff::{DiffState, DiffView};
 use rune_kit::shell::{PaneState, SplitPane, SplitView};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
+use rune_kit::{
+    BadgeMetrics, Button, ButtonVariant, ControlSize, Dialog, DialogMetrics, IconButton,
+    IconButtonVariant, Kit,
+};
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::{self, AgentPanel};
@@ -1824,9 +1827,29 @@ pub fn new_diff(
     })
 }
 
+/// The theme's kit. It rounds by the steps of VS Code (2, 4, 6 and 8 points), but for these two.
+fn kit(dark: bool) -> &'static Kit {
+    // As the theme keeps its own: some colours go by how the window blends.
+    static KITS: [[OnceLock<Kit>; 2]; 2] = [const { [const { OnceLock::new() }; 2] }; 2];
+    let srgb = rune::theme::blends_srgb();
+    KITS[usize::from(dark)][usize::from(srgb)].get_or_init(|| {
+        let mut k = rune_theme_opencode::kit(dark).clone();
+        k.metrics.dialog = Some(DialogMetrics {
+            radius: k.radius.lg,
+            ..DialogMetrics::kit(&k)
+        });
+        let badge = BadgeMetrics::kit(&k);
+        k.metrics.badge = Some(BadgeMetrics {
+            radius: badge.height / 2.0,
+            ..badge
+        });
+        k
+    })
+}
+
 pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let dark = s.cfg.dark.unwrap_or(cx.system_dark());
-    let k = rune_theme_opencode::kit(dark);
+    let k = kit(dark);
     crate::icons::set_look(s.cfg.icon_theme.is_on().then_some(dark));
     let mut layer = Vec::new();
     let editor = editor::view(s, cx, k, &mut layer);
@@ -1952,6 +1975,7 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             el().key("activity/active")
                 .pin(Some(0.0), Some(0.0), None, Some(0.0))
                 .w(2.0)
+                .radius(1.0)
                 .fill(k.c.text_accent)
         });
         row().w_full().center().child(button).children(bar)

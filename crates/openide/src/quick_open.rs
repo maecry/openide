@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use rune::{Align, El, KeyEvent, Side, TextEdit, Tx, icon, text};
 use rune_kit::headless::score_combobox_match;
 use rune_kit::list_nav::{NavAction, NavPolicy};
-use rune_kit::{Kit, PopupItem, PopupList, TextInput};
+use rune_kit::{Kit, PopupItem, PopupList, Radius, TextInput};
 
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
@@ -435,6 +435,13 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
         }
         item
     });
+    let k = &Kit {
+        radius: Radius {
+            md: k.radius.lg,
+            ..k.radius
+        },
+        ..k.clone()
+    };
     PopupList::new("quick-open/list", "window/top")
         .anchored("window/top", Side::Bottom, Align::Center, 6.0)
         .width(600.0)
