@@ -540,6 +540,10 @@ impl Ide {
             match event {
                 Event::Key(name, result, server) => {
                     let s = &mut self.settings;
+                    // There may be one, and deleting it is the way out.
+                    if server.is_err() {
+                        s.has_key.insert(name.clone(), true);
+                    }
                     match server {
                         Ok(Some(server)) => s.key_server.insert(name.clone(), server),
                         Ok(None) => s.key_server.remove(&name),
@@ -2150,6 +2154,30 @@ mod tests {
         assert!(!ide.settings.has_key["stays"]);
         let agent = KeyedLlm::new(ide.cfg.providers[0].clone(), ide.settings.jobs.clone());
         assert_eq!(agent.http().unwrap().key, None);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "unreadable".into();
+        keys::set_key(&cfg.providers[0], "x").unwrap();
+        keys::tests::BROKEN
+            .lock()
+            .unwrap()
+            .push(("read", "unreadable"));
+        let mut rt = screen(dir.path(), &cfg);
+        drain_keys(&mut rt.state);
+        rt.update(|_, _| ());
+        rt.frame(0.3);
+        assert!(rt.state.notice.as_ref().unwrap().contains("Could not read"));
+        click(&mut rt, "settings/key-delete");
+        keys::tests::BROKEN
+            .lock()
+            .unwrap()
+            .retain(|b| b.1 != "unreadable");
+        drain_keys(&mut rt.state);
+        assert_eq!(keys::key_server("unreadable"), Ok(None));
     }
 
     #[test]
