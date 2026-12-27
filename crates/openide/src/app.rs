@@ -685,8 +685,13 @@ impl Ide {
             Ok(Opened::Doc(doc)) => {
                 let mut at = self.docs.len();
                 if preview {
-                    if let Some(old) = self.docs.iter().position(Doc::is_preview) {
+                    // Not one whose text is no longer on the disk: it may be the only copy.
+                    let taken = |d: &Doc| d.is_preview() && d.same_on_disk();
+                    if let Some(old) = self.docs.iter().position(taken) {
+                        let closed = self.closed.len();
                         self.remove_tab(old);
+                        // The user did not close it.
+                        self.closed.truncate(closed);
                         at = old;
                     }
                     self.keep_tabs();
@@ -3363,9 +3368,9 @@ mod tests {
         click(&mut rt, "b.txt");
         assert_eq!(marked(&rt.state), ["d.txt", "b.txt?", "Untitled-1"]);
         assert_eq!(rt.state.active, Some(1));
-        // It was closed like any tab.
+        // Nobody closed it: only what the user closed is opened again.
         rt.update(|s, tx| run_command(s, "workbench.action.reopenClosedEditor", tx));
-        let all = ["d.txt", "b.txt?", "Untitled-1", "a.txt"];
+        let all = ["d.txt", "b.txt?", "Untitled-1"];
         assert_eq!(marked(&rt.state), all);
         // A file that cannot be opened takes nothing's place.
         fs::write(f.dir.path().join("work/c.txt"), b"\0").unwrap();
@@ -3520,6 +3525,35 @@ mod tests {
         look(&mut f, "c.txt");
         assert_eq!(marked(&f.ide), ["a.txt", "c.txt?"]);
         assert_eq!(fs::read_to_string(f.path("b.txt")).unwrap(), text);
+    }
+
+    #[test]
+    fn a_preview_that_holds_the_only_copy_is_kept() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+        look(&mut f, "a.txt");
+        fs::remove_file(f.path("a.txt")).unwrap();
+        f.ide.reload_clean_docs();
+        look(&mut f, "b.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt?"]);
+        assert_eq!(f.ide.docs[0].text.text, "text\n");
+        // One that can no longer be read as a text.
+        fs::write(f.path("b.txt"), b"\0\0\0").unwrap();
+        f.ide.reload_clean_docs();
+        look(&mut f, "c.txt");
+        assert_eq!(marked(&f.ide), ["a.txt", "b.txt", "c.txt?"]);
+        assert_eq!(f.ide.docs[1].text.text, "text\n");
+    }
+
+    #[test]
+    fn a_replaced_preview_is_not_a_closed_tab() {
+        let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        f.open("c.txt");
+        f.run("workbench.action.closeActiveEditor");
+        for file in ["a.txt", "b.txt", "d.txt"] {
+            look(&mut f, file);
+        }
+        f.run("workbench.action.reopenClosedEditor");
+        assert_eq!(marked(&f.ide), ["d.txt?", "c.txt"]);
     }
 
     #[test]

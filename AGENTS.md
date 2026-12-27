@@ -80,7 +80,7 @@ App::new(AppSpec {
   `Ide::is_inside(path)` before a document goes to anything that belongs to the folder (follow mode, the agent, git, a language server): it is false for
   untitled documents and for files from outside, which only the user gets to. For names use `tab_id`; a path outside is never told to the agent.
 - **Preview tab:** `Doc::preview`, at most one in `Ide::docs`; ask `Doc::is_preview`, which is false with any edit in it, whoever made that. `Ide::preview_file` and `preview_for_user` set it, for what
-  the user only looks at, and take the place of the last one through `remove_tab`; `open_file` and `open_for_user` open a tab to stay, also one that was a preview. It is cleared by `Doc::put` (every
+  the user only looks at, and take the place of the last one through `remove_tab`, which then does not count as closed, unless the disk no longer holds its text; `open_file` and `open_for_user` open a tab to stay, also one that was a preview. It is cleared by `Doc::put` (every
   save), `ask_save_as`, `move_tab`, `workbench.action.keepEditor`, `keep_tabs`, and by `tick` after an edit. A path that changes takes it along.
   Follow mode's preview (`Following::preview`) is another tab, not in italics: neither takes the other's. A file the user comes to is no longer follow mode's (`Following::keep`), and a
   change in the user's preview shows in that tab, which stays the user's.
