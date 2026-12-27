@@ -113,6 +113,14 @@ mod tests {
         for name in ["x.unknown", "unknown", "go", "", ".", "a.", "../..", "é.ü"] {
             assert_eq!(for_file(name).name, "file", "{name}");
         }
+        for name in ["", "...", "a\0.rs\0", "\0", "/src", "src\\src", "ไทย😀"] {
+            assert_eq!(for_file(name).name, "file", "{name:?}");
+            assert_eq!(for_folder(name, false).name, "folder", "{name:?}");
+        }
+        for name in ["a", ".", "é"].map(|part| part.repeat(64 << 10)) {
+            assert_eq!(for_file(&name).name, "file");
+            assert_eq!(for_folder(&name, true).name, "folder-open");
+        }
     }
 
     #[test]
@@ -124,6 +132,8 @@ mod tests {
             let size = rune::SvgRasterOptions::new(32);
             let (_, _, pixels) = rune::svg_rgba_with_options(icon.body.as_bytes(), &size).unwrap();
             assert!(pixels.chunks(4).any(|p| p[3] > 0), "{} is empty", icon.name);
+            // As Rune itself reads them.
+            assert!(icon.view_box().is_some(), "{}", icon.name);
         }
         for table in [&NAMES[..], &EXTENSIONS, &LANGUAGES, &FOLDERS] {
             assert!(table.is_sorted_by(|a, b| a.0.as_bytes() < b.0.as_bytes()));

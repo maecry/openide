@@ -304,10 +304,9 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Whoever cancels a search drops its receiver; a channel that closes is its end too, `Done` may never come.
 - `Tree::row` gets no state, only `Tree::row_el(|s, node, row, el| ..)` does: a row whose text is in the state gets an empty `TreeItem` and a child that
   grows by 10 000, against the 1 of the row's own label.
-- **Do not build a `Tree` without rows** where a dialog can open over it: with a file open, debug builds then stop with `clean span own mismatch`.
-  That is `keep_scan.rs:526` in Rune's paint cache, debug only, and another bug than `rollback_undo` (`app::new_diff`). Likely cause, from the source:
-  `own_key_with` always hashes an extra value for a virtual list, so its key never equals `default_own`, and `keep.rs` stops at virtual lists only when
-  `non_commit_clean || dirty_clean_ok`, not in the `clean_spans_ok` path. If the assert appears again, suspect an unchanged virtual list first.
+- `clean span own mismatch` (`keep_scan.rs:526` in Rune's paint cache, debug only) came with two or more virtual lists on screen, one hidden or in a popup counts:
+  `virtual_list_nodes` is in the order of the tree, `clamp_u32` in `keep/cold.rs` takes it as sorted by slot. `.screen_box(true)` on `window/top` turns that shortcut off: keep it.
+- What stays in the tree while an unkeyed sibling before it comes and goes needs a key of its own (`explorer/files`), or Rune makes it anew and its scroll position is lost.
 - What a child of `row_el` adds comes after `TreeItem::trailing`, so a button behind such a text is a child too. A press on a button in a row does not
   open the row; with `.preserve_focus_on_press(true)` the keyboard stays in the field.
 - **Changing many files for the user** goes through `Ide::bulk_edit("Replace", edits, ask)` (`bulk.rs`): one `FileEdit` for each file with the `Stamp` it must

@@ -2104,6 +2104,29 @@ mod tests {
         assert!(rt.find("scm/outside").is_none());
     }
 
+    /// Its list takes a later place in Rune's tables than the results it replaces, and Quick Open's
+    /// then one of theirs. See `screen_box` in `app::view`.
+    #[test]
+    fn three_lists_on_screen_are_drawn_whatever_their_order() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "2\n");
+        f.show(&["changed:a.txt"]);
+        f.ide.show_side(Side::Search);
+        f.ide.search.query = rune::TextEdit::new("t");
+        f.ide.run_search();
+        poll_until(&mut f.ide, |s| !s.search.running());
+        f.ide.show_side(Side::Explorer);
+        let mut rt = window(f.ide);
+        testing::rest(&mut rt);
+        for side in [Side::Search, Side::Scm] {
+            rt.update(|s, _| s.show_side(side));
+            testing::rest(&mut rt);
+        }
+        rt.update(|s, tx| crate::app::run_command(s, "workbench.action.quickOpen", tx));
+        testing::rest(&mut rt);
+        assert!(rt.find("quick-open/list-content").is_some() && rt.find("scm/tree").is_some());
+    }
+
     #[test]
     fn a_git_that_was_stopped_may_have_left_a_lock() {
         let Some(mut f) = fixture() else { return };

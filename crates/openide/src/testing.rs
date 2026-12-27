@@ -95,6 +95,13 @@ pub(crate) fn window(ide: Ide) -> rune::Runtime<Ide> {
     rt
 }
 
+/// Frames in which nothing changes: only in those Rune goes by what it kept of the one before.
+pub(crate) fn rest(rt: &mut rune::Runtime<Ide>) {
+    for _ in 0..20 {
+        rt.frame(0.05);
+    }
+}
+
 /// `window` with all that runs in the real one, and the keyboard in the editor.
 pub(crate) fn live_window(ide: Ide) -> rune::Runtime<Ide> {
     let mut rt = window(ide);

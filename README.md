@@ -125,7 +125,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 **Two editors side by side:** Ctrl+\, View > Split Editor or the button at the right of the tabs moves the tab in front into a second group. If it is the only tab, it stays, and the next file opens beside it. New files open in the group you are in; a file that is open in the other group is shown there, as a file is open only once. Each group has its own preview tab. A group closes with its last tab, an empty one with Ctrl+W. Drag the line between the groups to give one more room. Find, Go to Line, the language server and the status bar are about the group you are in.
 
-**File icons:** they are those of Material Icon Theme. For plain ones put `"workbench.iconTheme": null` into `config.json`; without that line, or with `"material-icon-theme"`, you have the coloured ones.
+**File icons:** they are those of Material Icon Theme, under the MIT License (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). For plain ones put `"workbench.iconTheme": null` into `config.json`; without that line, or with `"material-icon-theme"`, you have the coloured ones.
 
 **Editor settings:** Settings has an Editor page: font size, what the Tab key inserts, line wrapping, auto save, and what a save tidies up (spaces at the ends of lines, a missing last line break). Each counts at once. None of them changes a file until that file is saved. In `config.json` they are under `editor`; the font size goes from 8 to 40, the spaces for a Tab from 1 to 16 and the delay of auto save from 200 to 60,000 milliseconds, and a number outside that counts as the nearest one. For anything there that OpenIDE cannot use, such as text for a number, the default counts. The file keeps what you wrote until you change that setting in OpenIDE.
 
@@ -248,6 +248,6 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - In a very narrow window the review of a Ctrl+I edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
 - If the key store cannot be read, OpenIDE says so and sends nothing, also to a server that needs no key. A key from an environment variable still works.
-- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open User Settings (JSON) and save it there, or until OpenIDE is started again with a file it can read.
+- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open User Settings (JSON) and save it there, or until OpenIDE is started again with a file it can read; a repair in another program is not noticed before that.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.

@@ -333,16 +333,17 @@ impl Ide {
             let Some(path) = path.and_then(|path| below(&root, &path)) else {
                 continue;
             };
-            let path = docs.get(&folded(&path)).cloned().unwrap_or(path);
+            let name = folded(&path);
+            let path = docs.get(&name).cloned().unwrap_or(path);
             let mut clients = self.lsp.clients.iter().filter(|c| c.name == server);
             let known = clients.find_map(|c| Some(i64::from(c.docs.get(&path)?.version)));
             if params["version"].as_i64().is_some_and(|v| Some(v) < known) {
                 continue;
             }
-            last.insert((server, path), params["diagnostics"].take());
+            last.insert((server, name), (path, params["diagnostics"].take()));
         }
         let mut hit = false;
-        for ((server, path), list) in last {
+        for ((server, _), (path, list)) in last {
             hit |= self.problems.set(server, path, &list);
         }
         if hit {
@@ -418,7 +419,7 @@ impl Ide {
     }
 
     /// Selects the next problem from the caret on, or the one before, and says what it is. After the
-    /// last of a file comes the first of the next file that has any.
+    /// last of a file comes the first of the next file that has any and opens.
     pub fn step_problem(&mut self, forward: bool) {
         let all = &self.problems;
         let front = self.active_doc().map(|d| d.path.as_path());
@@ -432,38 +433,42 @@ impl Ide {
                 .collect();
             next(found, &at, Some((a.min(b), a.max(b))), forward)
         });
-        let (to, file) = match here {
-            Some(to) => (to, None),
-            None => {
-                let files = all.files.iter();
-                let mut files: Vec<_> = files
-                    .filter(|(_, found)| found[0].severity < Severity::Hint)
-                    .collect();
-                if !forward {
-                    files.reverse();
-                }
-                let past = |(path, _): &&(&PathBuf, _)| match forward {
-                    true => Some(path.as_path()) > front,
-                    false => Some(path.as_path()) < front,
-                };
-                let Some((path, found)) = files.iter().find(past).or(files.first()) else {
-                    return;
-                };
-                let at: Vec<_> = found.iter().map(|p| (p.start, p.end)).collect();
-                let Some(to) = next(found, &at, None, forward) else {
-                    return;
-                };
-                let other = Some(path.as_path()) != front;
-                (to, other.then(|| (*path).clone()))
+        let mut files = Vec::new();
+        if here.is_none() {
+            let all = all.files.iter();
+            let listed = all.filter(|(_, found)| found[0].severity < Severity::Hint);
+            files = listed.map(|(path, _)| path.clone()).collect();
+            if !forward {
+                files.reverse();
             }
-        };
-        let (start, end, said) = to;
+            let past = |path: &PathBuf| match forward {
+                true => Some(path.as_path()) > front,
+                false => Some(path.as_path()) < front,
+            };
+            let first = files.iter().position(past).unwrap_or(0);
+            files.rotate_left(first);
+            if files.is_empty() {
+                return;
+            }
+        }
+        let front = front.map(Path::to_owned);
         self.note_place();
         let failed = self.failed_save().cloned();
-        if file.is_some_and(|path| !self.preview_for_user(&path)) {
-            return;
-        }
+        let to = here.or_else(|| {
+            files.iter().find_map(|path| {
+                // One that does not open is passed over.
+                if Some(path) != front.as_ref() && !self.preview_for_user(path) {
+                    return None;
+                }
+                let found = &self.problems.files[path];
+                let at: Vec<_> = found.iter().map(|p| (p.start, p.end)).collect();
+                next(found, &at, None, forward)
+            })
+        });
         self.notice = failed.or(self.notice.take());
+        let Some((start, end, said)) = to else {
+            return;
+        };
         // The question about a server.
         if !matches!(self.overlay, Overlay::None) {
             return;
@@ -802,6 +807,28 @@ mod tests {
             // And goes by either name.
             assert!(publish(&mut f, file, Vec::new()));
             assert!(f.ide.problems.files.is_empty() && f.ide.problems.tree.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_last_list_of_a_poll_counts_however_the_file_is_spelled() {
+        let mut f = Fixture::new(&["file.ts"]);
+        let small = uri(&f, "file.ts");
+        let large = small.replace("file.ts", "File.ts");
+        let say = |uri: &str, all: Vec<Value>| {
+            let params = json!({"uri": uri, "diagnostics": all});
+            (SERVER.to_owned(), params)
+        };
+        let one = || vec![found(1, (0, 0), (0, 1), "x")];
+        for (first, last) in [(&small, &large), (&large, &small)] {
+            f.ide
+                .take_diagnostics(vec![say(first, one()), say(last, Vec::new())]);
+            assert!(f.ide.problems.files.is_empty(), "{last}");
+            f.ide
+                .take_diagnostics(vec![say(first, Vec::new()), say(last, one())]);
+            assert_eq!(f.ide.problems.listed(), 1, "{last}");
+            f.ide.take_diagnostics(vec![say(last, Vec::new())]);
         }
     }
 
@@ -1251,6 +1278,38 @@ mod tests {
             let (front, text, now) = go(&mut f, NEXT);
             assert_eq!((front.as_str(), text.len(), &now), (file, 1, &said));
         }
+    }
+
+    #[test]
+    fn the_next_problem_passes_over_files_that_do_not_open() {
+        let mut f = Fixture::new(&["a.rs", "b.rs", "c.rs"]);
+        for file in ["a.rs", "b.rs", "c.rs"] {
+            publish(&mut f, file, vec![found(1, (0, 1), (0, 2), file)]);
+        }
+        std::fs::remove_file(f.path("b.rs")).unwrap();
+        f.open("a.rs");
+        for (id, file) in [(NEXT, "a.rs"), (NEXT, "c.rs"), (NEXT, "a.rs")] {
+            assert_eq!(go(&mut f, id), is(file, "e", file));
+        }
+        for file in ["c.rs", "a.rs"] {
+            assert_eq!(go(&mut f, PREV), is(file, "e", file));
+        }
+        // Around to the only one that opens, which is in front.
+        std::fs::remove_file(f.path("c.rs")).unwrap();
+        f.ide.docs.retain(|d| d.path.ends_with("a.rs"));
+        f.ide.active = Some(0);
+        assert_eq!(go(&mut f, NEXT), is("a.rs", "e", "a.rs"));
+        // None opens: it says so, but not over a save that failed.
+        publish(&mut f, "a.rs", Vec::new());
+        let (front, _, said) = go(&mut f, NEXT);
+        assert!(front == "a.rs" && said.starts_with("Can't edit"), "{said}");
+        f.edit();
+        std::fs::remove_file(f.path("a.rs")).unwrap();
+        std::fs::create_dir(f.path("a.rs")).unwrap();
+        f.ide.write_docs(&[0], false, true);
+        let failed = f.ide.notice.clone().unwrap();
+        assert!(failed.contains("a.rs"), "{failed}");
+        assert_eq!(go(&mut f, NEXT).2, failed);
     }
 
     #[test]
