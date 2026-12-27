@@ -203,6 +203,10 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   buttons of the question call `Ide::answer_agent` with an allow. Never bind keys to `openide.agent.allow*` or give them a title.
 - Recycle bin: `tx.trash_paths([path], |s: &mut Ide, res, tx| ..)?`, a method on `Tx`; use native separators. Checked in a real window. Headless **and
   under `--window-script`** nothing is deleted and the callback never runs.
+- Programs: `tools::prepare(&mut command, &ide.key_envs())`, then `tools::start(&mut command)?` for the child and its `Group`, never `spawn`, `output` or
+  `status` (only a terminal's own shell starts through its pty). `group.kill(&mut child)` ends all of it, dropping the group too, `group.let_go()` lets go what
+  a finished child left. Windows makes a process suspended and lets it run after that: `start` holds a lock meanwhile, and `start_no_more`
+  (`rune::fast_exit`, `atexit`) takes it before we end. A kill or crash in between still leaves one suspended process: stable std cannot start one inside a job.
 - File watcher: `rune-fs-watch` fits, no `notify` needed. The callback runs on its own thread; keep the `Watcher` in state, dropping it stops it.
   `let mut w = Watcher::new(move |ev| if let Ok(ev) = ev { tx.send(ev).ok(); wake(); })?; w.watch(dir, RecursiveMode::Recursive)?;`
   One write gives several events (`Create`, then `Modify`): debounce. Reload everything when `ev.need_rescan()`.

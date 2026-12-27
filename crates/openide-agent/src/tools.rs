@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 pub const MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
@@ -169,21 +169,35 @@ pub fn in_git_repo(folder: &Path) -> bool {
     folder.ancestors().any(has)
 }
 
-/// Whether a walk may ask for the rules in `folder`: it would follow a link there, which may lead to
-/// another computer.
+/// What a walk would ask for in `folder` and is a link: it may lead to another computer.
+fn linked_rule(folder: &Path) -> Option<PathBuf> {
+    let names = [".gitignore", ".ignore", ".git", ".jj"];
+    let mut paths = names.into_iter().map(|name| folder.join(name));
+    paths.find(|p| p.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+}
+
+/// Whether a walk may ask for the rules in `folder`.
 pub fn has_plain_rules(folder: &Path) -> bool {
-    let link = |name| {
-        let meta = folder.join(name).symlink_metadata();
-        meta.is_ok_and(|m| m.is_symlink())
-    };
-    ![".gitignore", ".ignore", ".git", ".jj"]
-        .into_iter()
-        .any(link)
+    linked_rule(folder).is_none()
+}
+
+/// The link that keeps a walk of `folder` from having any rules. Links in the user's home and above
+/// it are the user's own, such as those of a tool for dotfiles, and do not count.
+pub fn no_rules_by(folder: &Path) -> Option<PathBuf> {
+    // In the form that the open folder has.
+    let home = std::env::home_dir().and_then(|h| Workspace::new(&h).ok());
+    linked_rule_below(folder, home.as_ref().map(Workspace::root))
+}
+
+fn linked_rule_below(folder: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let own = |above: &Path| home.is_some_and(|home| home.starts_with(above));
+    let mut folders = folder.ancestors().take_while(|above| !own(above));
+    folders.find_map(linked_rule)
 }
 
 /// Walks what `shown` lets through, by the rules of git, or without git by those of the folder's own
 /// `.gitignore` files. Every walk of the app starts here. A folder whose rules are behind a link is
-/// left out; if it is `folder` itself or one above it, no rules count at all.
+/// left out; if there is a `no_rules_by`, no rules count at all.
 ///
 /// The builder has room for one filter only: another `filter_entry` lets these folders in again.
 pub fn walk(
@@ -193,7 +207,7 @@ pub fn walk(
 ) -> ignore::WalkBuilder {
     let mut walk = ignore::WalkBuilder::new(folder);
     // Not `parents`: the builder reads those above also without it.
-    let rules = folder.ancestors().all(has_plain_rules);
+    let rules = no_rules_by(folder).is_none();
     let is_dir = |e: &ignore::DirEntry| e.file_type().is_some_and(|t| t.is_dir());
     walk.hidden(false)
         .require_git(git)
@@ -519,9 +533,20 @@ pub fn start(command: &mut Command) -> std::io::Result<(Child, Group)> {
 /// begin. Whoever tries waits until the end.
 pub fn start_no_more() {
     static DONE: Once = Once::new();
-    DONE.call_once(|| {
-        std::mem::forget(STARTING.lock().unwrap_or_else(PoisonError::into_inner));
-    });
+    // A start can hang, for example on a folder in `PATH` that is away. The window is gone already.
+    DONE.call_once(|| hold(&STARTING, Duration::from_secs(2)));
+}
+
+/// Takes the lock for good, or gives up after `limit`.
+fn hold(lock: &'static Mutex<()>, limit: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        match lock.try_lock() {
+            Ok(guard) => return std::mem::forget(guard),
+            Err(TryLockError::Poisoned(e)) => return std::mem::forget(e.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 /// Ends a child started after `prepare`, with what runs below it. On Windows it does not find what
@@ -970,6 +995,54 @@ mod tests {
             hits(w.root()),
             ["a.txt", "b.txt", "deep/a.txt", "sub/a.txt", "sub/b.txt"]
         );
+    }
+
+    #[test]
+    fn links_in_the_users_home_and_above_do_not_count() {
+        let (_d, w) = ws();
+        let home = w.root().join("home");
+        let project = home.join("code").join("project");
+        for folder in [&project, &w.root().join("real")] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let link = |folder: &Path| {
+            let at = folder.join(".gitignore");
+            crate::workspace::tests::link_dir(&w.root().join("real"), &at).then_some(at)
+        };
+        let below = |home| linked_rule_below(&project, home);
+        let (Some(_), Some(at_home)) = (link(w.root()), link(&home)) else {
+            println!("no links: not tested");
+            return;
+        };
+        assert_eq!(below(Some(&home)), None);
+        // A project that is not in the home folder.
+        let other = w.root().join("other");
+        assert_eq!(
+            linked_rule_below(&project, Some(&other)),
+            Some(at_home.clone())
+        );
+        assert_eq!(below(None), Some(at_home));
+        let between = link(&home.join("code"));
+        assert_eq!(below(Some(&home)), between);
+        let inside = link(&project);
+        assert_eq!(below(Some(&home)), inside);
+        // The home folder itself, opened.
+        assert_eq!(linked_rule_below(&home, Some(&home)), None);
+    }
+
+    #[test]
+    fn the_last_step_waits_for_a_start_but_not_for_ever() {
+        static HUNG: Mutex<()> = Mutex::new(());
+        static FREE: Mutex<()> = Mutex::new(());
+        let limit = Duration::from_millis(300);
+        let start = Instant::now();
+        let hung = HUNG.lock();
+        std::thread::scope(|s| s.spawn(|| hold(&HUNG, limit)).join().unwrap());
+        assert!(start.elapsed() >= limit && start.elapsed() < limit * 5);
+        drop(hung);
+        assert!(HUNG.try_lock().is_ok());
+        hold(&FREE, limit);
+        assert!(FREE.try_lock().is_err());
     }
 
     #[test]

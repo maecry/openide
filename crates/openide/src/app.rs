@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use openide_agent::config::Config;
+use openide_agent::tools::no_rules_by;
 use openide_agent::workspace::Workspace;
 use rune::{
     ClipboardContent, CloseResponse, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent,
@@ -430,7 +431,12 @@ impl Ide {
         // They are of the folder before. Only `remember_tabs` writes them, for a closed window.
         self.cfg.open_files.clear();
         self.cfg.active_file = None;
-        self.notice = stopped;
+        let no_rules = no_rules_by(&root).map(|link| {
+            let link = agent_panel::visible(&link.to_string_lossy());
+            format!("Ignore rules are off: {link} is a link.")
+        });
+        let said: Vec<_> = [stopped, no_rules].into_iter().flatten().collect();
+        self.notice = (!said.is_empty()).then(|| said.join("\n"));
         self.save_cfg();
         self.watch = Watch::new(&root, self.wake_handle())
             .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))
@@ -1903,6 +1909,24 @@ mod tests {
         f.ide.cfg_path = f.path("a.txt").join("config.json");
         f.ide.save_cfg();
         assert!(f.ide.notice.unwrap().contains("settings"));
+    }
+
+    #[test]
+    fn a_folder_without_ignore_rules_says_so() {
+        let mut f = Fixture::new(&["a.txt", "sub/b.txt"]);
+        assert_eq!(f.ide.notice, None);
+        let link = f.path(".gitignore");
+        if !crate::testing::link_dir(&f.path("sub"), &link) {
+            println!("no links: not tested");
+            return;
+        }
+        for folder in ["", "sub"] {
+            f.ide.notice = None;
+            f.ide.open_folder(f.path(folder));
+            let notice = f.ide.notice.clone().unwrap();
+            let start = "Ignore rules are off: ";
+            assert!(notice.starts_with(start) && notice.ends_with(".gitignore is a link."));
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ use alacritty_terminal::term::{Config, TermMode, point_to_viewport, viewport_to_
 use alacritty_terminal::vte::ansi::{
     Color as Ansi, CursorShape, Handler, NamedColor, Processor, Rgb, StdSyncHandler,
 };
+use openide_agent::tools;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -792,14 +793,14 @@ impl Drop for Terminal {
             && let Some(pid) = self.pid()
         {
             let mut kill = Command::new("taskkill");
-            kill.args(["/T", "/F", "/PID", &pid.to_string()]);
-            #[cfg(windows)]
-            std::os::windows::process::CommandExt::creation_flags(&mut kill, 0x0800_0000); // no window
-            kill.stdin(Stdio::null())
+            tools::prepare(&mut kill, &[]);
+            kill.args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .ok();
+                .stderr(Stdio::null());
+            if let Ok((mut kill, _group)) = tools::start(&mut kill) {
+                kill.wait().ok();
+            }
         }
         self.killer.kill().ok();
     }
