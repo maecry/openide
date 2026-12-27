@@ -411,6 +411,10 @@ impl Ide {
         self.note_place();
         if self.preview_for_user(&path) {
             self.select_spots(start, end, Unit::Utf16);
+            // As in the file tree, a double click or Enter is for a tab to stay.
+            if let Some(i) = self.active.filter(|_| !stay) {
+                self.docs[i].preview = false;
+            }
         }
         if stay {
             self.unfocus_docs();
@@ -985,11 +989,14 @@ mod tests {
             publish(&mut f, file, vec![found(1, (0, 0), (0, 1), "x")]);
         }
         f.ide.open_problem("a.rs//0", true);
-        f.ide.open_problem("b.rs//0", false);
+        assert!(f.ide.active_doc().unwrap().is_preview());
+        f.ide.open_problem("b.rs//0", true);
         assert_eq!(f.names(), ["b.rs"]);
         f.run(NEXT);
         assert_eq!(f.names(), ["c.rs"]);
         assert!(f.ide.docs[0].is_preview());
+        f.ide.open_problem("b.rs//0", false);
+        assert!(!f.ide.active_doc().unwrap().is_preview());
     }
 
     #[test]

@@ -331,21 +331,21 @@ impl Ide {
     }
 
     /// Opens the match with this row id and selects it. If the text there is another by now, only
-    /// puts the caret there.
-    pub fn open_hit(&mut self, id: &str) {
+    /// puts the caret there. Whether the file opened.
+    pub fn open_hit(&mut self, id: &str) -> bool {
         let Some(&Node::Hit { file, hit }) = self.search.tree.get(id) else {
-            return;
+            return false;
         };
         let Some(file) = self.search.files.get(file) else {
-            return;
+            return false;
         };
         let (path, hit) = (file.path.clone(), file.hits[hit].clone());
         self.note_place();
         if !self.preview_for_user(&path) {
-            return;
+            return false;
         }
         let Some(doc) = self.active_doc() else {
-            return;
+            return false;
         };
         let line = doc.text.text.split('\n').nth(hit.line).unwrap_or_default();
         let matcher = self.search.matcher.as_ref();
@@ -356,6 +356,7 @@ impl Ide {
         };
         let end = if there { hit.end } else { hit.start };
         self.select_spots(at(hit.start), at(end), Unit::Bytes);
+        true
     }
 
     /// Selects a range of the document in front and brings it into view.
@@ -592,7 +593,13 @@ pub fn view(s: &Ide, k: &'static Kit, _layer: &mut Vec<El>) -> El {
     .scroll_bar(true)
     .open_on_click(true)
     .on_open(|s: &mut Ide, id, tx| {
-        s.open_hit(id);
+        // As in the file tree, a double click or Enter is for a tab to stay.
+        if s.open_hit(id)
+            && tx.press_clicks() != 1
+            && let Some(i) = s.active
+        {
+            s.docs[i].preview = false;
+        }
         s.run_effects(tx);
     })
     .build(s, k)
@@ -687,6 +694,19 @@ mod tests {
         assert!(f.ide.places_back.is_empty());
         f.ide.open_hit("a.txt:0:4");
         assert_eq!(f.ide.places_back.len(), 1);
+    }
+
+    #[test]
+    fn a_double_click_on_a_match_keeps_the_tab() {
+        let mut f = fixture();
+        f.ide.side = Side::Search;
+        search(&mut f, "needle");
+        let mut rt = crate::testing::live_window(f.ide);
+        rt.frame(0.3);
+        crate::testing::click(&mut rt, "a.txt:0:4");
+        assert!(rt.state.docs[0].is_preview());
+        crate::testing::click(&mut rt, "a.txt:0:4");
+        assert!(!rt.state.docs[0].is_preview());
     }
 
     #[test]
