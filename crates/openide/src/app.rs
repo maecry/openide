@@ -946,8 +946,8 @@ impl Ide {
                     let mut docs = self.docs.iter();
                     docs.any(|d| d.dirty() && files.contains(&d.path))
                 };
-                if let Some((said, files)) = &self.not_saved
-                    && self.notice.as_ref() == Some(said)
+                if let Some((_, files)) = &self.not_saved
+                    && self.failed_save().is_some()
                     && !still(files)
                 {
                     self.notice = None;
@@ -974,6 +974,12 @@ impl Ide {
         for path in written {
             self.saved(&path);
         }
+    }
+
+    /// The notice, if it says what could not be saved.
+    pub fn failed_save(&self) -> Option<&String> {
+        let said = self.not_saved.as_ref().map(|(said, _)| said);
+        self.notice.as_ref().filter(|notice| said == Some(notice))
     }
 
     /// What is due at `now`. Whether the state changed, and when to call this again.
@@ -1500,6 +1506,9 @@ pub fn timers(s: &mut Ide, tx: &mut Tx) -> bool {
     } else if s.settling {
         // Most give the keyboard back to the editor, but only with the next frame.
         tx.after_presented(|s: &mut Ide, _, _| s.settling = false);
+    }
+    if matches!(s.overlay, Overlay::None) && !in_menus {
+        s.keep_in_list();
     }
     // Nowhere is not elsewhere: the find bar is about to get it, or Escape took it.
     let left = s.left && !s.settling && !s.writing() && tx.focused().is_some();

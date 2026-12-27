@@ -131,8 +131,8 @@ const MENUS: [Entry; 7] = [
             "workbench.action.gotoLine",
             "editor.action.jumpToBracket",
             LINE,
-            "editor.action.marker.next",
-            "editor.action.marker.prev",
+            "editor.action.marker.nextInFiles",
+            "editor.action.marker.prevInFiles",
         ],
     },
     Entry {
@@ -168,7 +168,9 @@ fn enabled(s: &Ide, id: &str) -> bool {
             s.folder.is_some()
         }
         KILL => !s.terminals.is_empty(),
-        "editor.action.marker.next" | "editor.action.marker.prev" => !s.problems.tree.is_empty(),
+        "editor.action.marker.nextInFiles" | "editor.action.marker.prevInFiles" => {
+            !s.problems.tree.is_empty()
+        }
         _ if edits(id) => s.active.is_some(),
         // For the field that had the keyboard.
         _ if is_field(id) => s.active.is_some() || s.back != EDITOR,

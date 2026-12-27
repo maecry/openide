@@ -515,6 +515,8 @@ fn hide(home: &Regex, text: &str) -> String {
 }
 
 /// Whether the name of a folder is over where `rest` begins, also in a URI.
+// shortcut: a letter of any script goes on with the name, so a home folder with Chinese or the like
+// right behind it is not hidden; look at the script if servers write so.
 fn name_ends(rest: &str) -> bool {
     let in_name = |c: char| c.is_alphanumeric() || "-_~$+@".contains(c);
     let mut chars = rest.chars();
@@ -532,17 +534,17 @@ fn name_ends(rest: &str) -> bool {
 
 /// A text from a server as one line that is fit to be shown, at most 200 bytes.
 pub fn short(text: &str) -> String {
-    fit(text, MAX_ERROR).replace('\n', " ")
+    fit(text, MAX_ERROR, MAX_SEEN).replace('\n', " ")
 }
 
 /// A text from a server, fit to be shown: without the home folder and empty lines, at most `max`
-/// bytes.
-pub fn fit(text: &str, max: usize) -> String {
+/// bytes. Looks only at the first `seen` bytes, of which more than `MAX_HOME` must be left to show.
+pub fn fit(text: &str, max: usize, seen: usize) -> String {
     static HOME: LazyLock<Option<Regex>> =
         LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
     let cut = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
     // It may be as long as a message.
-    let mut seen = cut(text, MAX_SEEN);
+    let mut seen = cut(text, seen);
     let whole = seen.len() == text.len();
     if let Some(home) = &*HOME {
         seen = hide(home, &seen);
@@ -671,7 +673,7 @@ mod tests {
     #[test]
     fn a_shown_text_does_not_name_the_home_folder() {
         assert_eq!(short(" one\r\n\ttwo  three\n"), "one two three");
-        assert_eq!(fit(" one\r\n \n\ttwo  three\n", 99), "one\ntwo three");
+        assert_eq!(fit(" one\r\n \n\ttwo  three\n", 99, 99), "one\ntwo three");
         let home = std::env::home_dir().unwrap();
         let home = home.to_str().unwrap();
         let slashes = home.replace('\\', "/");

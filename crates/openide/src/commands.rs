@@ -117,8 +117,8 @@ fn about_text(id: &str) -> bool {
             | "editor.action.nextMatchFindAction"
             | "editor.action.previousMatchFindAction"
             | "workbench.action.gotoLine"
-            | "editor.action.marker.next"
-            | "editor.action.marker.prev"
+            | "editor.action.marker.nextInFiles"
+            | "editor.action.marker.prevInFiles"
             | "openide.inlineEdit.start"
     )
 }
@@ -676,12 +676,16 @@ impl Commands {
         // The panel's tabs.
         add("openide.panel.problems", "", Ide::show_problems);
         add("openide.panel.terminal", "", Ide::show_terminals);
-        add("editor.action.marker.next", "Go to Next Problem", |s| {
-            s.step_problem(true)
-        });
-        add("editor.action.marker.prev", "Go to Previous Problem", |s| {
-            s.step_problem(false)
-        });
+        add(
+            "editor.action.marker.nextInFiles",
+            "Go to Next Problem",
+            |s| s.step_problem(true),
+        );
+        add(
+            "editor.action.marker.prevInFiles",
+            "Go to Previous Problem",
+            |s| s.step_problem(false),
+        );
         add(
             "workbench.action.terminal.new",
             "New Terminal",
@@ -762,8 +766,8 @@ impl Commands {
             ("mod+h", "editor.action.startFindReplaceAction"),
             ("f3", "editor.action.nextMatchFindAction"),
             ("shift+f3", "editor.action.previousMatchFindAction"),
-            ("f8", "editor.action.marker.next"),
-            ("shift+f8", "editor.action.marker.prev"),
+            ("f8", "editor.action.marker.nextInFiles"),
+            ("shift+f8", "editor.action.marker.prevInFiles"),
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
@@ -1085,8 +1089,8 @@ mod tests {
             ("mod+h", "editor.action.startFindReplaceAction"),
             ("f3", "editor.action.nextMatchFindAction"),
             ("shift+f3", "editor.action.previousMatchFindAction"),
-            ("f8", "editor.action.marker.next"),
-            ("shift+f8", "editor.action.marker.prev"),
+            ("f8", "editor.action.marker.nextInFiles"),
+            ("shift+f8", "editor.action.marker.prevInFiles"),
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),

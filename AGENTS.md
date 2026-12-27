@@ -108,7 +108,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   `Ide::chord`, which `app::on_key` drives. A click, another focus, an overlay, the window losing the keyboard and 5 s (`tick`) end it. `bind` panics if one key is another's first step.
   Do not use `App::keymap` for chords: it **does nothing while no element has focus** (also with `ActionScope::WindowFallback`).
 - Kept free for commands to come, as in VS Code: F12, Alt+F12, Shift+F12, Ctrl+Space, Ctrl+Shift+Space, `Ctrl+.`, F2 in the editor, Shift+Alt+F, Ctrl+K Ctrl+F, Ctrl+\, Ctrl+2, Ctrl+3,
-  Ctrl+K Ctrl+Left and Right, F5, F9, F8, Shift+F8, Ctrl+Shift+M, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
+  Ctrl+K Ctrl+Left and Right, F5, F9, Alt+Left, Alt+Right. `default_keys_are_vs_codes` holds them: move a key from its second list to its table.
 - Undo, Redo, Cut, Copy, Paste, Select All: `Bound::shown`, so the menu shows the key and `on_key` leaves it to the field. As commands they send that key to the field in `Ide::back`
   (`Effect::FieldKey`), and `Ide::sent` keeps `on_key` from taking it.
 - A command that changes the text goes through `Ide::edit_text` (`lines.rs`), which makes one undo step, sets `Doc::edited`, scrolls to the caret, and under follow mode's diff only takes that away. Add its id to `commands::edits`.
@@ -362,7 +362,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   edits, renames or closes a document has to say so. Before a request call it with `flush`, then take the client from `Ide::server_for(path)`: `None` if the server is not ready, or the
   document is not told about (over 1 MiB, untitled, outside, another kind). `Synced::version` begins at 1 with each `didOpen`, also after the server started again: a version alone does not tell two texts apart.
 - `Ide::next_wants_server` after a command closed a tab; `remove_tab` itself does not ask, as it runs in loops.
-- Diagnostics come in through `Ide::take_diagnostics` (`problems.rs`) only: it takes a path as inside the folder without a look at the disk (`below`), drops old versions, and cleans and bounds the texts. The places in
+- Diagnostics come in through `Ide::take_diagnostics` (`problems.rs`) only: it takes a path as inside the folder without a look at the disk (`below`), drops old versions, and cleans and bounds the texts.
+  A server may spell a file in other letters than ours: ask `Problems::in_file`, never `Problems::files`, for a document's. The places in
   `Problems` are UTF-16 of the text that the server had and may lie outside ours: use `Lines::offset`, or `Lines::offsets` for many, never as an index. Text of several lines from a server goes through `transport::fit`.
 - A new view of the bottom panel: a value of `app::Panel`, an arm in `terminal_view::view`, a tab in `terminal_view::header` with an untitled command, and its element with the keyboard in `app::KEEPS` and `Ide::close_panel`.
   `panel_open` alone does not mean that a terminal shows, nor that there is one.

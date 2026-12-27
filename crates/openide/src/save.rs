@@ -1,6 +1,6 @@
 //! Documents that have no file yet, Save As, tidying on save, and auto save.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use openide_agent::config::AutoSave;
@@ -21,10 +21,25 @@ pub enum Then {
     Quit,
 }
 
-/// Whether both name one file, also if it is not there (any more).
+/// The same for all names of one file, also if it is not there (any more).
+pub fn folded(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    FOLDED.set(FOLDED.get() + 1);
+    match cfg!(windows) {
+        true => path.to_string_lossy().to_lowercase().into(),
+        false => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often `folded` ran.
+    pub static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether both name one file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-    a == b || cfg!(windows) && lower(a) == lower(b)
+    a == b || cfg!(windows) && folded(a) == folded(b)
 }
 
 /// Whether `real`, a real path, is the file that `path` names or leads to.

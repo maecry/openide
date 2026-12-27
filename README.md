@@ -46,7 +46,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
 | Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
 | Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
-| F8, Shift+F8 | Next problem, previous problem: selects its place and shows the message above the editor. After the last it begins again; from a file without any it goes to the next file that has one |
+| F8, Shift+F8 | Next problem, previous problem: selects its place and shows the message above the editor. After the last one of a file it goes on to the next file that has any, in the order of the list, and after the last file to the first |
 | **Files** | |
 | Ctrl+N | New untitled file |
 | Ctrl+O, Ctrl+K Ctrl+O | Open a file, open a folder |
@@ -170,7 +170,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - **Problems** that a server finds are underlined in the editor, red for errors, yellow for warnings, blue for information, dotted for hints, and listed under Problems in the panel. Hints are not listed or counted. After an edit the lines may stand a little off until the server has looked again.
 - A server is told what is in the open files of its kind, also unsaved text and files that an agent changed, 200 milliseconds after the last key. Files over 1 MiB, untitled ones and those outside the folder are not told about.
 - Problems outside the open folder are left out. At most 1,000 for a file (errors first), 10,000 in all and 2,000 files are kept; what comes after that is left out until a server reports the file again. A message is cut at 2,000 bytes. When a server ends, its problems go.
-- A server that asks for it hears of changes on disk, but not in `.git`, `target` and `node_modules`, and of at most 500 files at a time. After a larger change, such as a switch of the branch, it may need Restart Language Server.
+- A server that asks for it hears of changes on disk, but not in `.git`, `target` and `node_modules`, and of at most 5,000 files at a time. After a larger change, such as a switch of the branch, it may need Restart Language Server.
 - Closing the window ends the servers. One that does not listen holds the window up for about four seconds, five at most.
 - In a folder on a network drive, or one of WSL (`\\wsl$`, `\\wsl.localhost`), no server starts, and the status bar says `off: network folder`.
 

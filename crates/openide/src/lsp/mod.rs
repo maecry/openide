@@ -322,7 +322,7 @@ impl Ide {
     }
 
     /// Tells the servers that asked for it what changed on disk.
-    // shortcut: up to 500 files at a time, and nothing if the watcher lost count; send the rest too
+    // shortcut: up to 5,000 files at a time, and nothing if the watcher lost count; send the rest too
     // if a server is found to miss it.
     pub fn tell_changed(&mut self, paths: &HashSet<PathBuf>) {
         let wants = |c: &Client| c.state == State::Ready && c.watches;
@@ -344,13 +344,15 @@ impl Ide {
             };
             Some(json!({"uri": uri_of(path)?, "type": kind}))
         };
-        let changes: Vec<Value> = paths.iter().filter_map(change).take(MAX_CHANGED).collect();
-        if changes.is_empty() {
-            return;
-        }
-        let params = json!({"changes": changes});
-        for client in self.lsp.clients.iter_mut().filter(|c| wants(c)) {
-            client.notify("workspace/didChangeWatchedFiles", params.clone());
+        let mut paths: Vec<_> = paths.iter().collect();
+        paths.sort();
+        let changes = paths.into_iter().filter_map(change);
+        let changes: Vec<Value> = changes.take(10 * MAX_CHANGED).collect();
+        for part in changes.chunks(MAX_CHANGED) {
+            let params = json!({"changes": part});
+            for client in self.lsp.clients.iter_mut().filter(|c| wants(c)) {
+                client.notify("workspace/didChangeWatchedFiles", params.clone());
+            }
         }
     }
 
@@ -1760,16 +1762,21 @@ mod tests {
             changes.sort_by_key(|c| c.1);
             let expected = [("new.rs", 1), ("a.rs", 2), ("gone.rs", 3)];
             assert_eq!(changes, expected.map(|(file, kind)| (uri(&f, file), kind)));
-            // At most so many, and nothing at all is not told.
-            let many = (0..600).map(|i| root.join(format!("{i}.rs"))).collect();
-            f.ide.tell_changed(&many);
-            assert_eq!(
-                told(&mut f.ide, &log)[0].1["changes"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                500
-            );
+            // So many in one message, and no more than ten of them.
+            for (files, lens) in [(1200, vec![500, 500, 200]), (5100, vec![500; 10])] {
+                let many = (0..files)
+                    .map(|i| root.join(format!("{i:04}.rs")))
+                    .collect();
+                f.ide.tell_changed(&many);
+                let got = told(&mut f.ide, &log);
+                let lists = got.iter().map(|(_, p)| p["changes"].as_array().unwrap());
+                let lists: Vec<_> = lists.collect();
+                assert_eq!(lists.iter().map(|l| l.len()).collect::<Vec<_>>(), lens);
+                for (i, change) in lists.into_iter().flatten().enumerate() {
+                    assert_eq!(change["uri"], uri(&f, &format!("{i:04}.rs")));
+                }
+            }
+            // Nothing at all is not told.
             f.ide.tell_changed(&[root.join("target/y")].into());
             assert_eq!(told(&mut f.ide, &log), []);
             // By way of the watcher.
