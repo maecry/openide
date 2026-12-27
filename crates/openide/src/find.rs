@@ -332,7 +332,12 @@ pub fn view(s: &Ide, width: Option<f32>, k: &Kit) -> Option<(El, Vec<TextHighlig
         .replace
         .as_ref()
         .map(|with| replace_row(with, narrow, k));
-    let all = col().w_full().fill(k.c.layer_01).child(bar);
+    let all = col()
+        .w_full()
+        .radius(k.radius.md)
+        .clip_rounded(k.radius.md)
+        .fill(k.c.layer_01)
+        .child(bar);
     let all = all.children(below).children(error).children(replace);
     Some((all.on_key(close_on_escape), marks))
 }

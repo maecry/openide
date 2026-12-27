@@ -535,6 +535,7 @@ fn notice_bar(notice: &str, key: &str, dismiss: &'static str, cx: &Cx<Ide>, k: &
         .py(6.0)
         .gap(8.0)
         .center_y()
+        .radius(k.radius.md)
         .fill(k.c.layer_02)
         .child(
             col()

@@ -1046,7 +1046,7 @@ fn question(s: &Ide, approval: &Approval, k: &Kit) -> El {
             (
                 format!("Change {}?{hint}{split}", s.agent.shown_path(edit)),
                 "Allow all changes for this session",
-                diff_box(s, k),
+                diff_box(s, k).clip_rounded(k.radius.sm),
             )
         }
         Approval::Command(command) => {
