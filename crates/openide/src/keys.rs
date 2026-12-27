@@ -52,8 +52,10 @@ fn store() -> Credentials {
     STORE.get_or_init(Credentials::memory).clone()
 }
 
-/// The part of a base URL that says who gets the key: scheme, host and port.
+/// The part of a base URL that says who gets the key: scheme, host and port. The settings file may
+/// have blanks around it, which are no other server.
 pub fn server(url: &str) -> String {
+    let url = url.trim();
     let host = url.find("://").map_or(0, |i| i + 3);
     let end = url[host..].find('/').map_or(url.len(), |i| host + i);
     url[..end].to_ascii_lowercase()
@@ -323,6 +325,8 @@ pub mod tests {
             "https://a.example/v1",
             "HTTPS://A.example/v2",
             "https://a.example",
+            " https://a.example/v1",
+            "https://a.example ",
         ] {
             assert_eq!(get_key(&at(same)).as_deref(), Some("k"), "{same}");
             assert_eq!(refusal(&at(same)), None);
@@ -336,7 +340,7 @@ pub mod tests {
             "https://a.example@evil.com/v1",
             r"https://a.example\@evil.com/v1",
             "https://evil.com/https://a.example",
-            " https://a.example/v1",
+            "https://a.example @evil.com/v1",
         ] {
             assert_eq!(get_key(&at(other)), None, "{other}");
             assert!(refusal(&at(other)).unwrap().contains("server changed"));

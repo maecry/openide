@@ -649,7 +649,7 @@ impl KeyedLlm {
             });
             self.jobs.send(job).ok();
             let key = key.recv().unwrap_or(Ok(None))?;
-            Ok(HttpLlm::new(self.provider.base_url.clone(), key))
+            Ok(HttpLlm::new(clean_base_url(&self.provider.base_url), key))
         });
         http.as_ref().map_err(LlmError::clone)
     }
@@ -2078,6 +2078,18 @@ mod tests {
         keys::set_key(&p, "for b").unwrap();
         assert_eq!(llm.http().unwrap().key.as_deref(), Some("for a"));
         assert_eq!(llm.http().unwrap().base_url, "https://a/v1");
+    }
+
+    #[test]
+    fn the_chat_takes_an_address_with_blanks_as_settings_does() {
+        let mut p = provider("blanks", "https://a/v1", &[]);
+        keys::set_key(&p, "for a").unwrap();
+        p.base_url = " https://a/v1/ ".into();
+        let llm = KeyedLlm::new(p, keys::queue());
+        let http = llm.http().unwrap();
+        assert_eq!(http.key.as_deref(), Some("for a"));
+        assert_eq!(http.base_url, "https://a/v1");
+        keys::delete_key("blanks").unwrap();
     }
 
     #[test]
