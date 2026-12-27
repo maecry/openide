@@ -538,16 +538,23 @@ impl Ide {
     /// Writes `cfg`. False on failure, and `notice` says why.
     pub fn save_cfg(&mut self) -> bool {
         if self.cfg_error.is_some() {
+            self.forget_folders();
             self.notice.clone_from(&self.cfg_error);
             return false;
         }
-        let saved = Config::load(&self.cfg_path).and_then(|disk| {
-            // Every answer is on the disk already, so what is not there was taken away since, and must
-            // not come back: it lets programs run.
-            self.cfg.language_server_folders = disk.language_server_folders;
-            self.check_servers();
-            self.cfg.save(&self.cfg_path)
-        });
+        let saved = match Config::load(&self.cfg_path) {
+            Ok(disk) => {
+                // Every answer is on the disk already, so what is not there was taken away since, and
+                // must not come back: it lets programs run.
+                self.cfg.language_server_folders = disk.language_server_folders;
+                self.check_servers();
+                self.cfg.save(&self.cfg_path)
+            }
+            Err(e) => {
+                self.forget_folders();
+                Err(e)
+            }
+        };
         if let Err(e) = saved {
             self.notice = Some(format!("Could not save the settings: {e}"));
             return false;
@@ -555,8 +562,14 @@ impl Ide {
         true
     }
 
+    /// While the settings file cannot be read, nobody knows which folders it still allows.
+    fn forget_folders(&mut self) {
+        self.cfg.language_server_folders.clear();
+        self.check_servers();
+    }
+
     /// Takes in the settings file, which was saved as a text. While it cannot be read, the settings
-    /// stay as they are and are not written over it.
+    /// but `language_server_folders` stay as they are and are not written over it.
     pub fn load_cfg(&mut self) {
         let read = Config::load(&self.cfg_path);
         // What else the notice says, such as which file could not be saved, stays.
@@ -576,6 +589,7 @@ impl Ide {
                 }
                 said += &why;
                 self.cfg_error = Some(why);
+                self.forget_folders();
             }
         }
         self.notice = Some(said).filter(|said| !said.is_empty());

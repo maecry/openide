@@ -294,10 +294,8 @@ impl Ide {
 pub fn choose(s: &mut Ide, id: &str) {
     match std::mem::replace(&mut s.overlay, Overlay::None) {
         Overlay::QuickOpen(_) => {
-            if let Some(folder) = &s.folder {
-                s.open_for_user(&folder.join(id));
-            }
-            if s.notice.is_some() {
+            let file = s.folder.as_ref().map(|folder| folder.join(id));
+            if !file.is_some_and(|file| s.open_for_user(&file)) {
                 // Rune would give the keyboard back to the editor, which shows another file.
                 s.effects.push(Effect::Blur);
             }
@@ -465,6 +463,26 @@ mod tests {
 
     fn paths(p: &[&str]) -> Vec<String> {
         p.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_notice_about_a_server_leaves_the_keyboard_in_the_picked_file() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let own = openide_agent::config::ServerConfig {
+            command: "tools/x".into(),
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        };
+        f.ide.cfg.language_servers.push(own);
+        let mut pick = |id: &str| {
+            f.ide.overlay = Overlay::QuickOpen(Picker::default());
+            f.ide.effects.clear();
+            choose(&mut f.ide, id);
+            assert!(f.ide.notice.is_some());
+            (f.ide.docs.len(), f.ide.effects.contains(&Effect::Blur))
+        };
+        assert_eq!(pick("a.rs"), (1, false));
+        assert_eq!(pick("gone.rs"), (1, true));
     }
 
     #[test]

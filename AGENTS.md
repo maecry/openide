@@ -354,7 +354,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   **user** brings a file up: `Ide::brought_up` (`open_for_user`, `go_to_tab`), a click in the file tree, `open_start`, `restore_tabs` (the tab in front only), `next_wants_server`. Never call it from `open_file`, `show_tab`,
   follow mode or for an agent. After it, `Effect::Focus` only while `overlay` is `None`: the question has the keyboard.
 - `Ide::servers_allowed(folder)` goes by the folder's real path in `Config::language_server_folders`, never by anything in the folder. The file on disk is right about that map: `save_cfg` takes it from
-  there, so a change goes to the disk first (`remember_answer`). The command comes from `SERVERS` or the user's settings, never from the folder.
+  there, so a change goes to the disk first (`remember_answer`). While that file cannot be read the map is empty (`forget_folders`). The command comes from `SERVERS` or the user's settings, never from the folder.
 - `Ide::open_for_user` tells whether the file opened. Do not look at `notice` for that: it may be about a server.
 - Whatever takes the place of a question without `openide.confirm.cancel` (`close_window` does) clears `lsp.asked`, as it does `saving_all`.
 - A new part with clients' state: `Ide::stop_servers` takes clients out (another folder, settings, restart, a server that stopped and starts again). What belongs to a client goes there.

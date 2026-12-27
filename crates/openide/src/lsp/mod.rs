@@ -633,7 +633,10 @@ impl Ide {
             let may_ask = folder.is_some_and(|f| {
                 allowed.is_none() && !self.lsp.dismissed.contains(f) && !is_on_network(f)
             });
-            if may_ask && wanted.is_some() && path.is_some_and(|p| self.is_inside(&p)) {
+            let server = path
+                .filter(|p| may_ask && self.is_inside(p))
+                .and_then(|p| server_of(&self.cfg, &p));
+            if server.is_some_and(|s| self.find_server(&s).is_some()) {
                 said += " Open the file again to start one.";
             }
             self.add_notice(said);
@@ -1014,7 +1017,44 @@ mod tests {
         assert!(!f.ide.save_cfg());
         assert_eq!(fs::read_to_string(&f.ide.cfg_path).unwrap(), "{ half");
         assert!(notice(&f.ide).contains("Could not save the settings"));
+        // Nor does what this window remembers of it count: nobody knows what it says now.
+        assert!(f.ide.lsp.clients.is_empty());
         end(&mut f.ide);
+        up(&mut f, "a.rs");
+        assert!(f.asks() && f.ide.lsp.clients.is_empty());
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_allows_no_folder() {
+        // Broken by another program, or here in the editor.
+        for here in [false, true] {
+            let mut f = installed(&["a.rs"], &["rust-analyzer"]);
+            let (work, other) = (f.path(""), f.dir.path().join("other"));
+            fs::create_dir(&other).unwrap();
+            up(&mut f, "a.rs");
+            f.answer("openide.lsp.allow");
+            let allowed = fs::read_to_string(&f.ide.cfg_path).unwrap();
+            let broken = r#"{"language_server_folders": {},}"#;
+            fs::write(&f.ide.cfg_path, broken).unwrap();
+            if here {
+                f.ide.load_cfg();
+                assert!(f.ide.lsp.clients.is_empty());
+                up(&mut f, "a.rs");
+                assert!(f.asks());
+            }
+            f.ide.open_folder(other);
+            f.ide.open_folder(work);
+            up(&mut f, "a.rs");
+            assert!(f.asks() && f.ide.lsp.clients.is_empty(), "here: {here}");
+            assert_eq!(fs::read_to_string(&f.ide.cfg_path).unwrap(), broken);
+            // Once it can be read, it counts again.
+            f.ide.overlay = Overlay::None;
+            fs::write(&f.ide.cfg_path, &allowed).unwrap();
+            f.ide.load_cfg();
+            up(&mut f, "a.rs");
+            assert_eq!(clients(&f.ide), ["rust-analyzer"]);
+            end(&mut f.ide);
+        }
     }
 
     #[test]
@@ -1270,6 +1310,19 @@ mod tests {
         f.run(CANCEL);
         f.run("openide.lsp.restart");
         assert_eq!(notice(&f.ide), plain);
+        // Not installed, a bad command, a program in the folder.
+        let inside = f.path("a.rs");
+        for command in ["gone", "tools/x", inside.to_str().unwrap()] {
+            let mut f = Fixture::new(&["a.rs"]);
+            let command = match command == inside.to_str().unwrap() {
+                true => f.path("a.rs").to_str().unwrap().to_owned(),
+                false => command.to_owned(),
+            };
+            own(&mut f, "rs", &command, &[]);
+            f.open("a.rs");
+            f.run("openide.lsp.restart");
+            assert!(notice(&f.ide).ends_with(plain), "{}", notice(&f.ide));
+        }
     }
 
     #[test]
