@@ -551,6 +551,7 @@ impl Ide {
         self.following = std::mem::take(&mut self.following).restarted();
         self.search.clear();
         self.scm = std::mem::take(&mut self.scm).restarted();
+        self.leave_side();
         self.stale_folders.clear();
         self.file_list = FileList::default();
         self.cfg.last_folder = root;
@@ -934,19 +935,34 @@ impl Ide {
     fn keep_in_side(&mut self) {
         let (scm, search) = (&self.scm, &self.search);
         let to = match self.back {
-            "explorer/tree" | "search/query" | "search/replace" | "search/include"
-            | "search/exclude" | "search/tree" | "scm/tree" | "scm/message"
-                if self.folder.is_none() =>
-            {
-                Effect::Blur
+            // Another folder, or none: `leave_side` has seen to it.
+            _ if self.folder.is_none() || !scm.used && self.back.starts_with("scm/") => return,
+            "scm/tree" if scm.status.entries.is_empty() || scm.error.is_some() => {
+                Effect::Focus("scm/refresh")
             }
-            "scm/tree" | "scm/message" if !scm.used => Effect::Focus("scm/show"),
-            "scm/tree" if scm.status.entries.is_empty() => Effect::Focus("scm/refresh"),
             "scm/message" if !scm.seen || scm.error.is_some() => Effect::Focus("scm/refresh"),
             "search/tree" if search.files.is_empty() => Effect::Focus("search/query"),
             _ => return,
         };
         self.effects.push(to);
+    }
+
+    /// The folder went, or another came: what has the keyboard in the side bar, a button too, may go
+    /// with it. As for `keep_in_side`, no editor may get it.
+    fn leave_side(&mut self) {
+        let at = self.back_at.as_deref().unwrap_or(self.back);
+        let within = |part| at.starts_with(part);
+        let to = if self.folder.is_none() {
+            let any = within("explorer/") || within("search/") || within("scm/");
+            any.then_some(Effect::Blur)
+        } else if within("scm/") {
+            Some(Effect::Focus("scm/show"))
+        } else {
+            // The fields stay.
+            let button = self.back_at.is_some() && within("search/");
+            button.then_some(Effect::Focus("search/query"))
+        };
+        self.effects.extend(to);
     }
 
     /// For when the explorer goes out of sight: ends the typing of a name as Escape does. Call it

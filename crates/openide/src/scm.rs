@@ -3060,6 +3060,77 @@ mod tests {
         assert!(rt.find("scm/tree").is_some());
     }
 
+    /// Closes the folder or opens another with the keyboard on `from`. Where it is then: at the end
+    /// of `to`, or nowhere. The left group shows an untitled document, which stays.
+    fn leave_folder(from: &'static str, close: bool, menu: bool, to: Option<&'static str>) {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "2\n");
+        f.show(&["changed:a.txt"]);
+        f.ide.new_untitled();
+        f.ide.open_file(&f.dir.path().join("b.txt"));
+        assert!(Commands::run(&mut f.ide, "workbench.action.splitEditor"));
+        if from.starts_with("search/") {
+            f.ide.side = Side::Search;
+        }
+        let mut rt = crate::testing::live_window(f.ide);
+        // What going to a group leaves to do is done before the next one.
+        for key in ["editor2/code", from] {
+            rt.frame(0.3);
+            rt.update(move |_, tx| tx.focus(key, false));
+            rt.frame(0.3);
+        }
+        keyboard_at(&mut rt, from);
+        let other = tempfile::tempdir().unwrap();
+        if menu {
+            click(&mut rt, "menu/file");
+            rt.frame(0.3);
+            click(&mut rt, "menu/workbench.action.closeFolder");
+        } else if close {
+            rt.update(|s, tx| crate::app::run_command(s, "workbench.action.closeFolder", tx));
+        } else {
+            // As the dialog's answer does it.
+            rt.update(|s, _| s.open_folder(other.path().to_owned()));
+        }
+        for _ in 0..4 {
+            rt.update(|_, _| ());
+            rt.frame(0.3);
+        }
+        press(&mut rt, Key::Text("zz".into()));
+        rt.update(move |s, tx| {
+            let at = tx.focused();
+            match to {
+                Some(to) => assert!(tx.focus_within(to), "{from} {close}: {at:?}"),
+                None => assert_eq!(at, None, "{from} {close} {menu}"),
+            }
+            assert_eq!(s.groups.focused, 1, "{from} {close}");
+            assert!(s.docs.iter().all(|d| !d.text.text.contains("zz")));
+        });
+    }
+
+    #[test]
+    fn the_keyboard_falls_into_no_editor_as_the_folder_goes() {
+        for from in ["scm/refresh", "scm/commit", "scm/message", "scm/tree"] {
+            leave_folder(from, true, false, None);
+            leave_folder(from, false, false, Some("scm/show"));
+        }
+        leave_folder("scm/refresh", true, true, None);
+        leave_folder("search/run", true, false, None);
+        leave_folder("search/run", false, false, Some("search/query"));
+    }
+
+    #[test]
+    fn the_keyboard_leaves_a_tree_that_an_error_hides() {
+        let Some(mut f) = fixture() else { return };
+        f.write("a.txt", "2\n");
+        f.show(&["changed:a.txt"]);
+        let mut rt = two_groups(f.ide, f.dir.path());
+        rt.update(|_, tx| tx.focus("scm/tree", false));
+        keyboard_at(&mut rt, "scm/tree");
+        rt.state.scm.lost();
+        assert!(!rt.state.scm.status.entries.is_empty());
+        keyboard_at(&mut rt, "scm/refresh");
+    }
+
     #[test]
     fn the_keyboard_stays_as_the_last_change_goes() {
         let Some(mut f) = fixture() else { return };
