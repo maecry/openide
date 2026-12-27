@@ -236,6 +236,11 @@ impl Ide {
             return;
         }
         self.focus_group(1 - group);
+        // The second editor becomes the first, which comes up anew.
+        if let Some(doc) = self.active_doc().filter(|_| group == 0) {
+            let was = editor::scroll_key(self, doc);
+            self.effects.push(Effect::KeepScroll(was));
+        }
         for doc in &mut self.docs {
             doc.group = 0;
         }
@@ -958,6 +963,58 @@ mod tests {
         assert!(in_group(&mut rt, 1));
         let i = rt.state.active.unwrap();
         assert_eq!(scrolled(&rt, i), was);
+    }
+
+    #[test]
+    fn the_second_editor_keeps_its_place_as_the_first_closes() {
+        let mut f = two();
+        f.ide.docs[3].text = rune::TextEdit::new("line\n".repeat(400));
+        f.ide.docs[3].text.set_caret(0);
+        let mut rt = live_window(f.ide);
+        let (x, y) = rt.find("editor2/body").unwrap();
+        for _ in 0..5 {
+            rt.wheel(x, y, -200.0);
+            rt.frame(0.3);
+        }
+        let scrolled = |rt: &Runtime<Ide>, i: usize| {
+            let key = editor::scroll_key(&rt.state, &rt.state.docs[i]);
+            rt.scroll_offset_f64(&key).unwrap().1
+        };
+        let was = scrolled(&rt, 3);
+        assert!(was > 500.0);
+        rt.update(|s, tx| {
+            s.close_tabs(|d| d.group == 0);
+            s.run_effects(tx);
+        });
+        rt.frame(0.05);
+        for id in rt.core_mut().take_after_presented() {
+            let shown = rune::PresentedOutcome::Presented(None);
+            rt.core_mut().answer_after_presented(id, shown);
+        }
+        rt.frame(0.4);
+        assert_eq!(shown(&rt.state), "c *d");
+        assert_eq!(scrolled(&rt, 1), was);
+    }
+
+    #[test]
+    fn dragging_the_divider_leaves_the_keyboard() {
+        let mut rt = live_window(two().ide);
+        assert!(in_group(&mut rt, 0));
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.3);
+        let at = |rt: &mut Runtime<Ide>, what: &'static str| {
+            rt.update(move |_, tx| assert!(tx.focus_within("agent/input"), "{what}"));
+        };
+        at(&mut rt, "before");
+        let (x, y) = rt.find("editor/split-handle").unwrap();
+        rt.pointer_down(x, y);
+        at(&mut rt, "pressed");
+        rt.pointer_move(x + 40.0, y);
+        rt.frame(0.05);
+        rt.pointer_up(x + 40.0, y);
+        rt.frame(0.3);
+        assert!(rt.state.groups.ratio > 0.5);
+        at(&mut rt, "after");
     }
 
     const CTRL: Mods = Mods {
