@@ -3,13 +3,36 @@ name: Build OpenIDE
 on:
   push:
     branches: [main, v1]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
+
+# A newer push to the same branch ends the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  check:
+    name: Format, lints and tests
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Six threads: two timed tests fail when the machine is busier than that.
+      - run: cargo test --locked --workspace -- --test-threads=6
+
   build:
     name: Build Windows app
     runs-on: windows-latest
