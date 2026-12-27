@@ -333,16 +333,17 @@ impl Ide {
             let Some(path) = path.and_then(|path| below(&root, &path)) else {
                 continue;
             };
-            let path = docs.get(&folded(&path)).cloned().unwrap_or(path);
+            let name = folded(&path);
+            let path = docs.get(&name).cloned().unwrap_or(path);
             let mut clients = self.lsp.clients.iter().filter(|c| c.name == server);
             let known = clients.find_map(|c| Some(i64::from(c.docs.get(&path)?.version)));
             if params["version"].as_i64().is_some_and(|v| Some(v) < known) {
                 continue;
             }
-            last.insert((server, path), params["diagnostics"].take());
+            last.insert((server, name), (path, params["diagnostics"].take()));
         }
         let mut hit = false;
-        for ((server, path), list) in last {
+        for ((server, _), (path, list)) in last {
             hit |= self.problems.set(server, path, &list);
         }
         if hit {
@@ -802,6 +803,28 @@ mod tests {
             // And goes by either name.
             assert!(publish(&mut f, file, Vec::new()));
             assert!(f.ide.problems.files.is_empty() && f.ide.problems.tree.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_last_list_of_a_poll_counts_however_the_file_is_spelled() {
+        let mut f = Fixture::new(&["file.ts"]);
+        let small = uri(&f, "file.ts");
+        let large = small.replace("file.ts", "File.ts");
+        let say = |uri: &str, all: Vec<Value>| {
+            let params = json!({"uri": uri, "diagnostics": all});
+            (SERVER.to_owned(), params)
+        };
+        let one = || vec![found(1, (0, 0), (0, 1), "x")];
+        for (first, last) in [(&small, &large), (&large, &small)] {
+            f.ide
+                .take_diagnostics(vec![say(first, one()), say(last, Vec::new())]);
+            assert!(f.ide.problems.files.is_empty(), "{last}");
+            f.ide
+                .take_diagnostics(vec![say(first, Vec::new()), say(last, one())]);
+            assert_eq!(f.ide.problems.listed(), 1, "{last}");
+            f.ide.take_diagnostics(vec![say(last, Vec::new())]);
         }
     }
 
