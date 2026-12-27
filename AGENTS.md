@@ -255,7 +255,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `tx.trash_paths` hands the path of a link to Windows' shell as it is; what that does with the target is not known, so the tree refuses links.
 
 ## Terminal
-- `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open`. `Terminal::pid()` is the shell while it runs, `None` after. What the user
+- `ide.terminals` (tab order), `ide.active_terminal`, `ide.panel_open` with `ide.panel == Panel::Terminal`. `Terminal::pid()` is the shell while it runs, `None` after. What the user
   runs in it is a descendant. `terminal.rs` is the model without Rune types, `terminal_view.rs` the panel, its commands and input.
 - A focused terminal gets every key except those `commands::applies` allows in `Place::Terminal`: VS Code's `commandsToSkipShell`, as far as we have
   them, and copy and paste. No chord starts there. Add to that list with care.
@@ -351,13 +351,22 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `lsp/transport.rs` is the program and its pipes, `lsp/client.rs` one server. `Conn::start(Launch { .. }, ide.wake_handle())` returns at once, `Client::new(name, conn, root, now)`
   sends `initialize`. Send nothing else until `Event::Ready`: the client does not hold it back, and a debug build stops there.
 - `lsp/mod.rs` decides when one runs. Only `Ide::want_server(path)` starts one, or asks (`Overlay::Confirm`, answered by the untitled `openide.lsp.allow` and `.deny`). It is called where the
-  **user** brings a file up: `Ide::brought_up` (`open_for_user`, `go_to_tab`), a click in the file tree, `open_start`, `restore_tabs` (the tab in front only). Never call it from `open_file`, `show_tab`,
+  **user** brings a file up: `Ide::brought_up` (`open_for_user`, `go_to_tab`), a click in the file tree, `open_start`, `restore_tabs` (the tab in front only), `next_wants_server`. Never call it from `open_file`, `show_tab`,
   follow mode or for an agent. After it, `Effect::Focus` only while `overlay` is `None`: the question has the keyboard.
 - `Ide::servers_allowed(folder)` goes by the folder's real path in `Config::language_server_folders`, never by anything in the folder. The file on disk is right about that map: `save_cfg` takes it from
   there, so a change goes to the disk first (`remember_answer`). The command comes from `SERVERS` or the user's settings, never from the folder.
 - `Ide::open_for_user` tells whether the file opened. Do not look at `notice` for that: it may be about a server.
 - Whatever takes the place of a question without `openide.confirm.cancel` (`close_window` does) clears `lsp.asked`, as it does `saving_all`.
 - A new part with clients' state: `Ide::stop_servers` takes clients out (another folder, settings, restart, a server that stopped and starts again). What belongs to a client goes there.
+- What servers know of the documents: only `Ide::sync_docs(now, flush)` sends `didOpen`, `didChange` and `didClose`, by comparing `Ide::docs` with `Client::docs` (`Synced`). It runs in `tick`, so nothing that opens,
+  edits, renames or closes a document has to say so. Before a request call it with `flush`, then take the client from `Ide::server_for(path)`: `None` if the server is not ready, or the
+  document is not told about (over 1 MiB, untitled, outside, another kind). `Synced::version` begins at 1 with each `didOpen`, also after the server started again: a version alone does not tell two texts apart.
+- `Ide::next_wants_server` after a command closed a tab; `remove_tab` itself does not ask, as it runs in loops.
+- Diagnostics come in through `Ide::take_diagnostics` (`problems.rs`) only: it takes a path as inside the folder without a look at the disk (`below`), drops old versions, and cleans and bounds the texts. The places in
+  `Problems` are UTF-16 of the text that the server had and may lie outside ours: use `Lines::offset`, or `Lines::offsets` for many, never as an index. Text of several lines from a server goes through `transport::fit`.
+- A new view of the bottom panel: a value of `app::Panel`, an arm in `terminal_view::view`, a tab in `terminal_view::header` with an untitled command, and its element with the keyboard in `app::KEEPS` and `Ide::close_panel`.
+  `panel_open` alone does not mean that a terminal shows, nor that there is one.
+- `testing::told(ide, &log)` waits until a fake server has read everything, and gives what it was sent since the last call.
 - Tests: `Lsp::path` is empty, so no server is found. `ide.attach_fake("rs", script)` gives a client over pipes, `Starting` until `poll_until(.. State::Ready)`, and the log of what it got.
   A fake that ends is started again as a program that is not there. For a real program put `client::tests::fake_lsp()` into `cfg.language_servers`.
 - `Client::pump(now)` is the only place where anything happens, limits too. `Ide::tick` wakes the window at `Client::next_limit`. `true` means there
@@ -367,7 +376,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - End a server with `Client::stop`, whose thread takes up to about 4 s. Dropping a `Client` ends it too but blocks for a moment: not on the UI thread, so use `Ide::stop_servers`.
   A program that ended may leave a child that holds its pipes open, so the writer's thread looks for that; the end of the pipe alone does not tell.
 - Limits: a message 64 MB, a header 8 kB, 64 MB waiting to be written, 256 messages or 64 MB read ahead, 200 for each pump, 60 s for `initialize`. A text from a server is shown
-  through `transport::short`.
+  through `transport::short` or `fit`.
 - `lsp_types::Uri` has no paths: use `uri::uri_of` and `uri::path_of`. A `\\?\UNC\..` folder comes back as `\\server\share\..`.
 - The fake server: `lsp/fake.rs` (its script is described there) on a thread over `std::io::pipe()`, or the example `fake_lsp <script.json>`, whose script also takes
   `log` and `child`. `cargo test <name>` does not build examples: get the program from a function like `fake_lsp()` in `client.rs`, never from a guessed path.

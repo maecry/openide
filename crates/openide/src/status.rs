@@ -8,6 +8,7 @@ use crate::agent_panel::visible;
 use crate::app::{Ide, run_command};
 use crate::bulk::count;
 use crate::doc::Eol;
+use crate::problems;
 
 pub fn item(key: &str, t: String, k: &Kit) -> El {
     text(t)
@@ -52,6 +53,7 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
         .gap(16.0)
         .center_y()
         .children(branch(s, k))
+        .child(problems::status(s, k))
         .children(chord(s, k))
         .child(row().grow(1.0));
     if let Some(job) = &s.copying {

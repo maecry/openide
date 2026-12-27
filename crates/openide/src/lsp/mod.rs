@@ -1,12 +1,10 @@
 //! Language servers of the open folder: when one starts, starts again and ends. What it says on the
 //! way is in `client.rs`.
 
-#[allow(dead_code)] // Task 18 uses the rest
 pub mod client;
 #[cfg(test)]
 mod fake;
 pub mod transport;
-#[allow(dead_code)] // Task 18 uses the rest
 pub mod uri;
 
 use std::collections::{HashMap, HashSet};
@@ -15,16 +13,40 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use lsp_types::{
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncSaveOptions,
+};
 use openide_agent::config::{Config, ServerConfig};
+use serde_json::{Value, json};
 
 use crate::agent_panel::visible;
-use crate::app::{Confirm, EDITOR, Ide, Overlay, canonical_file, is_on_network};
+use crate::app::{Confirm, EDITOR, Effect, Ide, Overlay, canonical_file, is_on_network};
+use crate::doc::Doc;
+use crate::explorer::id_of;
 use client::{Client, Event, State};
 use transport::{Conn, Launch, find_program};
+use uri::uri_of;
 
 /// How often a server starts again by itself in `RESTART_TIME`.
 const RESTARTS: usize = 3;
 const RESTART_TIME: Duration = Duration::from_secs(180);
+
+/// A larger document, in bytes, gets nothing from a server.
+const MAX_DOC: usize = 1024 * 1024;
+/// From the last key until a server is told of the change.
+const PAUSE: Duration = Duration::from_millis(200);
+/// The files that a server is told have changed on disk at one time.
+const MAX_CHANGED: usize = 500;
+/// Folders whose files change by the thousand as programs are built or installed.
+const BUILT: [&str; 3] = [".git", "target", "node_modules"];
+
+/// What a server knows of an open document.
+pub struct Synced {
+    /// From 1 on, each time that the document is opened there.
+    pub version: i32,
+    pub sent: String,
+}
 
 pub struct ServerSpec {
     pub name: &'static str,
@@ -134,11 +156,14 @@ struct Server {
     name: String,
     command: String,
     args: Vec<String>,
+    /// What the protocol calls the file's language.
+    language: String,
 }
 
 fn server_of(cfg: &Config, file: &Path) -> Option<Server> {
     let extension = file.extension()?.to_str()?;
     let is_it = |e: &str| e.eq_ignore_ascii_case(extension);
+    let known = |s: &ServerSpec| Some(s.files.iter().find(|(e, _)| is_it(e))?.1.to_owned());
     let mut own = cfg.language_servers.iter();
     if let Some(own) = own.find(|s| {
         let mut all = s.extensions.iter();
@@ -148,14 +173,18 @@ fn server_of(cfg: &Config, file: &Path) -> Option<Server> {
             name: own_name(cfg, own),
             command: own.command.trim().to_owned(),
             args: own.args.clone(),
+            language: match own.language.trim() {
+                "" => (SERVERS.iter().find_map(known)).unwrap_or(extension.to_lowercase()),
+                language => language.to_owned(),
+            },
         });
     }
-    let mut all = SERVERS.iter();
-    let spec = all.find(|s| s.files.iter().any(|(e, _)| is_it(e)))?;
+    let (spec, language) = SERVERS.iter().find_map(|s| Some((s, known(s)?)))?;
     Some(Server {
         name: spec.name.to_owned(),
         command: spec.command.to_owned(),
         args: spec.args.iter().map(|a| a.to_string()).collect(),
+        language,
     })
 }
 
@@ -175,7 +204,169 @@ fn own_name(cfg: &Config, own: &ServerConfig) -> String {
     }
 }
 
+/// Whether the server wants to hear of changes. Each has the whole text, which both kinds allow.
+fn takes_changes(caps: &ServerCapabilities) -> bool {
+    let kind = match &caps.text_document_sync {
+        Some(TextDocumentSyncCapability::Kind(kind)) => Some(*kind),
+        Some(TextDocumentSyncCapability::Options(o)) => o.change,
+        None => None,
+    };
+    kind.is_some_and(|k| {
+        [
+            TextDocumentSyncKind::FULL,
+            TextDocumentSyncKind::INCREMENTAL,
+        ]
+        .contains(&k)
+    })
+}
+
+/// Whether the server wants to hear of a save, and if so whether with the text.
+fn takes_saves(caps: &ServerCapabilities) -> Option<bool> {
+    match caps.text_document_sync.as_ref()? {
+        // As VS Code reads it.
+        TextDocumentSyncCapability::Kind(kind) => {
+            (*kind != TextDocumentSyncKind::NONE).then_some(false)
+        }
+        TextDocumentSyncCapability::Options(o) => match o.save.as_ref()? {
+            TextDocumentSyncSaveOptions::Supported(on) => on.then_some(false),
+            TextDocumentSyncSaveOptions::SaveOptions(o) => Some(o.include_text == Some(true)),
+        },
+    }
+}
+
 impl Ide {
+    /// Tells the servers that run which of their documents are open and what is in them, by
+    /// comparing with what they were told. Starts none. A change waits until `PAUSE` after the last
+    /// key, or with `flush` not at all: do that before a request. When to call this again.
+    pub fn sync_docs(&mut self, now: Instant, flush: bool) -> Option<Instant> {
+        let ready = |c: &Client| c.state == State::Ready;
+        if !self.lsp.clients.iter().any(ready) {
+            return None;
+        }
+        // Without untitled documents, whose paths are relative.
+        let fits = |d: &&Doc| d.text.text.len() <= MAX_DOC && self.is_inside(&d.path);
+        let docs = self.docs.iter().filter(fits);
+        let docs: Vec<_> = docs
+            .filter_map(|d| Some((d, server_of(&self.cfg, &d.path)?, uri_of(&d.path)?)))
+            .collect();
+        let mut next: Option<Instant> = None;
+        for client in self.lsp.clients.iter_mut().filter(|c| ready(c)) {
+            let mine = || docs.iter().filter(|(_, s, _)| s.name == client.name);
+            let gone = |path: &PathBuf| !mine().any(|(d, ..)| d.path == *path);
+            let gone: Vec<_> = client.docs.keys().filter(|p| gone(p)).cloned().collect();
+            let mine: Vec<_> = mine().collect();
+            for path in gone {
+                client.docs.remove(&path);
+                let params = json!({"textDocument": {"uri": uri_of(&path)}});
+                client.notify("textDocument/didClose", params);
+            }
+            let changes = takes_changes(&client.caps);
+            for (doc, server, uri) in mine {
+                let text = &doc.text.text;
+                let Some(synced) = client.docs.get_mut(&doc.path) else {
+                    let (version, sent) = (1, text.clone());
+                    let synced = Synced { version, sent };
+                    client.docs.insert(doc.path.clone(), synced);
+                    let params = json!({"textDocument": {
+                        "uri": uri, "languageId": server.language, "version": version, "text": text
+                    }});
+                    client.notify("textDocument/didOpen", params);
+                    continue;
+                };
+                if !changes || synced.sent == *text {
+                    continue;
+                }
+                let at = doc.edited.map(|at| at + PAUSE);
+                if let Some(at) = at.filter(|at| *at > now && !flush) {
+                    next = Some(next.map_or(at, |next| next.min(at)));
+                    continue;
+                }
+                synced.version += 1;
+                synced.sent.clone_from(text);
+                let params = json!({
+                    "textDocument": {"uri": uri, "version": synced.version},
+                    "contentChanges": [{"text": text}]
+                });
+                client.notify("textDocument/didChange", params);
+            }
+        }
+        next
+    }
+
+    /// The server that is ready and has this document open.
+    pub fn server_for(&mut self, path: &Path) -> Option<&mut Client> {
+        let mut all = self.lsp.clients.iter_mut();
+        all.find(|c| c.state == State::Ready && c.docs.contains_key(path))
+    }
+
+    /// The user saved these.
+    pub fn tell_saved(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        self.sync_docs(Instant::now(), true);
+        for path in paths {
+            let doc = self.docs.iter().position(|d| d.path == *path);
+            let wants = (self.server_for(path)).and_then(|c| takes_saves(&c.caps));
+            let (Some(i), Some(with_text)) = (doc, wants) else {
+                continue;
+            };
+            let mut params = json!({"textDocument": {"uri": uri_of(path)}});
+            if with_text {
+                params["text"] = json!(self.docs[i].text.text);
+            }
+            if let Some(client) = self.server_for(path) {
+                client.notify("textDocument/didSave", params);
+            }
+        }
+    }
+
+    /// Tells the servers that asked for it what changed on disk.
+    // shortcut: up to 500 files at a time, and nothing if the watcher lost count; send the rest too
+    // if a server is found to miss it.
+    pub fn tell_changed(&mut self, paths: &HashSet<PathBuf>) {
+        let wants = |c: &Client| c.state == State::Ready && c.watches;
+        let Some(root) = &self.folder else { return };
+        if !self.lsp.clients.iter().any(wants) {
+            return;
+        }
+        let change = |path: &PathBuf| {
+            let id = path.strip_prefix(root).ok()?;
+            if id.iter().any(|part| BUILT.iter().any(|b| part == *b)) {
+                return None;
+            }
+            // Of the link, if it is one: what it leads to may lie outside.
+            let kind = match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => return None,
+                Ok(_) if self.file_list.has(&id_of(id)) == Some(false) => 1,
+                Ok(_) => 2,
+                Err(_) => 3,
+            };
+            Some(json!({"uri": uri_of(path)?, "type": kind}))
+        };
+        let changes: Vec<Value> = paths.iter().filter_map(change).take(MAX_CHANGED).collect();
+        if changes.is_empty() {
+            return;
+        }
+        let params = json!({"changes": changes});
+        for client in self.lsp.clients.iter_mut().filter(|c| wants(c)) {
+            client.notify("workspace/didChangeWatchedFiles", params.clone());
+        }
+    }
+
+    /// After a tab closed: the user sees another file now. One that only follow mode opened starts
+    /// nothing.
+    pub fn next_wants_server(&mut self) {
+        let front = self.active_doc().map(|d| d.path.clone());
+        if let Some(path) = front.filter(|p| !self.following.is_preview(p)) {
+            self.want_server(&path);
+            // The question it may have asked keeps the keyboard.
+            if !matches!(self.overlay, Overlay::None) {
+                self.effects.retain(|e| !matches!(e, Effect::Focus(_)));
+            }
+        }
+    }
+
     /// Starts the server for a file that the user has brought up, or asks whether one may start in
     /// this folder. Never call it for what an agent or a search opened.
     pub fn want_server(&mut self, path: &Path) {
@@ -335,13 +526,14 @@ impl Ide {
         let lsp = &mut self.lsp;
         lsp.ending.retain(|t| !t.is_finished());
         let (mut hit, mut more, mut stopped) = (false, false, Vec::new());
+        let (mut ready, mut found) = (false, Vec::new());
         for client in &mut lsp.clients {
             let (events, rest) = client.pump(now);
             more |= rest;
             for event in events {
                 match event {
                     Event::Ready => {
-                        hit = true;
+                        (hit, ready) = (true, true);
                         if let Some(run) = lsp.runs.get_mut(&client.name) {
                             run.ready = true;
                         }
@@ -350,13 +542,23 @@ impl Ide {
                         hit = true;
                         stopped.push(client.name.clone());
                     }
-                    // Task 18 and later take these in.
+                    Event::Notification(method, params)
+                        if method == "textDocument/publishDiagnostics" =>
+                    {
+                        found.push((client.name.clone(), params));
+                    }
+                    // Task 19 and later take these in.
                     Event::Reply(..) | Event::Notification(..) => {}
                 }
             }
         }
+        hit |= self.take_diagnostics(found);
         for name in stopped {
             self.server_stopped(name, now);
+        }
+        if ready {
+            // It knows no document yet, also if it only started again.
+            self.sync_docs(now, false);
         }
         if more {
             (self.wake_handle())();
@@ -368,6 +570,7 @@ impl Ide {
         let Some(mut run) = self.lsp.runs.remove(&name) else {
             return;
         };
+        self.forget_problems(&name);
         // One that never gets ready takes a third of the time for each start, so it would go on for
         // ever.
         if run.ready {
@@ -393,10 +596,11 @@ impl Ide {
 
     /// Takes these out at once, so that nothing they still say counts. They end on threads.
     pub fn stop_servers(&mut self, which: impl Fn(&Client) -> bool) {
-        let lsp = &mut self.lsp;
-        for client in lsp.clients.extract_if(.., |c| which(c)) {
-            lsp.runs.remove(&client.name);
-            lsp.ending.push(client.stop());
+        let gone: Vec<_> = self.lsp.clients.extract_if(.., |c| which(c)).collect();
+        for client in gone {
+            self.forget_problems(&client.name);
+            self.lsp.runs.remove(&client.name);
+            self.lsp.ending.push(client.stop());
         }
     }
 
@@ -509,12 +713,12 @@ impl Ide {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Effect, name, on_close_request, poll};
+    use crate::app::{name, on_close_request, poll};
     use crate::commands::Commands;
     use crate::lsp::client::tests::fake_lsp;
-    use crate::testing::{Fixture, click, poll_for, poll_until, until, window};
+    use crate::save::Then;
+    use crate::testing::{Fixture, click, poll_for, poll_until, told, until, window};
     use rune::Tx;
-    use serde_json::{Value, json};
     use std::fs;
 
     const CANCEL: &str = "openide.confirm.cancel";
@@ -1000,7 +1204,19 @@ mod tests {
         };
         assert_eq!([0, 1, 2, 3].map(|m| stop(true, m)), [1, 2, 3, 3]);
         assert_eq!([4, 20].map(|m| stop(true, m)), [3, 1]);
-        assert_eq!([23, 26, 40].map(|m| stop(false, m)), [2, 3, 3]);
+        assert_eq!([23, 26].map(|m| stop(false, m)), [2, 3]);
+        // It stays stopped, and what it found goes all the same.
+        let a = json!({"line": 0, "character": 0});
+        let one = json!({"range": {"start": a, "end": a}, "message": "x"});
+        let params = json!({"uri": uri(&f, "a.rs"), "diagnostics": [one]});
+        assert!(
+            f.ide
+                .take_diagnostics(vec![("rust-analyzer".into(), params)])
+        );
+        let now = start + Duration::from_secs(60 * 40);
+        f.ide.server_stopped("rust-analyzer".into(), now);
+        assert_eq!(f.ide.lsp.runs["rust-analyzer"].restarts.len(), 3);
+        assert!(f.ide.problems.files.is_empty());
         end(&mut f.ide);
     }
 
@@ -1211,6 +1427,388 @@ mod tests {
         ] {
             assert_eq!(commands.bindable(id).is_some(), listed, "{id}");
             assert_eq!(commands.keys_for(id), None);
+        }
+    }
+
+    /// With `file` open and the server ready, which was told of it. `sync`: its `textDocumentSync`.
+    fn synced(
+        files: &[&str],
+        sync: Value,
+    ) -> (Fixture, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut f = Fixture::new(files);
+        f.open(files[0]);
+        let script = json!({"capabilities": {"textDocumentSync": sync}});
+        let log = f.ide.attach_fake("rs", script);
+        poll_until(&mut f.ide, |s| s.lsp.clients[0].state == State::Ready);
+        let methods: Vec<_> = told(&mut f.ide, &log).into_iter().map(|(m, _)| m).collect();
+        let first = ["initialize", "initialized", "textDocument/didOpen"];
+        assert_eq!(methods, first);
+        (f, log)
+    }
+
+    fn uri(f: &Fixture, file: &str) -> Value {
+        json!(uri_of(&f.ide.folder.as_ref().unwrap().join(file)).unwrap())
+    }
+
+    /// The methods without `textDocument/`, each with the file's name and version.
+    fn short_of(told: &[(String, Value)]) -> Vec<String> {
+        let short = |(method, params): &(String, Value)| {
+            let doc = &params["textDocument"];
+            let file = doc["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+            let method = method.strip_prefix("textDocument/").unwrap();
+            format!("{method} {file} {}", doc["version"])
+        };
+        told.iter().map(short).collect()
+    }
+
+    #[test]
+    fn edits_reach_the_server_after_a_pause() {
+        let mut f = Fixture::new(&["a.rs"]);
+        f.open("a.rs");
+        let log = f
+            .ide
+            .attach_fake("rs", json!({"capabilities": {"textDocumentSync": 2}}));
+        poll_until(&mut f.ide, |s| s.lsp.clients[0].state == State::Ready);
+        let document = |version, text: &str| json!({"uri": uri(&f, "a.rs"), "languageId": "rust", "version": version, "text": text});
+        let (first, uri) = (document(1, "text\n"), uri(&f, "a.rs"));
+        let got = told(&mut f.ide, &log);
+        let opened = (
+            "textDocument/didOpen".to_owned(),
+            json!({"textDocument": first}),
+        );
+        assert_eq!(got[2..], [opened]);
+
+        f.edit();
+        let at = f.ide.docs[0].edited.unwrap();
+        let after = |ms| at + Duration::from_millis(ms);
+        let (_, next) = f.ide.tick(after(199));
+        assert_eq!(next, Some(after(200)));
+        assert_eq!(told(&mut f.ide, &log), []);
+        f.ide.tick(after(200));
+        let change = |version, text: &str| {
+            let params = json!({
+                "textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]
+            });
+            ("textDocument/didChange".to_owned(), params)
+        };
+        assert_eq!(told(&mut f.ide, &log), [change(2, "new text\n")]);
+        // Once.
+        assert_eq!(f.ide.tick(after(200)).1, None);
+        assert_eq!(told(&mut f.ide, &log), []);
+
+        // Another key in the pause makes it begin anew.
+        f.edit();
+        let at = f.ide.docs[0].edited.unwrap();
+        f.ide.docs[0].edited = Some(at + Duration::from_millis(100));
+        f.ide.tick(at + Duration::from_millis(299));
+        assert_eq!(told(&mut f.ide, &log), []);
+        f.ide.sync_docs(at, true);
+        assert_eq!(told(&mut f.ide, &log), [change(3, "new new text\n")]);
+        // What no key made does not wait: undo from a menu, a file read again.
+        f.ide.docs[0].edited = None;
+        f.ide.docs[0].text = rune::TextEdit::new("other\n");
+        f.ide.tick(at);
+        assert_eq!(told(&mut f.ide, &log), [change(4, "other\n")]);
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn a_server_without_sync_gets_no_changes() {
+        for (sync, changes) in [
+            (json!(0), false),
+            (Value::Null, false),
+            (json!({"openClose": true}), false),
+            (json!({"change": 0}), false),
+            (json!(1), true),
+            (json!({"change": 2}), true),
+        ] {
+            let (mut f, log) = synced(&["a.rs"], sync.clone());
+            f.edit();
+            let before = f.ide.docs[0].edited.unwrap();
+            assert_eq!(f.ide.sync_docs(before, false).is_some(), changes);
+            f.ide.sync_docs(before, true);
+            assert_eq!(told(&mut f.ide, &log).len(), usize::from(changes), "{sync}");
+            end(&mut f.ide);
+        }
+    }
+
+    #[test]
+    fn renaming_and_closing_a_tab_close_the_document() {
+        let (mut f, log) = synced(&["a.rs"], json!(1));
+        f.edit();
+        f.ide.sync_docs(Instant::now(), true);
+        told(&mut f.ide, &log);
+        f.ide.rename("a.rs", "b.rs");
+        assert_eq!(f.names(), ["b.rs"]);
+        f.ide.tick(Instant::now());
+        assert_eq!(
+            short_of(&told(&mut f.ide, &log)),
+            ["didClose a.rs null", "didOpen b.rs 1"]
+        );
+        // Into a file of another kind.
+        f.ide.rename("b.rs", "b.txt");
+        f.ide.tick(Instant::now());
+        assert_eq!(short_of(&told(&mut f.ide, &log)), ["didClose b.rs null"]);
+        f.ide.rename("b.txt", "b.rs");
+        f.ide.tick(Instant::now());
+        told(&mut f.ide, &log);
+        f.ide.remove_tab(0);
+        f.ide.tick(Instant::now());
+        assert_eq!(short_of(&told(&mut f.ide, &log)), ["didClose b.rs null"]);
+        assert!(f.ide.lsp.clients[0].docs.is_empty());
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn large_untitled_and_outside_documents_are_not_sent() {
+        let (mut f, log) = synced(&["a.rs", "fits.rs", "large.rs", "a.txt"], json!(1));
+        fs::write(f.path("fits.rs"), "x".repeat(1_048_576)).unwrap();
+        fs::write(f.path("large.rs"), "x".repeat(1_048_577)).unwrap();
+        fs::write(f.path("../out.rs"), "").unwrap();
+        for file in ["fits.rs", "large.rs", "a.txt", "../out.rs"] {
+            f.open(file);
+        }
+        f.ide.new_untitled();
+        f.ide.docs.last_mut().unwrap().path = "Untitled.rs".into();
+        f.ide.sync_docs(Instant::now(), true);
+        assert_eq!(short_of(&told(&mut f.ide, &log)), ["didOpen fits.rs 1"]);
+        // One that grows too large is closed there.
+        f.ide.docs[1].text.insert("y");
+        f.ide.sync_docs(Instant::now(), true);
+        assert_eq!(short_of(&told(&mut f.ide, &log)), ["didClose fits.rs null"]);
+        let paths: Vec<_> = f.ide.docs.iter().map(|d| d.path.clone()).collect();
+        let known: Vec<_> = paths
+            .iter()
+            .map(|p| f.ide.server_for(p).is_some())
+            .collect();
+        assert_eq!(known, [true, false, false, false, false, false]);
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn a_server_that_started_again_is_told_of_all_documents() {
+        let mut f = Fixture::new(&["a.rs", "b.rs"]);
+        allow(&mut f);
+        let log = fake(
+            &mut f,
+            json!({"exit_on": "textDocument/didChange", "capabilities": {"textDocumentSync": 1}}),
+        );
+        f.open("b.rs");
+        up(&mut f, "a.rs");
+        let opened = |n| move |_: &Ide| sent(&log, "textDocument/didOpen") == n;
+        poll_until(&mut f.ide, opened.clone()(2));
+        f.edit();
+        f.ide.sync_docs(Instant::now(), true);
+        poll_for(&mut f.ide, 20, opened(4));
+        let docs = &f.ide.lsp.clients[0].docs;
+        assert!(docs.len() == 2 && docs.values().all(|d| d.version == 1));
+        assert!(docs.values().any(|d| d.sent == "new text\n"));
+        // One that stays stopped is told nothing, which a debug build would notice.
+        f.ide.lsp.clients[0].state = State::Stopped("why".into());
+        assert_eq!(f.ide.sync_docs(Instant::now(), true), None);
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn an_agents_file_is_told_to_a_server_that_runs() {
+        let mut f = installed(
+            &["a.rs", "b.rs", "c.py"],
+            &["rust-analyzer", "pyright-langserver"],
+        );
+        let log = f.ide.attach_fake("rs", json!({}));
+        f.open("b.rs");
+        f.open("c.py");
+        poll_until(&mut f.ide, |s| s.lsp.clients[0].state == State::Ready);
+        assert_eq!(short_of(&told(&mut f.ide, &log)[2..]), ["didOpen b.rs 1"]);
+        assert_eq!(clients(&f.ide), ["rust-analyzer"]);
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn a_save_is_told_if_the_server_wants_it() {
+        for (sync, text) in [
+            (json!({"change": 1}), None),
+            (json!({"change": 1, "save": false}), None),
+            (json!({"change": 1, "save": true}), Some(false)),
+            (json!({"change": 1, "save": {}}), Some(false)),
+            (
+                json!({"change": 1, "save": {"includeText": true}}),
+                Some(true),
+            ),
+            (json!(1), Some(false)),
+        ] {
+            let (mut f, log) = synced(&["a.rs"], sync.clone());
+            f.edit();
+            f.run("workbench.action.files.save");
+            // First the text that was saved, without a pause.
+            let mut expected = vec!["didChange a.rs 2"];
+            expected.extend(text.map(|_| "didSave a.rs null"));
+            let got = told(&mut f.ide, &log);
+            assert_eq!(short_of(&got), expected, "{sync}");
+            if let Some(with_text) = text {
+                let text = &got[1].1["text"];
+                assert_eq!(
+                    *text,
+                    if with_text {
+                        json!("new text\n")
+                    } else {
+                        Value::Null
+                    }
+                );
+            }
+            end(&mut f.ide);
+        }
+        // Under another name.
+        let (mut f, log) = synced(&["a.rs"], json!(1));
+        let (from, to) = (f.ide.docs[0].path.clone(), f.path("b.rs"));
+        f.ide.save_as(&from, &to, Then::Stay);
+        assert_eq!(
+            short_of(&told(&mut f.ide, &log)),
+            ["didClose a.rs null", "didOpen b.rs 1", "didSave b.rs null"]
+        );
+        end(&mut f.ide);
+    }
+
+    #[test]
+    fn changes_on_disk_are_told_to_a_server_that_asked() {
+        for asks in [true, false] {
+            let mut f = Fixture::new(&["a.rs", "gone.rs", "dir/x.rs", "target/x.rs"]);
+            poll_until(&mut f.ide, |s| s.file_list.has("a.rs").is_some());
+            let method = "workspace/didChangeWatchedFiles";
+            let ask = json!({"id": "x", "method": "client/registerCapability",
+                "params": {"registrations": [{"id": "1", "method": method}]}});
+            let script = match asks {
+                true => json!({"send": [ask]}),
+                false => json!({}),
+            };
+            let log = f.ide.attach_fake("rs", script);
+            poll_until(&mut f.ide, |s| s.lsp.clients[0].state == State::Ready);
+            if asks {
+                poll_until(&mut f.ide, |s| s.lsp.clients[0].watches);
+            }
+            told(&mut f.ide, &log);
+            let root = f.ide.folder.clone().unwrap();
+            fs::remove_file(root.join("gone.rs")).unwrap();
+            fs::write(root.join("new.rs"), "").unwrap();
+            let files = ["a.rs", "gone.rs", "new.rs", "dir", "target/x.rs"];
+            let mut files = files.map(|file| root.join(file)).to_vec();
+            files.push(root.with_file_name("out.rs"));
+            f.ide.tell_changed(&files.into_iter().collect());
+            let got = told(&mut f.ide, &log);
+            if !asks {
+                assert_eq!(got, []);
+                continue;
+            }
+            assert_eq!(got.len(), 1);
+            let changes = got[0].1["changes"].as_array().unwrap().iter();
+            let mut changes: Vec<_> = changes
+                .map(|c| (c["uri"].clone(), c["type"].as_i64().unwrap()))
+                .collect();
+            changes.sort_by_key(|c| c.1);
+            let expected = [("new.rs", 1), ("a.rs", 2), ("gone.rs", 3)];
+            assert_eq!(changes, expected.map(|(file, kind)| (uri(&f, file), kind)));
+            // At most so many, and nothing at all is not told.
+            let many = (0..600).map(|i| root.join(format!("{i}.rs"))).collect();
+            f.ide.tell_changed(&many);
+            assert_eq!(
+                told(&mut f.ide, &log)[0].1["changes"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                500
+            );
+            f.ide.tell_changed(&[root.join("target/y")].into());
+            assert_eq!(told(&mut f.ide, &log), []);
+            // By way of the watcher.
+            fs::write(root.join("a.rs"), "changed\n").unwrap();
+            let start = Instant::now();
+            loop {
+                poll(&mut f.ide);
+                let got = told(&mut f.ide, &log);
+                if got
+                    .iter()
+                    .any(|(m, p)| m == method && p.to_string().contains("a.rs"))
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed().as_secs() < 5,
+                    "the watcher's news is not told"
+                );
+            }
+            end(&mut f.ide);
+        }
+    }
+
+    #[test]
+    fn a_file_saved_as_and_the_next_tab_get_a_server() {
+        let mut f = installed(&["a.txt", "b.rs"], &["rust-analyzer"]);
+        f.open("a.txt");
+        let (from, to) = (f.ide.docs[0].path.clone(), f.path("a.rs"));
+        f.ide.save_as(&from, &to, Then::Stay);
+        assert!(f.asks() && !f.ide.effects.iter().any(|e| matches!(e, Effect::Focus(_))));
+
+        // Closed with a question or without, or deleted.
+        for close in 0..4 {
+            let mut f = installed(&["a.txt", "b.rs"], &["rust-analyzer"]);
+            f.open("b.rs");
+            f.open("a.txt");
+            match close {
+                0 => f.run("workbench.action.closeActiveEditor"),
+                1 => {
+                    let path = f.ide.docs[1].path.clone();
+                    f.ide.trashed(&path);
+                }
+                _ => {
+                    f.edit();
+                    f.run("workbench.action.closeActiveEditor");
+                    assert!(f.asks() && f.ide.lsp.asked.is_none());
+                    // As the question's button does.
+                    f.ide.effects.push(Effect::Focus(EDITOR));
+                    f.answer(["openide.close.save", "openide.close.discard"][close - 2]);
+                }
+            }
+            assert_eq!(f.names(), ["b.rs"]);
+            assert!(f.asks() && f.ide.lsp.asked.is_some(), "{close}");
+            assert!(!f.ide.effects.iter().any(|e| matches!(e, Effect::Focus(_))));
+        }
+    }
+
+    #[test]
+    fn an_agents_file_that_comes_to_the_front_starts_nothing() {
+        let mut f = installed(&["a.rs", "b.txt"], &["rust-analyzer"]);
+        allow(&mut f);
+        f.ide.follow.forced = Some(true);
+        crate::testing::sync(&mut f.ide, false);
+        fs::write(f.path("a.rs"), "an agent's\n").unwrap();
+        until(&mut f.ide, false, |s| {
+            s.active_doc().is_some_and(|d| name(&d.path) == "a.rs")
+        });
+        up(&mut f, "b.txt");
+        f.run("workbench.action.closeActiveEditor");
+        assert_eq!(f.names(), ["a.rs"]);
+        assert!(f.ide.lsp.clients.is_empty());
+    }
+
+    #[test]
+    fn a_files_language_has_the_protocols_name() {
+        let mut f = Fixture::new(&[]);
+        let language =
+            |f: &Fixture, file: &str| server_of(&f.ide.cfg, Path::new(file)).unwrap().language;
+        for (file, is) in [
+            ("a.RS", "rust"),
+            ("a.tsx", "typescriptreact"),
+            ("a.h", "cpp"),
+        ] {
+            assert_eq!(language(&f, file), is);
+        }
+        own(&mut f, ".h", "x", &[]);
+        assert_eq!(language(&f, "a.h"), "x");
+        for (extension, is) in [("h", "cpp"), ("Vue", "vue")] {
+            f.ide.cfg.language_servers.clear();
+            own(&mut f, extension, "x", &[]);
+            f.ide.cfg.language_servers[0].language.clear();
+            assert_eq!(language(&f, &format!("a.{extension}")), is);
         }
     }
 }

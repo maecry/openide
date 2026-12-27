@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::app::{Ide, Overlay, name, poll};
 use crate::commands::{Commands, Place};
 use crate::git::{self, GitError, Limit, Repo};
@@ -61,6 +63,27 @@ impl Fixture {
 
     pub(crate) fn names(&self) -> Vec<String> {
         self.ide.docs.iter().map(|d| name(&d.path)).collect()
+    }
+}
+
+/// What a server of `Ide::attach_fake` was told since the last call: each method with its parameters.
+pub(crate) fn told(ide: &mut Ide, log: &std::sync::Mutex<Vec<String>>) -> Vec<(String, Value)> {
+    ide.lsp.clients[0].notify("x/mark", Value::Null);
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed().as_secs() < 5, "it reads nothing");
+        std::thread::sleep(Duration::from_millis(5));
+        let mut log = log.lock().unwrap();
+        if log.last().is_some_and(|line| line.contains("x/mark")) {
+            let all = log.drain(..).map(|line| {
+                let mut line: Value = serde_json::from_str(&line).unwrap();
+                let method = line["method"].as_str().unwrap_or_default().to_owned();
+                (method, line["params"].take())
+            });
+            return all
+                .filter(|(m, _)| !m.is_empty() && m != "x/mark")
+                .collect();
+        }
     }
 }
 

@@ -9,12 +9,14 @@ use rune::{
 };
 use rune_kit::shell::{TabItem, TabOrientation, TabOverflow, TabStrip};
 use rune_kit::{
-    AnsiColor, AnsiPalette, Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit,
+    AnsiColor, AnsiPalette, Badge, Button, ButtonVariant, ControlSize, Dialog, IconButton,
+    IconButtonVariant, Kit,
 };
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{EDITOR, Effect, Ide, run_command};
+use crate::app::{EDITOR, Effect, Ide, Panel, run_command};
+use crate::problems;
 use crate::terminal::{
     Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
 };
@@ -35,17 +37,38 @@ const SHOWN: usize = 20_000;
 
 impl Ide {
     pub fn toggle_terminal(&mut self) {
-        if self.panel_open {
-            self.panel_open = false;
-            // Elsewhere it stays, with a name being typed in the tree.
-            if [VIEW, EDITOR].contains(&self.keyboard) {
-                self.focus_editor();
-            }
-        } else if self.terminals.is_empty() {
+        if self.panel_open && self.panel == Panel::Terminal {
+            self.close_panel();
+        } else {
+            self.show_terminals();
+        }
+    }
+
+    /// Shows the terminals in the panel, and starts one if there is none.
+    pub fn show_terminals(&mut self) {
+        if self.terminals.is_empty() {
             self.new_terminal();
         } else {
-            self.panel_open = true;
-            self.effects.push(Effect::Focus(VIEW));
+            self.show_terminal(self.active_terminal);
+        }
+    }
+
+    /// Closes the panel, or opens it with what it showed last.
+    pub fn toggle_panel(&mut self) {
+        if self.panel_open {
+            self.close_panel();
+        } else if self.panel == Panel::Problems {
+            self.show_problems();
+        } else {
+            self.show_terminals();
+        }
+    }
+
+    pub fn close_panel(&mut self) {
+        self.panel_open = false;
+        // Elsewhere it stays, with a name being typed in the tree.
+        if [VIEW, EDITOR, problems::TREE, problems::NONE].contains(&self.keyboard) {
+            self.focus_editor();
         }
     }
 
@@ -71,6 +94,7 @@ impl Ide {
 
     fn show_terminal(&mut self, i: usize) {
         self.active_terminal = i;
+        self.panel = Panel::Terminal;
         self.panel_open = true;
         self.effects.push(Effect::Focus(VIEW));
     }
@@ -99,7 +123,9 @@ impl Ide {
         if self.active_terminal > i || self.active_terminal == self.terminals.len() {
             self.active_terminal = self.active_terminal.saturating_sub(1);
         }
-        if self.terminals.is_empty() {
+        if self.panel != Panel::Terminal {
+            // The panel has something else to show, and the keyboard is not in it for this one.
+        } else if self.terminals.is_empty() {
             self.panel_open = false;
             self.drop_typed_name();
             self.focus_editor();
@@ -193,7 +219,7 @@ impl Ide {
             );
             return true;
         }
-        changed > 0 && self.panel_open
+        changed > 0 && self.panel_open && self.panel == Panel::Terminal
     }
 
     /// Opens a file named in the output, as the user would. False if there is no such file.
@@ -315,25 +341,42 @@ fn key_bytes(ev: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     encode_key(name, ctrl, alt, shift, app_cursor)
 }
 
-/// `strip_width` is what `terminal/tabs` measured last frame.
-pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
+/// The panel, with the view that it shows. `strip_width` is what `terminal/tabs` measured last frame.
+pub fn view(s: &Ide, strip_width: Option<f32>, k: &'static Kit) -> El {
     let palette = AnsiPalette::from_kit(k);
     let theme = theme(&palette);
     for t in &s.terminals {
         t.set_theme(theme);
     }
-    let Some(terminal) = s.terminals.get(s.active_terminal) else {
-        return el();
-    };
     if !s.panel_open {
         return el();
     }
+    let body = match s.panel {
+        Panel::Problems => vec![problems::view(s, k)],
+        Panel::Terminal => match s.terminals.get(s.active_terminal) {
+            Some(terminal) => terminal_body(s, terminal, &palette, k),
+            None => return el(),
+        },
+    };
+    col()
+        .key("terminal/panel")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        // The header needs more room than a narrow window has for it.
+        .clip_x()
+        .fill(k.c.bg_base)
+        .child(header(s, strip_width, k))
+        .children(body)
+}
+
+fn terminal_body(s: &Ide, terminal: &Terminal, palette: &AnsiPalette, k: &Kit) -> Vec<El> {
     let screen = terminal.screen();
     let cols = screen.rows[0].iter().map(|r| r.cols).sum();
     let cursor = screen.cursor.filter(|_| !terminal.exited());
     let rows = screen.rows.iter().enumerate().map(|(i, runs)| {
         let cursor = cursor.filter(|c| usize::from(c.1) == i).map(|c| c.0);
-        Rc::new(grid_row(runs, cursor, s.terminal_focused, &palette, k))
+        Rc::new(grid_row(runs, cursor, s.terminal_focused, palette, k))
     });
     let mut cells = grid(cols, CELL_W, CELL_H, rows.collect()).key("terminal/screen");
     if rune::is_headless() {
@@ -383,32 +426,22 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &Kit) -> El {
             .into_iter()
             .fold(body, |body, el| body.portal("window", el));
     }
-    let mut panel = col()
-        .key("terminal/panel")
+    let body = col()
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
-        // The header needs more room than a narrow window has for it.
-        .clip_x()
-        .fill(k.c.bg_base)
-        .child(header(s, strip_width, k))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(12.0)
-                .pb(6.0)
-                .child(body),
-        );
+        .px(12.0)
+        .pb(6.0)
+        .child(body);
+    let mut parts = vec![body];
     if terminal.exited() {
         let note = text("[process exited] Press any key to close it.")
             .font(k.ty.ui)
             .color(k.c.text_muted)
             .key("terminal/exited");
-        panel = panel.child(row().w_full().px(12.0).pb(6.0).child(note));
+        parts.push(row().w_full().px(12.0).pb(6.0).child(note));
     }
-    panel
+    parts
 }
 
 fn what_runs(pasted: &str) -> String {
@@ -492,7 +525,8 @@ fn theme(palette: &AnsiPalette) -> Theme {
     }
 }
 
-fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
+/// The panel's tabs, and what its view needs.
+fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
     let button = |icon, key, id: &'static str, label: &'static str| {
         IconButton::new(icon)
             .variant(IconButtonVariant::GhostMuted)
@@ -532,22 +566,60 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
             }
         })
         .build(k);
-    // The first is the panel itself while there is no other view.
-    let views = [("panel/tab-terminal", "TERMINAL", true)];
-    let views = views.into_iter().map(|(key, name, shown)| {
+    // In VS Code's order.
+    let views = [
+        (
+            Panel::Problems,
+            "panel/tab-problems",
+            "PROBLEMS",
+            "openide.panel.problems",
+        ),
+        (
+            Panel::Terminal,
+            "panel/tab-terminal",
+            "TERMINAL",
+            "openide.panel.terminal",
+        ),
+    ];
+    let views = views.map(|(view, key, name, id)| {
+        let shown = s.panel == view;
         let ink = if shown { k.c.text_base } else { k.c.text_muted };
         let line = el().key("panel-line").h(1.0).fill(k.c.text_accent);
         let line = line.pin(Some(0.0), None, Some(0.0), Some(0.0));
-        row()
+        let badge = (view == Panel::Problems && !s.problems.tree.is_empty()).then(|| {
+            let n = Badge::new(s.problems.listed().to_string()).build(k);
+            n.key("panel/problems-count")
+        });
+        let button = Button::new(name)
+            .label_with(move |_, _| text(name).font(k.ty.small).color(ink))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
+            .build(k)
             .key(key)
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
+            .children(badge);
+        row()
             .h_full()
-            .px(6.0)
             .center_y()
-            .child(text(name).font(k.ty.small).color(ink))
+            .child(button)
             .children(shown.then_some(line))
     });
+    let terminals = s.panel == Panel::Terminal;
     // One is no list.
-    let strip = (s.terminals.len() > 1).then_some(strip);
+    let strip = (terminals && s.terminals.len() > 1).then_some(strip);
+    let buttons = terminals.then(|| {
+        [
+            button(
+                &icons::PLUS,
+                "terminal/new",
+                "workbench.action.terminal.new",
+                "New Terminal",
+            ),
+            button(&icons::TRASH, "terminal/kill", KILL, "Kill Terminal"),
+        ]
+    });
     row()
         .w_full()
         .h(35.0)
@@ -556,22 +628,11 @@ fn header(s: &Ide, width: Option<f32>, k: &Kit) -> El {
         .center_y()
         .children(views)
         .child(row().grow(1.0).min_w(0.0).clip_x().children(strip))
-        .child(button(
-            &icons::PLUS,
-            "terminal/new",
-            "workbench.action.terminal.new",
-            "New Terminal",
-        ))
-        .child(button(
-            &icons::TRASH,
-            "terminal/kill",
-            KILL,
-            "Kill Terminal",
-        ))
+        .children(buttons.into_iter().flatten())
         .child(button(
             &icons::XMARK_SMALL,
             "panel/close",
-            "workbench.action.terminal.toggleTerminal",
+            "workbench.action.closePanel",
             "Close Panel",
         ))
 }

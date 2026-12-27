@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use lsp_types::ServerCapabilities;
 use serde_json::{Value, json};
 
+use super::Synced;
 use super::transport::{Conn, Incoming, short};
 use super::uri::uri_of;
 
@@ -42,6 +43,7 @@ pub enum Ask {
 pub enum Event {
     Ready,
     /// None comes for a request that was cancelled, ran out of time, or was about an older text.
+    #[allow(dead_code)] // Task 19 uses what is in it
     Reply(Ask, Result<Value, String>),
     Notification(String, Value),
     Stopped,
@@ -51,6 +53,10 @@ pub struct Client {
     pub name: String,
     pub state: State,
     pub caps: ServerCapabilities,
+    /// The documents that it was told are open. See `Ide::sync_docs`.
+    pub docs: HashMap<PathBuf, Synced>,
+    /// It asked to hear of changes on disk. Which files it meant is not looked at.
+    pub watches: bool,
     /// `None` once it is stopped.
     conn: Option<Conn>,
     /// The thread that ends the program of a stopped server.
@@ -67,6 +73,8 @@ impl Client {
             name,
             state: State::Starting,
             caps: ServerCapabilities::default(),
+            docs: HashMap::new(),
+            watches: false,
             conn: Some(conn),
             ending: None,
             root,
@@ -117,6 +125,7 @@ impl Client {
     }
 
     /// Tells the server, and drops the answers should they come all the same.
+    #[allow(dead_code)] // Task 19 uses it
     pub fn cancel(&mut self, which: impl Fn(&Ask) -> bool) {
         // Without its limit a server that never gets ready would stay for good.
         self.forget(|ask, _| !matches!(ask, Ask::Initialize) && which(ask));
@@ -231,7 +240,13 @@ impl Client {
     }
 
     /// The server's own requests.
-    fn answer(&self, id: &Value, method: &str, params: &Value) {
+    fn answer(&mut self, id: &Value, method: &str, params: &Value) {
+        if method == "client/registerCapability" {
+            let all = params["registrations"].as_array().into_iter().flatten();
+            self.watches |= all
+                .into_iter()
+                .any(|r| r["method"] == "workspace/didChangeWatchedFiles");
+        }
         let result = match method {
             "workspace/configuration" => match params["items"].as_array().map_or(0, Vec::len) {
                 items @ ..=MAX_ITEMS => Ok(json!(vec![Value::Null; items])),
@@ -266,6 +281,7 @@ impl Client {
     fn stopped(&mut self, why: String, events: &mut Vec<Event>) {
         self.state = State::Stopped(why);
         self.pending.clear();
+        self.docs.clear();
         if let Some(conn) = self.conn.take() {
             self.ending = Some(thread::spawn(move || drop(conn)));
         }
@@ -626,6 +642,27 @@ pub(crate) mod tests {
         peer.write(json!({"method": "x/last"}));
         assert!(matches!(next(&mut c), Event::Notification(m, _) if m == "x/last"));
         assert_eq!(peer.read()["id"], long);
+    }
+
+    #[test]
+    fn a_server_may_ask_for_changes_on_disk() {
+        for (method, asks) in [
+            ("workspace/didChangeWatchedFiles", true),
+            ("workspace/didChangeConfiguration", false),
+        ] {
+            let (mut c, mut peer) = ready();
+            let all = json!({"registrations": [{"id": "0", "method": "x/a"}, {"id": "1", "method": method}]});
+            for params in [json!(null), json!({"registrations": 5}), all] {
+                assert!(!c.watches);
+                peer.write(
+                    json!({"id": 1, "method": "client/registerCapability", "params": params}),
+                );
+                peer.write(json!({"method": "x/last"}));
+                next(&mut c);
+                assert_eq!(peer.read()["result"], Value::Null);
+            }
+            assert_eq!(c.watches, asks);
+        }
     }
 
     #[test]

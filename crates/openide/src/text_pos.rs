@@ -75,7 +75,41 @@ impl<'a> Lines<'a> {
         start + line.len()
     }
 
+    /// `offset` of each of these. However long the lines are, it goes through the text only once.
+    pub fn offsets(&self, spots: &[Spot], unit: Unit) -> Vec<usize> {
+        let mut order: Vec<_> = (0..spots.len()).collect();
+        order.sort_by_key(|&i| spots[i]);
+        let mut out = vec![self.text.len(); spots.len()];
+        // Where the one before was: its place, and the byte of that.
+        let (mut before, mut byte) = (Spot { line: 0, col: 0 }, 0);
+        for i in order {
+            let at = spots[i];
+            let Some(&start) = self.starts.get(at.line) else {
+                break;
+            };
+            if at.line != before.line {
+                (before, byte) = (
+                    Spot {
+                        line: at.line,
+                        col: 0,
+                    },
+                    start,
+                );
+            }
+            for c in self.text[byte..start + self.line(at.line).len()].chars() {
+                if before.col + unit.len(c) > at.col {
+                    break;
+                }
+                before.col += unit.len(c);
+                byte += c.len_utf8();
+            }
+            out[i] = byte;
+        }
+        out
+    }
+
     /// The reverse of `offset`, with the same rounding.
+    #[allow(dead_code)] // Task 19 uses it
     pub fn spot(&self, offset: usize, unit: Unit) -> Spot {
         let offset = self.text.floor_char_boundary(offset);
         let line = self.starts.partition_point(|&s| s <= offset) - 1;
@@ -139,6 +173,16 @@ mod tests {
         assert_eq!(lines.offset(at(0, 99), Unit::Utf16), 6);
         assert_eq!(lines.offset(at(1, 1), Unit::Utf16), 11);
         assert_eq!(lines.offset(at(9, 0), Unit::Utf16), text.len());
+        let mut spots = vec![at(9, 0), at(usize::MAX, usize::MAX)];
+        spots.extend(
+            (0..3)
+                .rev()
+                .flat_map(|line| [0, 3, 1, 2, 2, 4, 99].map(|col| at(line, col))),
+        );
+        for unit in [Unit::Utf16, Unit::Bytes] {
+            let each: Vec<_> = spots.iter().map(|&s| lines.offset(s, unit)).collect();
+            assert_eq!(lines.offsets(&spots, unit), each);
+        }
         assert_eq!(lines.spot(5, Unit::Utf16), at(0, 3));
         assert_eq!(lines.spot(5, Unit::Bytes), at(0, 5));
         // Between "\r" and "\n", inside a character, past the end.

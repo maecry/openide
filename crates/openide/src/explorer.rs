@@ -576,6 +576,7 @@ impl Ide {
                 self.remove_tab(i);
             }
         }
+        self.next_wants_server();
         self.file_list.stale = true;
         if let Some(root) = &self.folder {
             refresh(&mut self.files, root, |_| true);
@@ -848,6 +849,8 @@ mod tests {
             ("terminal/new", true),
             ("terminal/kill", true),
             ("panel/close", true),
+            ("panel/tab-problems", true),
+            ("status/problems", true),
         ] {
             let mut f = Fixture::new(&["src/a.rs", "b.txt"]);
             f.ide.load_folder("src");
@@ -856,7 +859,7 @@ mod tests {
             fs::write(f.path("late.txt"), "").unwrap();
             f.run("explorer.newFile");
             let dir = f.dir.path();
-            if button.starts_with("terminal/") || button == "panel/close" {
+            if button.starts_with("terminal/") || button.starts_with("panel/") {
                 // Killing it closes the panel.
                 terminal(&mut f.ide, dir);
                 f.ide.effects.clear();

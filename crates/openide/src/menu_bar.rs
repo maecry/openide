@@ -6,8 +6,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Menubar,
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Ide, Overlay, name, run_command};
 use crate::commands::{chord_label, edits, is_field};
-use crate::scm_view;
 use crate::terminal_view::KILL;
+use crate::{problems, scm_view};
 
 pub const BAR: &str = "menu/bar";
 /// Between two groups of rows.
@@ -109,6 +109,7 @@ const MENUS: [Entry; 7] = [
             "workbench.view.scm",
             "workbench.action.chat.open",
             LINE,
+            problems::SHOW,
             "workbench.action.terminal.toggleTerminal",
             LINE,
             "editor.action.toggleWordWrap",
@@ -129,6 +130,9 @@ const MENUS: [Entry; 7] = [
             LINE,
             "workbench.action.gotoLine",
             "editor.action.jumpToBracket",
+            LINE,
+            "editor.action.marker.next",
+            "editor.action.marker.prev",
         ],
     },
     Entry {
@@ -164,6 +168,7 @@ fn enabled(s: &Ide, id: &str) -> bool {
             s.folder.is_some()
         }
         KILL => !s.terminals.is_empty(),
+        "editor.action.marker.next" | "editor.action.marker.prev" => !s.problems.tree.is_empty(),
         _ if edits(id) => s.active.is_some(),
         // For the field that had the keyboard.
         _ if is_field(id) => s.active.is_some() || s.back != EDITOR,

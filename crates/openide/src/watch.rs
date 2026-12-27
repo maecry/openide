@@ -121,6 +121,7 @@ impl Ide {
         self.file_list.stale = true;
         self.reload_clean_docs();
         self.follow_batch_done(batch);
+        self.tell_changed(&batch.paths);
         let ignore_rules = |p: &PathBuf| p.file_name().is_some_and(|n| n == ".gitignore");
         if batch.all || batch.paths.iter().any(ignore_rules) {
             self.stale_folders.extend(explorer::folders(&self.files));

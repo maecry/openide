@@ -530,8 +530,14 @@ fn name_ends(rest: &str) -> bool {
     }
 }
 
-/// A text from a server, fit to be shown: one line without the home folder, at most 200 bytes.
+/// A text from a server as one line that is fit to be shown, at most 200 bytes.
 pub fn short(text: &str) -> String {
+    fit(text, MAX_ERROR).replace('\n', " ")
+}
+
+/// A text from a server, fit to be shown: without the home folder and empty lines, at most `max`
+/// bytes.
+pub fn fit(text: &str, max: usize) -> String {
     static HOME: LazyLock<Option<Regex>> =
         LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
     let cut = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
@@ -545,8 +551,12 @@ pub fn short(text: &str) -> String {
         // The home folder may have been cut in two.
         seen = cut(&seen, seen.len().saturating_sub(MAX_HOME));
     }
-    let words: Vec<_> = seen.split_whitespace().collect();
-    cut(&visible(&cut(&words.join(" "), MAX_ERROR)), MAX_ERROR)
+    let lines = seen.lines().map(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        words.join(" ")
+    });
+    let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+    cut(&visible(&cut(&lines.join("\n"), max)), max)
 }
 
 #[cfg(test)]
@@ -661,6 +671,7 @@ mod tests {
     #[test]
     fn a_shown_text_does_not_name_the_home_folder() {
         assert_eq!(short(" one\r\n\ttwo  three\n"), "one two three");
+        assert_eq!(fit(" one\r\n \n\ttwo  three\n", 99), "one\ntwo three");
         let home = std::env::home_dir().unwrap();
         let home = home.to_str().unwrap();
         let slashes = home.replace('\\', "/");

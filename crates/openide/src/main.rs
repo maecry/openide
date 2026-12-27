@@ -22,6 +22,7 @@ mod keys;
 mod lines;
 mod lsp;
 mod menu_bar;
+mod problems;
 mod procs;
 mod quick_open;
 mod save;
@@ -35,7 +36,6 @@ mod terminal;
 mod terminal_view;
 #[cfg(test)]
 mod testing;
-#[allow(dead_code)] // Task 18 uses the rest
 mod text_pos;
 mod watch;
 

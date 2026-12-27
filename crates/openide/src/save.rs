@@ -229,6 +229,7 @@ impl Ide {
         }
         self.notice = None;
         self.learn_saved(i);
+        self.tell_saved(std::slice::from_ref(&to));
         self.saved(&to);
         self.file_list.stale = true;
         self.mark_stale(&to);
@@ -241,6 +242,10 @@ impl Ide {
             Then::CloseTab => self.remove_tab(i),
             Then::All { close } => self.save_all(close),
             Then::Quit => self.save_all_and_quit(),
+        }
+        // Not where the next question follows.
+        if matches!(then, Then::Stay | Then::CloseTab) {
+            self.next_wants_server();
         }
         // The editor is keyed by the path, so this is another one, and the keyboard would go to
         // whatever comes next. Before the next dialog, which may be cancelled.

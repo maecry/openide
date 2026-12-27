@@ -8,10 +8,10 @@ use rune::{KeyEvent, Tx};
 
 use crate::app::{EDITOR, Effect, Ide, Overlay, Side};
 use crate::chord::{Keys, Step};
-use crate::lines;
 use crate::save::Then;
 use crate::settings::Page;
 use crate::terminal_view::KILL;
+use crate::{lines, problems};
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
@@ -117,6 +117,8 @@ fn about_text(id: &str) -> bool {
             | "editor.action.nextMatchFindAction"
             | "editor.action.previousMatchFindAction"
             | "workbench.action.gotoLine"
+            | "editor.action.marker.next"
+            | "editor.action.marker.prev"
             | "openide.inlineEdit.start"
     )
 }
@@ -660,12 +662,26 @@ impl Commands {
         add("openide.follow.cancelRevert", "", Ide::cancel_revert);
 
         add(TOGGLE_TERMINAL, "Toggle Terminal", Ide::toggle_terminal);
-        // Nothing else is in the panel.
         add(
             "workbench.action.togglePanel",
             "Toggle Panel",
-            Ide::toggle_terminal,
+            Ide::toggle_panel,
         );
+        add(
+            "workbench.action.closePanel",
+            "Close Panel",
+            Ide::close_panel,
+        );
+        add(problems::SHOW, "Show Problems", Ide::toggle_problems);
+        // The panel's tabs.
+        add("openide.panel.problems", "", Ide::show_problems);
+        add("openide.panel.terminal", "", Ide::show_terminals);
+        add("editor.action.marker.next", "Go to Next Problem", |s| {
+            s.step_problem(true)
+        });
+        add("editor.action.marker.prev", "Go to Previous Problem", |s| {
+            s.step_problem(false)
+        });
         add(
             "workbench.action.terminal.new",
             "New Terminal",
@@ -728,6 +744,7 @@ impl Commands {
             ("mod+shift+f", "workbench.action.findInFiles"),
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
+            ("mod+shift+m", problems::SHOW),
             ("mod+0", "workbench.action.focusSideBar"),
             ("mod+1", FOCUS_EDITOR),
             ("mod+alt+i", "workbench.action.chat.open"),
@@ -745,6 +762,8 @@ impl Commands {
             ("mod+h", "editor.action.startFindReplaceAction"),
             ("f3", "editor.action.nextMatchFindAction"),
             ("shift+f3", "editor.action.previousMatchFindAction"),
+            ("f8", "editor.action.marker.next"),
+            ("shift+f8", "editor.action.marker.prev"),
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
@@ -1036,6 +1055,7 @@ mod tests {
             ("mod+shift+f", "workbench.action.findInFiles"),
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
+            ("mod+shift+m", "workbench.actions.view.problems"),
             ("mod+alt+i", "workbench.action.chat.open"),
             ("alt+z", "editor.action.toggleWordWrap"),
             ("mod+=", "editor.action.fontZoomIn"),
@@ -1065,6 +1085,8 @@ mod tests {
             ("mod+h", "editor.action.startFindReplaceAction"),
             ("f3", "editor.action.nextMatchFindAction"),
             ("shift+f3", "editor.action.previousMatchFindAction"),
+            ("f8", "editor.action.marker.next"),
+            ("shift+f8", "editor.action.marker.prev"),
             ("alt+c", "toggleFindCaseSensitive"),
             ("alt+w", "toggleFindWholeWord"),
             ("alt+r", "toggleFindRegex"),
@@ -1145,9 +1167,6 @@ mod tests {
             "ctrl+k ctrl+right",
             "f5",
             "f9",
-            "f8",
-            "shift+f8",
-            "ctrl+shift+m",
             "alt+left",
             "alt+right",
         ] {

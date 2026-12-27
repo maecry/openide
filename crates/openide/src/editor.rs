@@ -10,7 +10,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{Ide, name, run_command};
 use crate::doc::Doc;
-use crate::{find, follow, lines, scm, scm_view, search_view};
+use crate::{find, follow, lines, problems, scm, scm_view, search_view};
 
 /// The face of code at this size, in points.
 pub fn font(size: f32, k: &Kit) -> TextStyle {
@@ -80,6 +80,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, height: Option<f32>, k: &Kit) -> 
                         .scroll_bar(true)
                         .reveal_caret_on_focus(true)
                         .text_highlights(marks)
+                        .text_decorations(problems::underlines(s, doc, k))
                         .gutter_line_fills(scm::gutter(s, doc, k))
                         .height(height.unwrap_or(400.0))
                         .style(font(e.font_size, k))

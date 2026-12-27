@@ -31,6 +31,7 @@ use crate::follow::{self, Follow, Following};
 use crate::inline_edit::{self, InlineEdit};
 use crate::lsp::Lsp;
 use crate::lsp::client::Client;
+use crate::problems::{self, Problems};
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
 use crate::scm::Scm;
@@ -52,7 +53,7 @@ pub const EDITOR: &str = "editor/code";
 
 /// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
 /// goes to the editor.
-const KEEPS: [&str; 8] = [
+const KEEPS: [&str; 10] = [
     "explorer/tree",
     terminal_view::VIEW,
     "agent/input",
@@ -61,6 +62,8 @@ const KEEPS: [&str; 8] = [
     "search/tree",
     "scm/tree",
     "scm/message",
+    problems::TREE,
+    problems::NONE,
 ];
 
 /// More fields that get the keyboard back from a menu, which only passes through.
@@ -156,7 +159,10 @@ pub struct Ide {
     /// In tab order. `Terminal::pid` is the shell; what the user runs is below it.
     pub terminals: Vec<Terminal>,
     pub active_terminal: usize,
-    /// Whether the panel with the terminals shows. They run on while it does not.
+    pub problems: Problems,
+    /// What the panel at the bottom shows while it is open.
+    pub panel: Panel,
+    /// Whether it shows. The terminals run on while it does not.
     pub panel_open: bool,
     /// The editor's share of the height, while the panel shows.
     pub panel_split: f32,
@@ -175,6 +181,14 @@ pub enum Side {
     Explorer,
     Search,
     Scm,
+}
+
+/// The views of the panel at the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Panel {
+    #[default]
+    Terminal,
+    Problems,
 }
 
 pub enum Overlay {
@@ -305,6 +319,8 @@ impl Ide {
             inline_diff: DiffState::default(),
             terminals: Vec::new(),
             active_terminal: 0,
+            problems: Problems::default(),
+            panel: Panel::default(),
             panel_open: false,
             panel_split: 0.62,
             terminal_size: (80, 24),
@@ -940,6 +956,7 @@ impl Ide {
             self.notice = Some(said.clone());
             self.not_saved = Some((said, failed.into_iter().map(|(p, _)| p).collect()));
         }
+        self.tell_saved(&written);
         for path in written {
             self.saved(&path);
         }
@@ -952,7 +969,8 @@ impl Ide {
         let (over, chord) = self.chord.due(now);
         // `pump_lsp` sees to it.
         let limit = self.lsp.clients.iter().filter_map(Client::next_limit).min();
-        let next = [save, bars, chord, limit].into_iter().flatten().min();
+        let sync = self.sync_docs(now, false);
+        let next = [save, bars, chord, limit, sync].into_iter().flatten().min();
         (hit | over, next)
     }
 
@@ -985,6 +1003,7 @@ impl Ide {
             });
         } else {
             self.remove_tab(i);
+            self.next_wants_server();
         }
     }
 
@@ -1117,12 +1136,14 @@ impl Ide {
         // Still unsaved after an error, a conflict or without a file, all of which show now.
         if !self.docs[i].dirty() {
             self.remove_tab(i);
+            self.next_wants_server();
         }
     }
 
     pub fn discard_and_close(&mut self) {
         if let Some(i) = self.take_target() {
             self.remove_tab(i);
+            self.next_wants_server();
         }
     }
 
@@ -1752,7 +1773,7 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
         ))
         .child(button(
             &icons::TERMINAL,
-            s.panel_open,
+            s.panel_open && s.panel == Panel::Terminal,
             "activity/terminal",
             "workbench.action.terminal.toggleTerminal",
             "workbench.action.terminal.toggleTerminal",
@@ -3111,14 +3132,14 @@ mod tests {
         let bound = |key: &str, id: &str| format!(r#"{{"key": "{key}", "command": "{id}"}}"#);
         let all = [
             bound("f9", "openide.agent.allow"),
-            bound("f8", "openide.agent.allowSession"),
+            bound("f7", "openide.agent.allowSession"),
             bound("ctrl+c", "workbench.action.gotoLine"),
         ];
         save_own(&mut f, "keybindings.json", &format!("[{}]", all.join(",")));
         f.ide.commands.force_user_key("f9", "openide.agent.allow");
         f.ide
             .commands
-            .force_user_key("f8", "openide.agent.allowSession");
+            .force_user_key("f7", "openide.agent.allowSession");
         let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
         let (dir, wake) = (f.path(""), f.ide.wake_handle());
         let shell = Terminal::spawn_program(program.as_ref(), &[], &dir, 80, 24, wake);
@@ -3135,7 +3156,7 @@ mod tests {
                 rt.update(|s, tx| hit.set(on_key(s, &KeyEvent { key, mods }, tx)));
                 hit.get()
             };
-            for n in [8, 9] {
+            for n in [7, 9] {
                 assert!(!press(&mut rt, rune::Key::Function(n), rune::Mods::NONE));
             }
             let taken = press(&mut rt, rune::Key::Command('c'), ctrl);

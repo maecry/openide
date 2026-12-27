@@ -3,7 +3,8 @@
 //!
 //! The script, all of it optional; `$ROOT` in it stands for the `rootUri` of `initialize`:
 //! `{"capabilities": {..}, "replies": {"<method>": <result>}, "diagnostics": {"<path>": [..]},
-//! "ignore": ["<method>"], "exit_on": "<method>", "log_env": true}`.
+//! "send": [<message>, ..], "ignore": ["<method>"], "exit_on": "<method>", "log_env": true}`.
+//! What is under `send` goes out after `initialized`.
 //! A request without a reply in it is answered with null. A path is from the root, or a whole URI.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -72,6 +73,11 @@ pub fn serve(
                     script["capabilities"] = json!({});
                 }
                 script["replies"]["initialize"] = json!({"capabilities": script["capabilities"]});
+            }
+            "initialized" => {
+                for message in script["send"].as_array().into_iter().flatten() {
+                    write_message(&mut write, message)?;
+                }
             }
             "textDocument/didOpen" | "textDocument/didChange" => {
                 let document = &params["textDocument"];

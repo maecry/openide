@@ -46,6 +46,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+PageDown, Ctrl+PageUp, or Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab, in the order of the tabs |
 | Alt+1 to Alt+9, Alt+0 | Tab 1 to 9, the last tab |
 | Ctrl+1, Ctrl+0 | Go to the editor, to the side bar |
+| F8, Shift+F8 | Next problem, previous problem: selects its place and shows the message above the editor. After the last it begins again; from a file without any it goes to the next file that has one |
 | **Files** | |
 | Ctrl+N | New untitled file |
 | Ctrl+O, Ctrl+K Ctrl+O | Open a file, open a folder |
@@ -54,9 +55,10 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | **View** | |
 | F11 | Full screen |
 | Ctrl+=, Ctrl+-, Ctrl+NumPad0 | Larger, smaller, usual size of the text in the editor |
-| Ctrl+B, Ctrl+Alt+B, Ctrl+J | Side bar, agent panel, the panel with the terminals |
+| Ctrl+B, Ctrl+Alt+B, Ctrl+J | Side bar, agent panel, the panel at the bottom |
 | Ctrl+Shift+E | Go to the file tree |
 | Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
+| Ctrl+Shift+M | Problems: opens the list, or closes the panel if the keyboard is in it. A click on a problem shows its place, Enter or a double click goes there |
 | Ctrl+Alt+I | Go to the agent |
 | **File tree** | |
 | F2, Delete, Ctrl+C, Ctrl+V | Rename, move to the recycle bin (asks first), copy, paste into the selected folder |
@@ -74,8 +76,8 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 - The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
-- The panel with the terminals. Their list shows once there is more than one.
-- The status bar: the branch, then the line and column (a click asks for a line), indent, encoding, line endings, the state of the language server and language, follow mode and the agent.
+- The panel at the bottom, with the tabs Problems and Terminal. Several terminals have a list of their own beside them.
+- The status bar: the branch, the number of errors and warnings (a click opens Problems), then the line and column (a click asks for a line), indent, encoding, line endings, the state of the language server and language, follow mode and the agent.
 
 **Build:** install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
@@ -111,7 +113,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 What the agent reads is sent to the provider you chose. It can read any text file in the open folder without asking, also those in `.gitignore`: only its search skips them. So a `.env` file with secrets can be sent.
 
-**Not in this version:** what language servers are for (they start, see "Language servers", but nothing they find is shown yet), extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
+**Not in this version:** what language servers can do besides finding problems, extensions, autocomplete, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and split editors. macOS and Linux are untested.
 
 **Auto save** is off unless you turn it on. *After a delay* writes a file once you have typed nothing for that long, without tidying it up. *When leaving the editor* writes all unsaved files but OpenIDE's own settings files, and tidies them up, when the keyboard goes to another part of the window or to another window. The find bar, another tab, a menu and a dialog do not count. It never asks and never writes over what another program did: an untitled file, a file that changed on disk or was deleted, and everything while a dialog is open stay unsaved until you save them. If a save fails, OpenIDE says so once and tries again after your next edit.
 
@@ -165,7 +167,10 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 
 - `command` is a name on the `PATH` or an absolute path. A server that runs already stays as it is until Restart Language Server or the next start. Nothing in the open folder, such as `.vscode/settings.json`, can name a server.
 - Servers run with your rights, but without the variables that hold the keys of your providers.
-- A server may miss changes made outside the editor until the file is opened or the server is restarted.
+- **Problems** that a server finds are underlined in the editor, red for errors, yellow for warnings, blue for information, dotted for hints, and listed under Problems in the panel. Hints are not listed or counted. After an edit the lines may stand a little off until the server has looked again.
+- A server is told what is in the open files of its kind, also unsaved text and files that an agent changed, 200 milliseconds after the last key. Files over 1 MiB, untitled ones and those outside the folder are not told about.
+- Problems outside the open folder are left out. At most 1,000 for a file (errors first), 10,000 in all and 2,000 files are kept; what comes after that is left out until a server reports the file again. A message is cut at 2,000 bytes. When a server ends, its problems go.
+- A server that asks for it hears of changes on disk, but not in `.git`, `target` and `node_modules`, and of at most 500 files at a time. After a larger change, such as a switch of the branch, it may need Restart Language Server.
 - Closing the window ends the servers. One that does not listen holds the window up for about four seconds, five at most.
 - In a folder on a network drive, or one of WSL (`\\wsl$`, `\\wsl.localhost`), no server starts, and the status bar says `off: network folder`.
 
