@@ -207,6 +207,8 @@ pub enum Overlay {
     Branches(Picker),
     /// Definitions or references to go to. They are in `Lsp::places`.
     Places(Picker),
+    /// The new name for the symbol at the caret.
+    RenameSymbol(Picker),
     /// Its state is in `Ide::settings`.
     Settings,
     InlineEdit(InlineEdit),

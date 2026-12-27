@@ -22,6 +22,8 @@ const PARAMETERS: &str = "editor.action.triggerParameterHints";
 const HOVER: &str = "editor.action.showHover";
 pub const DEFINITION: &str = "editor.action.revealDefinition";
 pub const REFERENCES: &str = "editor.action.goToReferences";
+pub const RENAME: &str = "editor.action.rename";
+pub const FORMAT: &str = "editor.action.formatDocument";
 pub const BACK: &str = "workbench.action.navigateBack";
 
 /// What has the keyboard, as far as key bindings care.
@@ -75,7 +77,7 @@ pub fn applies(id: &str, place: Place) -> bool {
     }
 }
 
-/// Whether a command works on the lines at the caret. See `lines.rs`.
+/// Whether a command works on the text at the caret. See `lines.rs` and `lsp/edits.rs`.
 pub fn edits(id: &str) -> bool {
     matches!(
         id,
@@ -92,6 +94,8 @@ pub fn edits(id: &str) -> bool {
             | "editor.action.outdentLines"
             | "editor.action.jumpToBracket"
             | "expandLineSelection"
+            | RENAME
+            | FORMAT
     )
 }
 
@@ -411,6 +415,8 @@ impl Commands {
         add(HOVER, "Show Hover", Ide::show_hover);
         add(DEFINITION, "Go to Definition", Ide::go_to_definition);
         add(REFERENCES, "Go to References", Ide::find_references);
+        add(RENAME, "Rename Symbol", Ide::start_rename_symbol);
+        add(FORMAT, "Format Document", Ide::format_document);
         add(BACK, "Go Back", Ide::go_back);
         add("editor.action.toggleWordWrap", "Toggle Word Wrap", |s| {
             s.set_editor(|e| e.word_wrap ^= true)
@@ -810,12 +816,15 @@ impl Commands {
             ("mod+[", "editor.action.outdentLines"),
             ("mod+l", "expandLineSelection"),
             ("mod+shift+\\", "editor.action.jumpToBracket"),
+            ("shift+alt+f", FORMAT),
             // The file tree.
             ("f2", "renameFile"),
             ("delete", "deleteFile"),
             ("mod+c", "filesExplorer.copy"),
             ("mod+v", "filesExplorer.paste"),
             ("shift+alt+c", "copyFilePath"),
+            // In the editor.
+            ("f2", RENAME),
         ] {
             c.bind(keys, id);
         }
@@ -1142,7 +1151,7 @@ mod tests {
             ("mod+y", "redo"),
             ("mod+x", "editor.action.clipboardCutAction"),
             ("mod+a", "editor.action.selectAll"),
-            ("f2", "renameFile"),
+            ("shift+alt+f", "editor.action.formatDocument"),
             ("delete", "deleteFile"),
             ("shift+alt+c", "copyFilePath"),
         ];
@@ -1159,6 +1168,7 @@ mod tests {
                 "mod+v",
                 ["filesExplorer.paste", "editor.action.clipboardPasteAction"],
             ),
+            ("f2", ["renameFile", "editor.action.rename"]),
         ];
         for (keys, ids) in twice {
             let bound = commands.keys.iter().filter(|b| b.text == keys);
@@ -1188,7 +1198,6 @@ mod tests {
         for keys in [
             "alt+f12",
             "ctrl+.",
-            "shift+alt+f",
             "ctrl+k ctrl+f",
             "ctrl+\\",
             "ctrl+2",
@@ -1205,7 +1214,6 @@ mod tests {
                 "{keys}"
             );
         }
-        assert!(!applies("renameFile", Place::Editor));
     }
 
     /// The shell goes to the end of the line with it.

@@ -165,6 +165,14 @@ pub fn apply(text: &str, changes: &[Change], unit: Unit) -> Result<String, &'sta
     Ok(out)
 }
 
+/// `apply` for changes from outside: fails if a place is not in the text exactly.
+pub fn apply_exact(text: &str, changes: &[Change], unit: Unit) -> Result<String, &'static str> {
+    let spots: Vec<_> = changes.iter().flat_map(|c| [c.start, c.end]).collect();
+    let there = Lines::new(text).exact(&spots, unit);
+    there.ok_or("a place is not in the text")?;
+    apply(text, changes, unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

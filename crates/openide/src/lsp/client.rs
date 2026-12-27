@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lsp_types::ServerCapabilities;
 use serde_json::{Value, json};
@@ -58,6 +58,16 @@ pub enum Ask {
         sent: String,
     },
     References {
+        path: PathBuf,
+        sent: String,
+    },
+    /// `docs` is the version and the text of every document that the server had at `asked`.
+    Rename {
+        path: PathBuf,
+        docs: Vec<(PathBuf, i32, String)>,
+        asked: SystemTime,
+    },
+    Format {
         path: PathBuf,
         sent: String,
     },
