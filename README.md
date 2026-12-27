@@ -239,6 +239,6 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 - In a very narrow window the review of a Ctrl+I edit is too narrow to read.
 - The chat is not kept when OpenIDE closes.
 - If the key store cannot be read, OpenIDE says so and sends nothing, also to a server that needs no key. A key from an environment variable still works.
-- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open User Settings (JSON) and save it there, or until OpenIDE is started again with a file it can read.
+- If the settings file cannot be read, OpenIDE leaves it alone, says so, and saves no settings until you correct it with Open User Settings (JSON) and save it there, or until OpenIDE is started again with a file it can read; a repair in another program is not noticed before that.
 
 Licensed under MIT. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the work it builds on.
