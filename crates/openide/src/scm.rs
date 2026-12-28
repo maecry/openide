@@ -2577,7 +2577,7 @@ mod tests {
                     let doc = self.ide.active_doc().unwrap();
                     return self.ide.marks_of(doc).to_vec();
                 }
-                assert!(start.elapsed().as_secs() < 5, "no answer");
+                assert!(start.elapsed().as_secs() < 30, "no answer");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

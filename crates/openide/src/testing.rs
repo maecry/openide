@@ -71,7 +71,7 @@ pub(crate) fn told(ide: &mut Ide, log: &std::sync::Mutex<Vec<String>>) -> Vec<(S
     ide.lsp.clients[0].notify("x/mark", Value::Null);
     let start = Instant::now();
     loop {
-        assert!(start.elapsed().as_secs() < 5, "it reads nothing");
+        assert!(start.elapsed().as_secs() < 30, "it reads nothing");
         std::thread::sleep(Duration::from_millis(5));
         let mut log = log.lock().unwrap();
         if log.last().is_some_and(|line| line.contains("x/mark")) {
@@ -140,9 +140,9 @@ pub(crate) fn place(rt: &mut rune::Runtime<Ide>) -> Place {
     place.get()
 }
 
-/// Polls as the window does, until `done` or five seconds have passed.
+/// Polls as the window does, until `done` or 30 seconds have passed: a slow machine needs many of them now and then.
 pub(crate) fn poll_until(ide: &mut Ide, done: impl Fn(&Ide) -> bool) {
-    poll_for(ide, 5, done);
+    poll_for(ide, 30, done);
 }
 
 pub(crate) fn poll_for(ide: &mut Ide, seconds: u64, done: impl Fn(&Ide) -> bool) {
@@ -154,12 +154,12 @@ pub(crate) fn poll_for(ide: &mut Ide, seconds: u64, done: impl Fn(&Ide) -> bool)
     }
 }
 
-/// Polls as the window does, follow mode too, until `done` or ten seconds have passed. `in_editor`:
+/// Polls as the window does, follow mode too, until `done` or 30 seconds have passed. `in_editor`:
 /// the keyboard is in the middle of the window.
 pub(crate) fn until(ide: &mut Ide, in_editor: bool, done: impl Fn(&Ide) -> bool) {
     let start = Instant::now();
     while !done(ide) {
-        assert!(start.elapsed().as_secs() < 10, "it did not happen");
+        assert!(start.elapsed().as_secs() < 30, "it did not happen");
         poll(ide);
         ide.follow_step(Instant::now(), in_editor);
         std::thread::sleep(Duration::from_millis(5));

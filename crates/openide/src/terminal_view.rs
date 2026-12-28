@@ -1015,7 +1015,7 @@ mod tests {
         ide.answer_paste(true);
         let start = std::time::Instant::now();
         while !shows(&ide, "yes-2") {
-            assert!(start.elapsed().as_secs() < 10, "nothing was pasted");
+            assert!(start.elapsed().as_secs() < 30, "nothing was pasted");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(shows(&ide, "yes-1") && !shows(&ide, "no") && !shows(&ide, "xecho"));
@@ -1116,7 +1116,7 @@ mod tests {
     fn wait_for(mut done: impl FnMut() -> bool) {
         let start = std::time::Instant::now();
         while !done() {
-            assert!(start.elapsed().as_secs() < 10, "waited too long");
+            assert!(start.elapsed().as_secs() < 30, "waited too long");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }

@@ -1616,7 +1616,7 @@ mod tests {
     fn wait(rt: &mut Runtime<Ide>) {
         let start = Instant::now();
         while rt.state.lsp.clients[0].next_limit().is_some() {
-            assert!(start.elapsed().as_secs() < 5, "no answer");
+            assert!(start.elapsed().as_secs() < 30, "no answer");
             std::thread::sleep(Duration::from_millis(5));
             rt.frame(0.05);
         }

@@ -42,9 +42,10 @@ pub const DEFAULT_AGENTS: &[&str] = &[
 pub(crate) const MAX_TEXT: usize = 512 * 1024;
 /// Text kept for baselines, and again for the session.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_BASELINES: usize = 256;
+// Fewer in tests, where each file that is written costs a slow disk a fifth of a second.
+const MAX_BASELINES: usize = if cfg!(test) { 64 } else { 256 };
 /// Files in the session, and files read from one batch.
-const MAX_SESSION: usize = 200;
+const MAX_SESSION: usize = if cfg!(test) { 50 } else { 200 };
 /// How long follow mode stays on after the agent ended: its last writes are still on their way.
 const LINGER: Duration = Duration::from_secs(2);
 /// How long the news of what the app itself renamed or deleted may take to come back.
@@ -2325,7 +2326,7 @@ mod tests {
             });
             let start = Instant::now();
             while rt.state.following.review.files().is_empty() {
-                assert!(start.elapsed().as_secs() < 10);
+                assert!(start.elapsed().as_secs() < 30);
                 rt.update(|s, _| {
                     s.follow_step(Instant::now(), false);
                 });

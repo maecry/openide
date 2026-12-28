@@ -782,7 +782,7 @@ mod tests {
                 assert!(hit);
                 break;
             }
-            assert!(start.elapsed().as_secs() < 5);
+            assert!(start.elapsed().as_secs() < 30);
         }
         assert_eq!(f.ide.problems.count(Severity::Error), 1);
         assert_eq!(f.ide.problems.count(Severity::Warning), 1);

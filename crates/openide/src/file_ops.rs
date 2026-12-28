@@ -883,9 +883,9 @@ mod tests {
         assert_eq!(read(&f, "deep/a.txt"), b"text\n");
     }
 
-    /// If each entry tried the names of those before it, this would take two million tries.
+    /// If each entry tried the names of those before it, this would take 125,000 tries.
     #[test]
-    fn thousands_of_entries_do_not_wait_for_each_other() {
+    fn many_entries_do_not_wait_for_each_other() {
         let tries = Cell::new(0);
         let dir = tempfile::tempdir().unwrap();
         let mut next = 0;
@@ -900,12 +900,16 @@ mod tests {
 
         let mut f = Fixture::new(&["to/x"]);
         fs::create_dir(f.path("from")).unwrap();
-        let from: Vec<_> = (0..2000).map(|i| f.path(&format!("from/{i}"))).collect();
+        let from: Vec<_> = (0..500).map(|i| f.path(&format!("from/{i}"))).collect();
         for path in &from {
             fs::write(path, "x").unwrap();
         }
-        paste_paths(&mut f, from, "to"); // waits ten seconds at most
-        assert_eq!(notice(&f), "Copied 2000 items.");
+        let tries = || crate::bulk::TRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = tries();
+        paste_paths(&mut f, from, "to");
+        assert_eq!(notice(&f), "Copied 500 items.");
+        // Other tests that run now have some of them.
+        assert!(tries() - before < 50_000);
     }
 
     #[test]
@@ -962,7 +966,7 @@ mod tests {
         f.ide.paste_entries(vec![f.path("a.txt")]);
         let start = Instant::now();
         while !f.ide.copying.as_ref().unwrap().thread.is_finished() {
-            assert!(start.elapsed().as_secs() < 10);
+            assert!(start.elapsed().as_secs() < 30);
             std::thread::yield_now();
         }
         f.ide.open_folder(other);

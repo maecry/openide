@@ -2000,7 +2000,7 @@ mod tests {
                     break;
                 }
                 assert!(
-                    start.elapsed().as_secs() < 5,
+                    start.elapsed().as_secs() < 30,
                     "the watcher's news is not told"
                 );
             }

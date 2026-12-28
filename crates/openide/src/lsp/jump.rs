@@ -1541,7 +1541,7 @@ mod tests {
     fn wait(rt: &mut Runtime<Ide>, done: impl Fn(&Ide) -> bool) {
         let start = Instant::now();
         while !done(&rt.state) {
-            assert!(start.elapsed().as_secs() < 5, "it did not come");
+            assert!(start.elapsed().as_secs() < 30, "it did not come");
             std::thread::sleep(Duration::from_millis(5));
             rt.frame(0.02);
         }

@@ -192,7 +192,13 @@ mod tests {
             .spawn()
             .unwrap();
         let names = ["Probe-Agent".to_owned()];
-        let running = agent_under(std::process::id(), &names);
+        // It is in the list of processes a little later.
+        let start = std::time::Instant::now();
+        let mut running = false;
+        while !running && start.elapsed().as_secs() < 30 {
+            running = agent_under(std::process::id(), &names);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(running);

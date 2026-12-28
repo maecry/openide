@@ -1203,7 +1203,7 @@ mod tests {
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed().as_secs() < 10, "no {what}");
+            assert!(start.elapsed().as_secs() < 30, "no {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

@@ -617,7 +617,7 @@ mod tests {
             let start = Instant::now();
             while matches!(&self.ide.overlay, Overlay::InlineEdit(e) if matches!(e.stage, Stage::Wait(_)))
             {
-                assert!(start.elapsed().as_secs() < 5, "nothing arrived");
+                assert!(start.elapsed().as_secs() < 30, "nothing arrived");
                 poll(&mut self.ide);
                 std::thread::sleep(Duration::from_millis(5));
             }

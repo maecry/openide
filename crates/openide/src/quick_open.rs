@@ -593,7 +593,7 @@ mod tests {
         assert!(ide.file_list.building.is_some());
         let start = std::time::Instant::now();
         while !ide.pump_file_list() {
-            assert!(start.elapsed().as_secs() < 5, "nothing arrived");
+            assert!(start.elapsed().as_secs() < 30, "nothing arrived");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(ide.file_list.paths(), ["a.txt"]);

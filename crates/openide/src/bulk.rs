@@ -197,6 +197,8 @@ pub fn new_temp<T>(
     make: impl Fn(&Path) -> io::Result<T>,
 ) -> io::Result<(PathBuf, T)> {
     loop {
+        #[cfg(test)]
+        TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = dir.join(format!("{TEMP}{next}"));
         *next += 1;
         match make(&temp) {
@@ -205,6 +207,10 @@ pub fn new_temp<T>(
         }
     }
 }
+
+/// How often `new_temp` tried a name, in all tests.
+#[cfg(test)]
+pub static TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What `write_whole` asks of the system. Tests stand in for it.
 pub struct System {
@@ -1148,7 +1154,7 @@ mod tests {
         let start = Instant::now();
         for (n, name) in names.iter().enumerate() {
             while !replaced(f, name) {
-                assert!(start.elapsed().as_secs() < 60, "only {n} are replaced");
+                assert!(start.elapsed().as_secs() < 120, "only {n} are replaced");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1445,7 +1451,7 @@ mod tests {
 
     #[test]
     fn follow_mode_does_not_show_the_users_replacement() {
-        let names: Vec<_> = (0..300).map(|i| format!("f{i}.txt")).collect();
+        let names: Vec<_> = (0..100).map(|i| format!("f{i}.txt")).collect();
         let files: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), &b"needle\n"[..]))
@@ -1453,7 +1459,7 @@ mod tests {
         let mut f = fixture(&files);
         search(&mut f, "needle", "pin");
         replace_all(&mut f);
-        assert_eq!(notice(&f), "Replaced 300 places in 300 files.");
+        assert_eq!(notice(&f), "Replaced 100 places in 100 files.");
         sync(&mut f.ide, false);
         let listed = f.ide.follow.session();
         assert!(listed.is_empty(), "{}", listed.len());
@@ -1480,7 +1486,7 @@ mod tests {
     fn an_agents_change_to_a_file_just_replaced_is_recorded() {
         use crate::follow::Origin;
         // More files than follow mode has baselines, and than it reads from one batch.
-        let names: Vec<_> = (0..400).map(|i| format!("f{i:03}.txt")).collect();
+        let names: Vec<_> = (0..100).map(|i| format!("f{i:03}.txt")).collect();
         let files: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), &b"needle\n"[..]))
@@ -1489,8 +1495,8 @@ mod tests {
             (1, false, Origin::Known, "pin\n"),
             (1, true, Origin::Known, "pin\n"),
             // The job's text for the first of them is forgotten by the end: no way back over it.
-            (400, false, Origin::Unknown, ""),
-            (400, true, Origin::Unknown, ""),
+            (100, false, Origin::Unknown, ""),
+            (100, true, Origin::Unknown, ""),
         ] {
             let mut f = fixture(&files[..n]);
             if open {
@@ -1516,7 +1522,7 @@ mod tests {
     fn an_agents_deletion_of_a_file_just_replaced_is_recorded() {
         use crate::follow::Origin;
         // More files than follow mode has baselines: the job's text for the first is forgotten.
-        let names: Vec<_> = (0..400).map(|i| format!("f{i:03}.txt")).collect();
+        let names: Vec<_> = (0..100).map(|i| format!("f{i:03}.txt")).collect();
         let files: Vec<_> = names
             .iter()
             .map(|n| (n.as_str(), &b"needle\n"[..]))
