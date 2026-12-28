@@ -725,6 +725,7 @@ impl Commands {
             "",
             Ide::uninstall_extension,
         );
+        add("openide.extensions.showLog", "", Ide::show_extension_log);
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
         add("openide.save.overwrite", "", Ide::overwrite);

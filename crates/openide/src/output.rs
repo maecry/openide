@@ -1,5 +1,6 @@
 //! The Output view of the panel: a channel for each part of the app that says what it does. What a
-//! channel gets may come from a server or a repository, so all of it goes through `Log::push`.
+//! channel gets may come from a server, a repository or an extension, so all of it goes through `Log::push`, or
+//! `prepare` and `Log::show`.
 
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +20,8 @@ pub const CLEAR: &str = "workbench.output.action.clearOutput";
 /// The channels that are always there.
 pub const SERVERS: &str = "Language Servers";
 pub const GIT: &str = "Git";
+/// Not in a build without extensions.
+pub const EXTENSIONS: &str = "Extension Host";
 
 const MAX_LINES: usize = 5_000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -126,11 +129,8 @@ impl Log {
     }
 
     /// `line` has nothing in it that a terminal would follow.
-    fn add(&mut self, mut line: String, error: bool) {
-        if line.len() > MAX_LINE {
-            line.truncate(line.floor_char_boundary(MAX_LINE - '\u{2026}'.len_utf8()));
-            line.push('\u{2026}');
-        }
+    fn add(&mut self, line: String, error: bool) {
+        let line = cut(line);
         self.bytes += line.len();
         let mut gone = 0;
         while self.lines.line_count() - gone >= MAX_LINES || self.bytes > MAX_BYTES {
@@ -140,11 +140,7 @@ impl Log {
             self.bytes -= first.text().len();
             gone += 1;
         }
-        if gone > 0 {
-            self.lines
-                .set_max_lines(Some(self.lines.line_count() - gone));
-            self.lines.set_max_lines(Some(MAX_LINES));
-        }
+        self.drop_first(gone);
         let (on, off) = if error {
             ("\x1b[31m", "\x1b[0m")
         } else {
@@ -153,13 +149,83 @@ impl Log {
         self.lines.push(&format!("{on}{line}{off}\n"));
     }
 
-    fn clear(&mut self) {
+    /// Without the lines that go from `bytes`.
+    fn drop_first(&mut self, count: usize) {
+        if count > 0 {
+            self.lines
+                .set_max_lines(Some(self.lines.line_count() - count));
+            self.lines.set_max_lines(Some(MAX_LINES));
+        }
+    }
+
+    /// Shows these lines of `prepare` and no others. What is there already stays as it is, with what the user
+    /// has selected in it, if only the first lines went and others came at the end.
+    pub fn show(&mut self, lines: Vec<String>) {
+        let was = self.lines.line_count();
+        let first = lines.first().map(String::as_str);
+        let goes_on = |gone: usize| {
+            let kept = self.lines.lines().skip(gone).map(|line| line.text());
+            was - gone <= lines.len() && kept.eq(lines.iter().take(was - gone))
+        };
+        let same = |gone: &usize| self.lines.line(*gone).map(|line| line.text()) == first;
+        // Of very many same lines only some places are tried.
+        let gone = (0..was).filter(same).take(8).find(|gone| goes_on(*gone));
+        let Some(gone) = gone else {
+            self.clear();
+            return lines.into_iter().for_each(|line| self.add(line, false));
+        };
+        let left = self.lines.lines().take(gone).map(|line| line.text().len());
+        self.bytes -= left.sum::<usize>();
+        self.drop_first(gone);
+        for line in lines.into_iter().skip(was - gone) {
+            self.add(line, false);
+        }
+    }
+
+    pub fn clear(&mut self) {
         self.lines.clear();
         self.bytes = 0;
     }
+
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.lines
+            .lines()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The places of the lines in red.
+    #[cfg(all(test, feature = "extensions"))]
+    pub fn errors(&self) -> Vec<usize> {
+        let all = self.lines.lines().enumerate();
+        all.filter(|(_, line)| !line.is_plain())
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// The last lines of a text that is not ours, as `Log::show` takes them. On any thread.
+pub fn prepare(text: &str) -> Vec<String> {
+    let text = without_logins(text);
+    let mut lines: Vec<_> = text.lines().rev().take(MAX_LINES).collect();
+    lines.reverse();
+    let clean = |line: &str| cut(visible(&line[..line.floor_char_boundary(MAX_LINE + 4)]));
+    lines.into_iter().map(clean).collect()
+}
+
+fn cut(mut line: String) -> String {
+    if line.len() > MAX_LINE {
+        line.truncate(line.floor_char_boundary(MAX_LINE - '\u{2026}'.len_utf8()));
+        line.push('\u{2026}');
+    }
+    line
 }
 
 pub struct Channel {
+    /// Of ours the name. Two extensions may use one name.
+    id: String,
     name: String,
     log: Log,
 }
@@ -174,30 +240,62 @@ pub struct Output {
 
 impl Default for Output {
     fn default() -> Output {
-        let channel = |name: &str| Channel {
-            name: name.into(),
-            log: Log::new(),
-        };
+        let ours = [SERVERS, GIT].into_iter();
+        let ours = ours.chain(cfg!(feature = "extensions").then_some(EXTENSIONS));
         Output {
-            channels: [SERVERS, GIT].map(channel).into(),
+            channels: ours.map(|name| Channel::new(name, name)).collect(),
             shown: 0,
             picker: SelectState::default(),
         }
     }
 }
 
+impl Channel {
+    fn new(id: &str, name: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            name: name.into(),
+            log: Log::new(),
+        }
+    }
+}
+
 impl Output {
-    /// The channel with this name, a new one if there is none.
+    fn place(&self, id: &str) -> Option<usize> {
+        self.channels.iter().position(|c| c.id == id)
+    }
+
+    /// The channel of ours with this name, a new one if there is none.
     pub fn log(&mut self, name: &str) -> &mut Log {
-        let i = self.channels.iter().position(|c| c.name == name);
-        let i = i.unwrap_or_else(|| {
-            self.channels.push(Channel {
-                name: name.into(),
-                log: Log::new(),
-            });
+        let i = self.place(name).unwrap_or_else(|| {
+            self.channels.push(Channel::new(name, name));
             self.channels.len() - 1
         });
         &mut self.channels[i].log
+    }
+
+    /// Adds a channel of somebody else, whose id must be new and unlike the names of ours. `name` may be any
+    /// single line.
+    pub fn add(&mut self, id: &str, name: &str) {
+        self.channels.push(Channel::new(id, name));
+    }
+
+    /// If it was the one that shows, that of the extension host comes.
+    pub fn remove(&mut self, id: &str) {
+        let shown = self.shown().id.clone();
+        self.channels.retain(|c| c.id != id);
+        let place = self.place(&shown).or_else(|| self.place(EXTENSIONS));
+        self.shown = place.unwrap_or(0);
+    }
+
+    /// Has it show from now on, wherever the output is.
+    pub fn choose(&mut self, id: &str) {
+        self.shown = self.place(id).unwrap_or(self.shown);
+    }
+
+    /// The id of the channel that shows, or would.
+    pub fn chosen(&self) -> &str {
+        &self.shown().id
     }
 
     fn shown(&self) -> &Channel {
@@ -206,22 +304,27 @@ impl Output {
 }
 
 impl Ide {
-    /// Shows this channel, or the last one, in the panel and gives it the keyboard. Starts no
+    /// Shows the channel with this id, or the last one, in the panel and gives it the keyboard. Starts no
     /// terminal.
     pub fn show_output(&mut self, channel: Option<&str>) {
         // The tree would take the name as it loses the keyboard.
         self.drop_typed_name();
-        let output = &mut self.output;
-        let named = |name| output.channels.iter().position(|c| c.name == name);
-        output.shown = channel.and_then(named).unwrap_or(output.shown);
-        // It may have been open as the panel went to another view.
-        output.picker.close();
-        self.panel = Panel::Output;
-        self.panel_open = true;
+        if let Some(id) = channel {
+            self.output.choose(id);
+        }
+        self.open_output();
         self.effects.push(Effect::Focus(VIEW));
     }
 
-    /// The same, or closes the panel if the keyboard is in the output already.
+    /// Without a word about the keyboard.
+    pub fn open_output(&mut self) {
+        // It may have been open as the panel went to another view.
+        self.output.picker.close();
+        self.panel = Panel::Output;
+        self.panel_open = true;
+    }
+
+    /// `show_output`, or closes the panel if the keyboard is in the output already.
     pub fn toggle_output(&mut self) {
         if self.shows_output() && self.keyboard == VIEW {
             self.close_panel();
@@ -238,20 +341,21 @@ impl Ide {
     pub fn clear_output(&mut self) {
         let shown = self.output.shown;
         self.output.channels[shown].log.clear();
+        self.skip_channel_file();
     }
 }
 
 /// The list of channels, for the panel's header.
 pub fn picker(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
     let channels = s.output.channels.iter();
-    let channels = channels.map(|c| SelectOption::new(c.name.as_str(), visible(&c.name)));
+    let channels = channels.map(|c| SelectOption::new(c.id.as_str(), visible(&c.name)));
     let picker = Select::options("output/channel", channels)
-        .current(Some(&s.output.shown().name))
+        .current(Some(s.output.chosen()))
         .label("Output channel")
         .control_size(ControlSize::Small)
         .open_state(&s.output.picker, |s: &mut Ide| &mut s.output.picker)
-        .on_choose(|s: &mut Ide, name, tx| {
-            s.show_output(Some(name));
+        .on_choose(|s: &mut Ide, id, tx| {
+            s.show_output(Some(id));
             s.run_effects(tx);
         })
         .build(k, layer);
@@ -282,7 +386,7 @@ pub fn view(s: &Ide, k: &Kit) -> El {
             .label(format!("Output of {name}"))
             .build(s, k)
             // Each has its own place.
-            .key(format!("output/log/{name}"))
+            .key(format!("output/log/{}", channel.id))
     };
     col()
         .key(VIEW)
@@ -370,6 +474,45 @@ mod tests {
         log.push(&"y\n".repeat(MAX_BYTES), false);
         assert_eq!(log.lines.line_count(), MAX_LINES);
         assert_eq!(log.bytes, held(&log));
+    }
+
+    #[test]
+    fn a_text_that_goes_on_stays_where_it_is() {
+        let text = |from: usize, to: usize| {
+            let lines = (from..to).map(|i| format!("line {i}\twith\ttabs\n"));
+            lines.collect::<String>()
+        };
+        let mut log = Log::new();
+        // How many lines are new to the view.
+        let mut show = |text: &str| {
+            let seen = |log: &Log| log.lines.lines().map(|l| l.seq()).collect::<Vec<_>>();
+            let before = seen(&log);
+            log.show(prepare(text));
+            assert_eq!(log.text(), text.trim_end_matches('\n'));
+            assert_eq!(
+                log.bytes,
+                log.lines.lines().map(|l| l.text().len()).sum::<usize>()
+            );
+            let after = seen(&log);
+            after.iter().filter(|seq| !before.contains(seq)).count()
+        };
+        assert_eq!(show(&text(0, 100)), 100);
+        assert_eq!(show(&text(0, 100)), 0);
+        assert_eq!(show(&text(0, 110)), 10);
+        assert_eq!(show(&text(20, 130)), 20);
+        show("");
+        show(&"same\n".repeat(200));
+        assert_eq!(show(&"same\n".repeat(201)), 1);
+        show(&text(300, 310));
+        // The last line grew.
+        show(&(text(300, 310) + "a"));
+        show(&(text(300, 310) + "ab"));
+
+        let long = "\u{e9}".repeat(MAX_LINE);
+        log.show(prepare(&long));
+        assert!(log.text().len() <= MAX_LINE && log.text().ends_with('\u{2026}'));
+        log.show(prepare(&"y\n".repeat(MAX_BYTES)));
+        assert_eq!(log.lines.line_count(), MAX_LINES);
     }
 
     #[test]

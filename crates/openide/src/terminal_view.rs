@@ -71,10 +71,7 @@ impl Ide {
     pub fn close_panel(&mut self) {
         self.panel_open = false;
         // Elsewhere it stays, with a name being typed in the tree.
-        let ours = [VIEW, problems::TREE, problems::NONE, output::VIEW];
-        if (ours.contains(&self.keyboard) || self.keyboard == EDITOR)
-            && !FIELDS.contains(&self.back)
-        {
+        if (in_panel(self.keyboard) || self.keyboard == EDITOR) && !FIELDS.contains(&self.back) {
             self.focus_editor();
         }
     }
@@ -344,6 +341,11 @@ fn key_bytes(ev: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
         _ => return None,
     };
     encode_key(name, ctrl, alt, shift, app_cursor)
+}
+
+/// Whether this element is one of the panel's views.
+pub fn in_panel(key: &str) -> bool {
+    [VIEW, problems::TREE, problems::NONE, output::VIEW].contains(&key)
 }
 
 /// The panel, with the view that it shows. `strip_width` is what `terminal/tabs` measured last frame.

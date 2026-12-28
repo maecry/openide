@@ -51,21 +51,39 @@ const BUILT: [&str; 3] = [".git", "target", "node_modules"];
 const MAX_SAID: usize = 8 * 1024;
 /// Its lines.
 const MAX_SAID_LINES: usize = 50;
-/// What one pump takes of such messages from all servers, in lines and in bytes.
+/// What one pump takes of such messages from all servers, or all extensions, in lines and in bytes.
 const MAX_PUMP_LINES: usize = 1_000;
 const MAX_PUMP_BYTES: usize = 256 * 1024;
 
-/// How much a pump still takes of what servers say.
-struct Room {
+/// How much a pump still takes of what servers, or extensions, say.
+pub struct Room {
     lines: usize,
     bytes: usize,
     left_out: usize,
 }
 
 impl Room {
+    pub fn new() -> Room {
+        Room {
+            lines: MAX_PUMP_LINES,
+            bytes: MAX_PUMP_BYTES,
+            left_out: 0,
+        }
+    }
+
+    /// Once this is not 0, all that comes is left out.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+
+    /// For what a message took to look at beside its text. All that comes after the last byte is left out.
+    pub fn spend(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
     /// The message as the Output view gets it. `None` once there is no more room.
-    fn take(&mut self, kind: &str, text: &str) -> Option<String> {
-        if self.left_out == 0 {
+    pub fn take(&mut self, kind: &str, text: &str) -> Option<String> {
+        if self.left_out == 0 && self.bytes > 0 {
             // A little more, so that it sees whether the text was cut, maybe in the home folder.
             let text = without_home(&clean_start(text, MAX_SAID + 4), MAX_SAID);
             let mut all = text.lines().filter(|line| !line.trim().is_empty());
@@ -616,11 +634,7 @@ impl Ide {
         let (mut hit, mut more, mut stopped) = (false, false, Vec::new());
         let (mut ready, mut found, mut answers) = (false, Vec::new(), Vec::new());
         let (mut edits, mut said) = (Vec::new(), Vec::new());
-        let mut room = Room {
-            lines: MAX_PUMP_LINES,
-            bytes: MAX_PUMP_BYTES,
-            left_out: 0,
-        };
+        let mut room = Room::new();
         for client in &mut lsp.clients {
             let (events, rest) = client.pump(now);
             more |= rest;

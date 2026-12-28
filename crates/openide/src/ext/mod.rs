@@ -1,14 +1,14 @@
 //! VS Code's extensions: which are installed, whether they may run in the open folder, and when their host
 //! starts, starts again and ends.
 
-#[expect(dead_code, reason = "nothing looks at the calls of the host yet")]
+#[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod host;
 #[cfg(feature = "extensions")]
 mod native;
 #[cfg(not(feature = "extensions"))]
 mod off;
+mod output;
 mod runtime;
-#[cfg(feature = "extensions")]
 mod services;
 #[cfg_attr(
     any(not(test), not(feature = "extensions")),
@@ -32,6 +32,7 @@ use crate::app::{Confirm, Effect, Ide, Overlay, Wake, is_on_network};
 use crate::bulk::count;
 use crate::lsp::transport::short;
 use host::{FromHost, Host, Launch, ToHost};
+use output::Channels;
 pub use runtime::RuntimeDir;
 pub use store::Installed;
 use store::{Job, Package, Store};
@@ -124,6 +125,7 @@ pub struct Ext {
     /// The number of the last call.
     last_id: u64,
     waiting: HashMap<u64, Then>,
+    channels: Channels,
     /// Whether the user knows that there is no runtime.
     told: bool,
     /// Others in a test, so that nothing runs, and nothing depends on what this machine has.
@@ -251,6 +253,7 @@ impl Ext {
             ending: Vec::new(),
             last_id: 0,
             waiting: HashMap::new(),
+            channels: Channels::default(),
             told: false,
             start,
             find: match cfg!(test) {
@@ -350,11 +353,9 @@ impl Ide {
             self.ext.state = State::Waiting;
             return;
         }
-        let data = self.cfg_path.with_file_name(DATA);
         let launch = Launch {
             runtime,
-            // The host gets another working directory than ours.
-            data: std::path::absolute(&data).unwrap_or(data),
+            data: self.extension_data(),
             folder: self.folder.clone(),
             extensions: self.extensions_with_code().cloned().collect(),
             editor: self.cfg.editor,
@@ -365,6 +366,17 @@ impl Ide {
         self.ext.runs = runs;
         self.ext.state = State::Starting;
         self.ext.since = now;
+    }
+
+    fn extension_data(&self) -> PathBuf {
+        let data = self.cfg_path.with_file_name(DATA);
+        // The host gets another working directory than ours.
+        std::path::absolute(&data).unwrap_or(data)
+    }
+
+    /// The files of output channels are below it.
+    fn extension_logs(&self) -> PathBuf {
+        self.extension_data().join("logs")
     }
 
     /// Another window may have disabled an extension or changed an answer. False if the settings cannot be read,
@@ -530,6 +542,7 @@ impl Ide {
             self.ext.dismissed.remove(folder);
         }
         self.ext.told = false;
+        self.ext.channels.failed.clear();
         // Also if there was nothing the last time. `pump_ext` goes on from here.
         if let Some(store) = &self.ext.store {
             store.send(Job::List);
@@ -586,12 +599,15 @@ impl Ide {
     /// What belongs to the host that went. Everything that keeps something of a host drops it here.
     fn forget_host(&mut self) {
         self.ext.waiting.clear();
+        self.forget_channels();
     }
 
     /// It stopped by itself, or had to be stopped.
     fn host_closed(&mut self, why: &str, now: Instant) {
         let ready = self.ext.state == State::Running;
         self.end_host();
+        let said = format!("Extension host stopped: {why}");
+        self.output.log(crate::output::EXTENSIONS).push(&said, true);
         let restarts = &mut self.ext.restarts;
         // One that never gets ready takes a third of the time for each start, so it would go on for ever.
         if ready {
@@ -642,7 +658,7 @@ impl Ide {
     /// Takes in what the store and the host sent.
     pub fn pump_ext(&mut self) -> bool {
         self.ext.ending.retain(|t| !t.is_finished());
-        let mut hit = false;
+        let mut hit = self.pump_channels();
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
             self.store_did(done);
@@ -662,10 +678,28 @@ impl Ide {
                     self.ext.state = State::Running;
                     hit = true;
                 }
-                // Nobody knows any call yet, and without an answer the extension waits for ever.
-                FromHost::Call { req, .. } => {
-                    let result = Ok(Value::Null);
-                    self.send_host(ToHost::Answer { req, result });
+                FromHost::Call {
+                    req,
+                    service,
+                    method,
+                    args,
+                } => {
+                    self.take_call(req, service, &method, &args);
+                    let only_log = matches!(service, "MainThreadConsole" | "MainThreadErrors");
+                    hit |= !only_log || self.shows_output();
+                }
+                FromHost::Saw {
+                    service,
+                    method,
+                    args,
+                } => {
+                    self.take_seen(service, &method, &args);
+                    // That one makes a notice.
+                    hit |= method == "$onExtensionActivationError" || self.shows_output();
+                }
+                FromHost::Log(line) => {
+                    self.log_host("", &line, false);
+                    hit |= self.shows_output();
                 }
                 FromHost::Reply { id, result } => {
                     if let Some(then) = self.ext.waiting.remove(&id) {
@@ -677,13 +711,38 @@ impl Ide {
                     self.host_closed(&why, Instant::now());
                     hit = true;
                 }
-                FromHost::Cancel(_) | FromHost::Saw { .. } | FromHost::Log(_) => {}
+                FromHost::Cancel(_) => {}
             }
         }
+        self.close_host_log();
         if more {
             (self.wake_handle())();
         }
         hit
+    }
+
+    /// A call that `services::SERVICES` leaves to the app. It needs one answer, now or later: without one the
+    /// extension waits for ever.
+    fn take_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) {
+        let arg = args.first().unwrap_or(&Value::Null);
+        let result = match service {
+            "MainThreadOutputService" => self.take_output_call(method, args),
+            "MainThreadLogger" => self.take_logger_call(method, args),
+            "MainThreadConsole" => {
+                self.log_console(arg);
+                Ok(Value::Null)
+            }
+            "MainThreadErrors" => {
+                self.log_error(arg);
+                Ok(Value::Null)
+            }
+            // A new service goes above, and out of `services::NEXT`.
+            _ => {
+                self.log_missing(service, method);
+                Ok(Value::Null)
+            }
+        };
+        self.send_host(ToHost::Answer { req, result });
     }
 
     /// False if there is no host, or not any more: it did not take what was sent before.
@@ -699,7 +758,6 @@ impl Ide {
     }
 
     /// Calls something in the host. False if it does not run, and then `then` is dropped.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing calls it yet"))]
     pub fn call_host(
         &mut self,
         service: &'static str,
@@ -751,7 +809,8 @@ impl Ide {
             hit = true;
         }
         let late = (self.ext.state == State::Starting).then_some(late);
-        let next = [self.ext.next_start.or(late), self.start_change(now)];
+        let read = self.tick_channels(now);
+        let next = [self.ext.next_start.or(late), self.start_change(now), read];
         (hit, next.into_iter().flatten().min())
     }
 
@@ -1709,13 +1768,10 @@ mod tests {
         let f = Fixture::new(&[]);
         let mut rt = window(f.ide);
         let shown = |rt: &rune::Runtime<Ide>| {
-            let all = rt.elements();
-            let key = Some("status/extensions".to_owned());
-            all.iter()
-                .find(|e| e.key == key)
-                .and_then(|e| e.text.clone())
+            let mut all = rt.elements().into_iter().filter_map(|e| e.text);
+            all.find(|text| text.starts_with("Extensions "))
         };
-        assert_eq!(shown(&rt), None);
+        assert!(shown(&rt).is_none() && rt.find("status/extensions").is_none());
         rt.update(|s, _| drop(s.attach_fake_host(one())));
         rt.frame(0.3);
         assert_eq!(shown(&rt).as_deref(), Some("Extensions starting"));

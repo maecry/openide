@@ -315,9 +315,10 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.
 
 ## Output
-- A channel is a name in `output.rs`: `ide.output.log("Name").push(text, error)` writes to it and makes it if there is none; one that is always there goes into `Output::default`. On the UI thread only: a worker sends its
+- A channel of ours is a name in `output.rs`: `ide.output.log("Name").push(text, error)` writes to it and makes it if there is none; one that is always there goes into `Output::default`. On the UI thread only: a worker sends its
   lines with its answer, as `git::noted` does for `scm.rs`. In a pump, `Ide::shows_output` says whether that changed what is on screen. `Ide::show_output(Some("Name"))` opens one.
-- `Log::push` is the one way in: it bounds, spells out escape codes with `visible` (so do not call that before) and takes logins out with
+- A channel of somebody else has an id beside its name (`Output::add`, `remove`), which is also the key in the list: `output/channel-option-<id>`. Its text comes from a file: `output::prepare` on another thread, then `Log::show`, which keeps the lines that are there, and with them the selection and the place.
+- Else `Log::push` is the one way in: it bounds, spells out escape codes with `visible` (so do not call that before) and takes logins out with
   `without_logins`, as git's errors and a server's reasons do. Cut a text only after that, or with `clean_start`. A source that can flood needs a limit for each pump, as `Room` in `lsp/mod.rs`. What of a server may name the home folder goes through `transport::without_home` first.
 - The view is Rune's `LogView`, which builds only the lines on screen. `AnsiLogView` lays out the whole text each time: only for short ones.
 - `git::ask` notes each command inside `git::noted`. A secret must not get into git's arguments: they are shown.
@@ -465,7 +466,16 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   `store_native.rs` name a type of the vendored crates. `Host::fake()` gives a test the other ends, without a process.
 - `Host::stop`, `send` and `take` never wait. Dropping a `Host` ends the host too. The thread of `stop` ends once the process is gone: up to about 9 s if it has to be killed. What the app does not take holds up the
   session (256), then the crate's reader (256 messages or 64 MB), then the host.
-- `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever. `services::SERVICES` says which calls the session answers itself.
+- `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever.
+- Who answers a call says the table `services::SERVICES`: `Session`; `Seen`, the session too, and `Ide::take_seen` gets a copy; `App`, which is `Ide::take_call`; `Nothing`. The last, and what is not in the table, `forward` in `native.rs`
+  answers with `undefined` itself, and the app never hears of it, but for a line in the log at the 1st, 10th, 100th time. To add a service: a row, an arm in `take_call` (answer at once or keep `req`), its name out of `services::NEXT`, then
+  `OPENIDE_WRITE_LIST=1 cargo test -p openide the_list_is_current`, which writes `docs/extension-services.md`. What it keeps of a host goes in `Ide::forget_host`.
+- `ext/output.rs`: write to the channel `Extension Host` with `Ide::log_host` (a pump takes at most 1,000 lines or 256 kB, `lsp::Room`). The host does not say which extension wrote to the console: `who_wrote` finds its folder in the
+  stack that `includeStack` adds, and any extension can lie about that; without one the line begins with `[extension]`, so that none passes for ours. `native::console` parses and cuts such a line on the session's thread:
+  whatever takes time for each byte or part of an argument belongs there, or needs a limit before it, as a path has in `path_of` and `in_logs`. A failure of a running extension comes twice, as `$onExtensionRuntimeError` and then as `$onUnexpectedError`.
+- Channels of extensions, 100 at most, are files below `extensions-data/logs`, checked by `in_logs` without a look behind a link. The host tells of new text only for the channel it was told to be visible: `tick_channels` compares that with what shows,
+  so nothing else has to say so. It reads the last 256 kB, 100 ms after the news, off the UI thread, one file at a time for all channels, and asks the open file for its real path. `Source::from` of a plain channel never goes back. A log (`{ log: true }`) comes from `$registerLogger`, has its own id for the host (`Source::named`), and its places leave out the times in the file.
+- `$reveal` never takes the keyboard, does nothing over a question or a menu, and leaves a view of the panel that has the keyboard.
 - What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
 - A message, and what goes into one, is also bounded by what it takes in memory: `rpc::MAX_MARKS`, `session::MAX_RESTORED`, and `fits` in `native.rs`. A `serde_json::Value` is 72 bytes, so 1 MB of `[0],[0]` was 90 MB.
 - The end of the process is seen also while another program holds the host's pipe, but only on Windows (`watch` in the crate). Elsewhere such a crash shows once that program ends.

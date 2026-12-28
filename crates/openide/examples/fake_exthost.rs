@@ -229,7 +229,7 @@ impl Host {
             let text = json!("x".repeat(size as usize));
             for i in 0..count {
                 let args = [json!(i), text.clone()];
-                call(&json!("MainThreadMessageService"), &json!("$flood"), &args);
+                call(&json!("MainThreadCommands"), &json!("$flood"), &args);
                 note(&self.log, "sent", json!(i + 1));
             }
         }
