@@ -24,6 +24,8 @@ pub struct Installed {
     /// As the host gets it: translated, and without proposed API.
     pub manifest: Arc<Value>,
     pub has_code: bool,
+    /// The ids of the extensions that it does not work without, in small letters.
+    pub needs: Vec<String>,
     pub commands: Vec<Contributed>,
 }
 
@@ -41,6 +43,8 @@ pub struct Package {
     pub name: String,
     pub version: String,
     pub publisher: String,
+    /// It names others that belong to it.
+    pub is_pack: bool,
     /// What was read, so that what the user agrees to is what is installed.
     pub(super) archive: Box<dyn Any + Send>,
 }
@@ -55,7 +59,7 @@ pub enum Job {
 
 pub enum Done {
     /// And why others in the list are left out.
-    Listed(Vec<Installed>, Vec<String>),
+    Listed(Result<(Vec<Installed>, Vec<String>), String>),
     Checked(Result<Box<Package>, String>),
     Changed(Result<Vec<Installed>, String>),
 }
@@ -63,7 +67,7 @@ pub enum Done {
 impl Done {
     pub fn refused(job: &Job, why: &str) -> Done {
         match job {
-            Job::List => Done::Listed(Vec::new(), vec![why.into()]),
+            Job::List => Done::Listed(Err(why.into())),
             Job::Check(_) => Done::Checked(Err(why.into())),
             Job::Install(_) | Job::Uninstall(_) => Done::Changed(Err(why.into())),
         }
@@ -130,10 +134,10 @@ mod tests {
     #[test]
     fn without_the_feature_every_job_says_so() {
         let dir = Path::new("");
-        let Done::Listed(none, why) = run(dir, Job::List) else {
+        let Done::Listed(Err(why)) = run(dir, Job::List) else {
             panic!()
         };
-        assert!(none.is_empty() && why[0].contains("no extension support"));
+        assert!(why.contains("no extension support"));
         let Done::Checked(Err(why)) = run(dir, Job::Check("a.vsix".into())) else {
             panic!()
         };
@@ -146,7 +150,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "extensions"))]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -223,7 +227,7 @@ mod tests {
         all
     }
 
-    fn package(more: Value) -> Vec<u8> {
+    pub fn package(more: Value) -> Vec<u8> {
         let text = manifest(more).to_string();
         let main = entry("extension/main.js", b"run");
         zip(&[entry("extension/package.json", text.as_bytes()), main]).0
@@ -264,7 +268,7 @@ mod tests {
 
         fn list(&self) -> (Vec<Installed>, Vec<String>) {
             match run(&self.dir(), Job::List) {
-                Done::Listed(all, why) => (all, why),
+                Done::Listed(done) => done.unwrap_or_else(|why| (Vec::new(), vec![why])),
                 _ => panic!(),
             }
         }
@@ -309,6 +313,7 @@ mod tests {
         let f = Fixture::new();
         assert!(f.list().0.is_empty() && f.list().1.is_empty());
         let more = json!({"displayName": "First\u{202e}", "description": "Does\nit.",
+            "extensionDependencies": ["Me.Other", ""], "extensionPack": ["me.third"],
             "contributes": {"commands": [
                 {"command": "first.go", "title": "Go", "category": "First"},
                 {"command": "first.stop", "title": {"value": "Stop", "original": "Stop"}},
@@ -316,7 +321,7 @@ mod tests {
         let package = f.check(&package(more)).unwrap();
         let about = (&*package.id, &*package.name, &*package.version);
         assert_eq!(about, ("me.first", "First<U+202E>", "1.0.0"));
-        assert_eq!(package.publisher, "Me");
+        assert!(package.publisher == "Me" && package.is_pack);
         assert_eq!(f.files(), [f.0.path().join("cfg")]);
 
         // Whatever happens to the file meanwhile.
@@ -329,6 +334,7 @@ mod tests {
         assert_eq!((&*one.id, &*one.name), ("me.first", "First<U+202E>"));
         assert_eq!((&*one.about, &*one.version), ("Does it.", "1.0.0"));
         assert_eq!(one.publisher, "Me");
+        assert_eq!(one.needs, ["me.other"]);
         assert!(one.has_code && one.manifest["main"] == "./main.js");
         assert_eq!(one.manifest["isBuiltin"], false);
         assert!(one.manifest.get("__metadata").is_none());
@@ -367,7 +373,7 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(matches!(store.try_recv(), Some(Done::Listed(all, _)) if all.is_empty()));
+        assert!(matches!(store.try_recv(), Some(Done::Listed(Ok((all, _)))) if all.is_empty()));
     }
 
     #[test]
@@ -682,6 +688,28 @@ mod tests {
         assert_ne!(fs::read_to_string(&file).unwrap(), text);
         // Nothing half done is left: the list, the marks, the lock and three versions.
         assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 6);
+    }
+
+    /// Such as a virus scanner.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_another_program_holds_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let f = Fixture::new();
+        f.install(&package(json!({}))).unwrap();
+        let mut open = fs::File::options();
+        let open = open.read(true).share_mode(FILE_SHARE_READ);
+        let held = open.open(f.dir().join("extensions.json")).unwrap();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        f.install(&package(json!({"version": "2.0.0"}))).unwrap();
+        other.join().unwrap();
+        assert_eq!(f.list().0[0].version, "2.0.0");
+        // The list, the marks, the lock and two versions.
+        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 5);
     }
 
     #[test]

@@ -2,18 +2,17 @@
 
 use std::path::Path;
 
+use super::NO_SUPPORT;
 use super::host::{FromHost, Host, Launch};
 use super::store::{Done, Job};
 use crate::app::Wake;
-
-const NONE: &str = "This build of OpenIDE has no extension support.";
 
 pub fn start(_launch: Launch, wake: Wake) -> Host {
     Host::new(
         || (),
         |_| (),
         |ends| {
-            let closed = FromHost::Closed(NONE.trim_end_matches('.').into());
+            let closed = FromHost::Closed(NO_SUPPORT.trim_end_matches('.').into());
             ends.say.send(closed).ok();
             wake();
             std::thread::spawn(|| ())
@@ -22,7 +21,7 @@ pub fn start(_launch: Launch, wake: Wake) -> Host {
 }
 
 pub fn run(_dir: &Path, job: Job) -> Done {
-    Done::refused(&job, NONE)
+    Done::refused(&job, NO_SUPPORT)
 }
 
 pub fn clean_up(_dir: &Path) {}

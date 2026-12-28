@@ -12,11 +12,12 @@ mod runtime;
 mod services;
 #[cfg_attr(
     any(not(test), not(feature = "extensions")),
-    expect(dead_code, reason = "nothing shows the list yet")
+    expect(dead_code, reason = "nothing lists the commands yet")
 )]
 mod store;
 #[cfg(feature = "extensions")]
 mod store_native;
+pub mod view;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ use crate::lsp::transport::short;
 use host::{FromHost, Host, Launch, ToHost};
 pub use runtime::RuntimeDir;
 pub use store::Installed;
-use store::{Done, Job, Store};
+use store::{Job, Package, Store};
 
 #[cfg(feature = "extensions")]
 use native::start;
@@ -61,6 +62,9 @@ const LOOK: Duration = Duration::from_millis(100);
 /// What is taken from the host in one poll.
 const MOST: usize = 200;
 
+/// For a build without the feature `extensions`.
+const NO_SUPPORT: &str = "This build of OpenIDE has no extension support.";
+
 /// Gets the answer to a call. Dropped if the host ends before.
 pub type Then = Box<dyn FnOnce(&mut Ide, Result<Value, String>)>;
 
@@ -72,6 +76,22 @@ pub struct Ext {
     /// nothing but a change tries again.
     runs: Option<Runs>,
     store: Option<Store>,
+    /// What the store does for the user now. Until it is done nothing else is asked of it.
+    pub busy: Option<&'static str>,
+    /// The next list is the end of that. One that was asked for before a change is not.
+    list_ends: bool,
+    /// Since when it is to change what is installed. Until the list is read again after that, no host starts.
+    changing: Option<Instant>,
+    /// The change, until the hosts in `ending` are gone: Windows renames no folder that they have files of open.
+    job: Option<Job>,
+    /// The package that the user is asked about, or will be once no overlay is open.
+    package: Option<Box<Package>>,
+    /// The extension that a button, and then the question, is about.
+    target: Option<String>,
+    /// Why others in the list are left out.
+    left_out: Vec<String>,
+    /// Why there is no list.
+    no_list: Option<String>,
     /// The folder that the open question is about.
     asked: Option<PathBuf>,
     /// The question is to come once no overlay is open. Until it is answered nothing runs.
@@ -129,6 +149,14 @@ impl Ext {
             state: State::Off,
             runs: None,
             store: None,
+            busy: None,
+            list_ends: false,
+            changing: None,
+            job: None,
+            package: None,
+            target: None,
+            left_out: Vec::new(),
+            no_list: None,
             asked: None,
             ask_due: false,
             dismissed: HashSet::new(),
@@ -165,8 +193,8 @@ impl Ide {
     pub fn list_extensions(&mut self) {
         let dir = self.cfg_path.parent().unwrap_or(Path::new(""));
         let store = Store::new(dir.to_owned(), self.wake_handle());
-        store.send(Job::List);
         self.ext.store = Some(store);
+        self.ask_store("Reading", Job::List);
     }
 
     /// Starts the host, stops it, or sees to it that the user is asked: whatever fits now. Nothing else starts one.
@@ -197,7 +225,8 @@ impl Ide {
             self.ext.restarts.clear();
         }
         self.ext.ask_due = self.must_ask();
-        if runs.is_none() {
+        // The list that comes after a change calls this again.
+        if runs.is_none() || self.ext.changing.is_some() {
             return;
         }
         self.ext.ending.retain(|t| !t.is_finished());
@@ -255,10 +284,13 @@ impl Ide {
 
     /// Those that are not disabled and have something to run.
     fn extensions_with_code(&self) -> impl Iterator<Item = &Installed> {
-        let off = &self.cfg.disabled_extensions;
-        let is_off = |e: &Installed| off.iter().any(|id| id.to_lowercase() == e.id);
         let all = self.ext.installed.iter();
-        all.filter(move |e| e.has_code && !is_off(e))
+        all.filter(|e| e.has_code && !self.is_disabled(&e.id))
+    }
+
+    fn is_disabled(&self, id: &str) -> bool {
+        let mut off = self.cfg.disabled_extensions.iter();
+        off.any(|other| other.to_lowercase() == id)
     }
 
     /// `None` if nothing may run, or there is nothing to.
@@ -376,6 +408,8 @@ impl Ide {
         self.ext.ask_due = false;
         self.ext.installed.clear();
         self.ext.store = None;
+        self.ext.job = None;
+        self.ext.package = None;
     }
 
     fn stop_host(&mut self) {
@@ -427,10 +461,7 @@ impl Ide {
         let mut hit = false;
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
-            if let Done::Listed(all, _) | Done::Changed(Ok(all)) = done {
-                self.ext.installed = all;
-                self.check_extensions();
-            }
+            self.store_did(done);
         }
         let Some(host) = &self.ext.host else {
             return hit;
@@ -523,8 +554,13 @@ impl Ide {
             self.ask_extensions();
             hit = true;
         }
+        if self.ext.package.is_some() && !self.has_overlay() {
+            self.ask_install();
+            hit = true;
+        }
         let late = (self.ext.state == State::Starting).then_some(late);
-        (hit, self.ext.next_start.or(late))
+        let next = [self.ext.next_start.or(late), self.start_change(now)];
+        (hit, next.into_iter().flatten().min())
     }
 
     /// For the status bar.
@@ -567,8 +603,9 @@ impl Ide {
 #[cfg(all(test, feature = "extensions"))]
 pub(crate) fn installed(dir: &Path) -> Vec<Installed> {
     match run(dir, Job::List) {
-        Done::Listed(all, why) if why.is_empty() => all,
-        Done::Listed(_, why) => panic!("{why:?}"),
+        store::Done::Listed(Ok((all, why))) if why.is_empty() => all,
+        store::Done::Listed(Ok((_, why))) => panic!("{why:?}"),
+        store::Done::Listed(Err(why)) => panic!("{why}"),
         _ => unreachable!(),
     }
 }
@@ -589,7 +626,7 @@ mod tests {
     use crate::commands::{Commands, PLACES};
     use crate::testing::{Fixture, live_window, window};
 
-    const ALLOW: &str = "openide.extensions.allow";
+    pub(super) const ALLOW: &str = "openide.extensions.allow";
     const DENY: &str = "openide.extensions.deny";
     const CANCEL: &str = "openide.confirm.cancel";
     const RESTART: &str = "workbench.action.restartExtensionHost";
@@ -606,7 +643,7 @@ mod tests {
     }
 
     /// How often, and with which extensions the last time.
-    fn starts() -> (usize, Vec<String>) {
+    pub(super) fn starts() -> (usize, Vec<String>) {
         STARTED.with_borrow(|all| {
             let last = all.last().map(|(launch, _)| launch);
             let ids = last.map(|l| l.extensions.iter().map(|e| e.id.clone()).collect());
@@ -618,11 +655,11 @@ mod tests {
         starts().0
     }
 
-    fn say(m: FromHost) {
+    pub(super) fn say(m: FromHost) {
         STARTED.with_borrow(|all| all.last().unwrap().1.say.send(m).unwrap());
     }
 
-    fn extension(id: &str, has_code: bool) -> Installed {
+    pub(super) fn extension(id: &str, has_code: bool) -> Installed {
         Installed {
             id: id.into(),
             name: id.into(),
@@ -632,11 +669,12 @@ mod tests {
             folder: id.into(),
             manifest: Arc::new(json!({})),
             has_code,
+            needs: Vec::new(),
             commands: Vec::new(),
         }
     }
 
-    fn prepare(ide: &mut Ide, extensions: Vec<Installed>) {
+    pub(super) fn prepare(ide: &mut Ide, extensions: Vec<Installed>) {
         ide.ext.start = fake_start;
         ide.ext.find = || Ok(RuntimeDir { root: "".into() });
         ide.ext.installed = extensions;
@@ -645,7 +683,7 @@ mod tests {
     }
 
     /// With these as the store has listed them.
-    fn with(extensions: Vec<Installed>) -> Fixture {
+    pub(super) fn with(extensions: Vec<Installed>) -> Fixture {
         let mut f = Fixture::new(&["a.txt", "a.rs"]);
         prepare(&mut f.ide, extensions);
         f
@@ -671,7 +709,7 @@ mod tests {
     }
 
     /// Until the hosts from before are gone, which only a thread knows. Then what is due.
-    fn tick(ide: &mut Ide) {
+    pub(super) fn tick(ide: &mut Ide) {
         tick_at(ide, Duration::from_millis(200));
     }
 
@@ -682,7 +720,7 @@ mod tests {
         ide.tick(Instant::now() + later);
     }
 
-    fn saved(f: &Fixture) -> Config {
+    pub(super) fn saved(f: &Fixture) -> Config {
         Config::load(&f.ide.cfg_path).unwrap()
     }
 
@@ -691,7 +729,7 @@ mod tests {
         folder.to_str().unwrap().to_owned()
     }
 
-    fn notice(ide: &Ide) -> &str {
+    pub(super) fn notice(ide: &Ide) -> &str {
         ide.notice.as_deref().unwrap_or_default()
     }
 

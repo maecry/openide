@@ -473,6 +473,11 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - The fake host is the example `fake_exthost`, which a test puts in the place of `bun.exe` (its script is described there). `testing::exthost()` is the real one, if it was made, and `testing::install_hello` installs `tests/hello`.
 - `ext/mod.rs` decides when the host runs. Only `Ide::check_extensions` starts one; call it after whatever may change that, but not in `save_cfg` before the file is written: it reads the settings file again
   before each start, and what the file says of disabled extensions wins over a change that is not in it yet. In there only `check_extension_folder` is right, which can only stop the host.
+- `ext/view.rs` is the Extensions view with installing and uninstalling. `Ext::busy` is set while the store does anything for the user, `Ext::changing` from an install or uninstall until the list has been read again: until then
+  `check_extensions` starts no host, wherever it is called from. The job waits in `Ext::job` until `Ext::ending` is empty (`start_change`, from `tick_ext`). Every change ends with a `Job::List`, also one that failed. Only that list ends it (`Ext::list_ends`): one that was asked for before the change does not.
+- Whatever changes `disabled_extensions` goes through `Ide::save_enabled`: it reads the file first, as the whole list is written and another window may have disabled one. After it `check_extensions`.
+- `Ext::package` is the package that the user is asked about: while it is there and no overlay is open, `tick_ext` asks. So a question that another took the place of comes again, and `openide.confirm.cancel` drops it.
+- A button of a row sets `Ext::target` and runs its command. One that has the keyboard and is turned off or goes hands it on in `keep_in_extensions`.
 - `Ide::stop_host` for whatever stops it on purpose. What belongs to a host is dropped in `Ide::forget_host`. A new one waits in `State::Waiting` until the threads in `Ext::ending` are done: two would share the stored state.
 - Ask `Ide::extensions_allowed(folder)`, never the settings: an answer that could not be saved is in `Ext::unsaved`. While `Ext::asked` or `ask_due` is set nothing runs, also with an older yes.
 - The question comes from `tick_ext`, once no overlay is open. What takes its place calls `Ext::ask_again`.

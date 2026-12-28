@@ -29,7 +29,7 @@ All are in `openide.patch`, and each changed file says so in its first line, but
 | `exthost/src/lib.rs` | `HostOptions::program`: which file runs, and who starts it and hears of its end; the reader hands on 256 messages or 64 MB and then waits, and ends at what is no frame (`ExtensionHost::fault`); `Closed` is given again each time; what arrives after `HostShutdown::close` is read and dropped; on Windows the end of the process is the end of the connection, also if another program holds the pipe; closing during the start ends the whole group; a host that ends as it starts is seen at once |
 | `exthost/src/{exit_tests,bin/exthost-probe}.rs` | `program: None` |
 | `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking; `Archive::open` takes 50,000 entries |
-| `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already; `write_whole` for `extensions.json` and `.obsolete`; `folder_size` does not call itself |
+| `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already; `write_whole` for `extensions.json` and `.obsolete`, which tries again for half a second if another program holds the file; `folder_size` does not call itself |
 | `exthost/src/{extension_management,extension_validator}/tests.rs` | our name in the expected texts |
 | `config/src/service.rs` | only `.vscode` holds a folder's settings; one test in place of two |
 | `config/src/registry.rs` | our name in a description |

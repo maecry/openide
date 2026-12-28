@@ -30,6 +30,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 - [Branches](#branches)
 - [Changed lines](#changed-lines)
 - [Language servers](#language-servers)
+- [Extensions](#extensions)
 - [Known limits](#known-limits)
 - [Licence](#licence)
 
@@ -107,6 +108,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+B, Ctrl+Alt+B, Ctrl+J | Side bar, agent panel, the panel at the bottom |
 | Ctrl+Shift+E | Go to the file tree |
 | Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
+| Ctrl+Shift+X | Extensions: what is installed, and installing from a file |
 | Ctrl+Shift+M | Problems: opens the list, or closes the panel if the keyboard is in it. A click on a problem shows its place, Enter or a double click goes there |
 | Ctrl+Shift+U | Output: opens it, or closes the panel if the keyboard is in it. Escape goes back to the editor |
 | Ctrl+Alt+I | Go to the agent |
@@ -120,14 +122,14 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 
 ## Keys in the terminal
 
-In the terminal the program gets every key, also Ctrl+K, but for these, which stay OpenIDE's as in VS Code: Ctrl+P, F1, Ctrl+Shift+P, Ctrl+B, Ctrl+J, Ctrl+1, Ctrl+2, Ctrl+Shift+E, F and G, Ctrl+Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+` and Ctrl+Shift+`. So Ctrl+P and Ctrl+B no longer reach a shell; Up and Left do the same there.
+In the terminal the program gets every key, also Ctrl+K, but for these, which stay OpenIDE's as in VS Code: Ctrl+P, F1, Ctrl+Shift+P, Ctrl+B, Ctrl+J, Ctrl+1, Ctrl+2, Ctrl+Shift+E, F, G and X, Ctrl+Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+` and Ctrl+Shift+`. So Ctrl+P and Ctrl+B no longer reach a shell; Up and Left do the same there.
 
 ## The window
 
 The parts are where VS Code has them.
 
 - The menu bar: File, Edit, Selection, View, Go, Terminal and Help, each row with its key, also one of your own. F10 opens the first menu and closes an open one, and Alt with the underlined letter opens a menu. In the terminal these keys go to the program. Beside it are the names of the file and the folder.
-- The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
+- The activity bar at the left edge switches between Explorer, Search, Source Control and Extensions, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
 - The panel at the bottom, with the tabs Problems, Output and Terminal. Several terminals have a list of their own beside them. Drag the bottom edge of the editor up to open the panel, and its top edge down to close it; the side bar and the agent panel open and close by their edges too.
@@ -202,7 +204,7 @@ What the agent reads is sent to the provider you chose. It can read any text fil
 
 ## Not in this version
 
-What language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions, references, renaming a symbol and formatting a file, extensions, a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and more than two editor groups. macOS and Linux are untested.
+What language servers can do besides problems, suggestions, parameter hints, the card about a word, definitions, references, renaming a symbol and formatting a file, a marketplace for extensions and most of what extensions can do (see [Extensions](#extensions)), a debugger, git push, pull and merge and making, renaming or deleting branches (use the terminal), staging parts of a file, and more than two editor groups. macOS and Linux are untested.
 
 ## Auto save
 
@@ -282,6 +284,18 @@ When you open a file of these kinds in the open folder and its server is install
 - A server that asks for it hears of changes on disk, but not in `.git`, `target` and `node_modules`, and of at most 5,000 files at a time. After a larger change, such as a switch of the branch, it may need Restart Language Server.
 - Closing the window ends the servers. One that does not listen holds the window up for about four seconds, five at most.
 - In a folder on a network drive, or one of WSL (`\\wsl$`, `\\wsl.localhost`), no server starts, and the status bar says `off: network folder`.
+
+## Extensions
+
+OpenIDE can install a VS Code extension from a `.vsix` file and run it. This is a first step: themes, languages, trees and web pages from extensions do nothing yet, and there is no marketplace and no update.
+
+- **Install**: open Extensions (Ctrl+Shift+X) and press `+`, or run Install Extension from VSIX in the command palette. OpenIDE reads the file and then asks, with the name, the version and the publisher that the file names. **Nobody checks who the publisher is**: install only files whose source you trust. Another version of an extension takes the place of the one that is there. The other extensions of a pack are not installed, and the row of an extension says if one that it needs is missing.
+- **An extension runs with your rights.** It can read and change your files, start programs and use the network. OpenIDE does not lock it in. The variables that hold the keys of your providers are not passed on, but an extension could read OpenIDE's settings file by itself.
+- **OpenIDE asks once for each folder** before extensions run there. The answers are in `config.json` under `extension_folders`. Change Extension Permission for This Folder in the command palette asks again. Escape answers nothing, and the question comes again after the next start. In a folder on the network no extension runs, and without a folder there is no question.
+- **Disable** keeps an extension installed but does not run it, in any folder, until you press Enable. The names are in `config.json` under `disabled_extensions`. **Uninstall** asks first. What the extension stored stays in `extensions-data` beside the settings file; its own files go at the next start of OpenIDE.
+- All extensions run in one process, which starts again after each of these changes. The status bar says how many run. If the process stops by itself, OpenIDE starts it again up to three times within three minutes; after that, run Restart Extension Host.
+- While an extension is being installed or uninstalled, OpenIDE does not close, open another folder or stage files, for at most a minute.
+- A file may have 200 MB, 50,000 entries and 1 GB unpacked, and 200 extensions can be installed. One that needs a newer VS Code than 1.151 is refused.
 
 ## Known limits
 

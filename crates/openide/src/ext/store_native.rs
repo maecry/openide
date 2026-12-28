@@ -31,6 +31,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_JSON: u64 = 4 * MB;
 const MAX_INSTALLED: usize = 200;
 const MAX_COMMANDS: usize = 1000;
+/// Of the extensions that one names as needed.
+const MAX_NEEDS: usize = 100;
 /// Of the id of a command, in bytes.
 const MAX_ID: usize = 256;
 /// Of a publisher, a name or a version.
@@ -50,10 +52,7 @@ const DAMAGED: &str = "The package is damaged.";
 /// `dir` is the folder `extensions`.
 pub fn run(dir: &Path, job: Job) -> Done {
     match job {
-        Job::List => {
-            let (all, why) = guarded(|| list(dir)).unwrap_or_else(|why| (Vec::new(), vec![why]));
-            Done::Listed(all, why)
-        }
+        Job::List => Done::Listed(guarded(|| list(dir))),
         Job::Check(file) => Done::Checked(guarded(|| check(&file).map(Box::new))),
         Job::Install(package) => Done::Changed(guarded(|| install(dir, *package))),
         Job::Uninstall(id) => Done::Changed(guarded(|| uninstall(dir, &id))),
@@ -244,12 +243,12 @@ fn list(dir: &Path) -> Result<(Vec<Installed>, Vec<String>), String> {
     for entry in entries.iter().take(MAX_INSTALLED) {
         match guarded(|| installed(dir, entry)) {
             Ok(one) if all.iter().any(|other| other.id == one.id) => {
-                left_out.push(format!("{} is in extensions.json twice.", one.id));
+                left_out.push(format!("{}: It is in extensions.json twice.", one.id));
             }
             Ok(one) => all.push(one),
             Err(why) => {
                 let id = entry["identifier"]["id"].as_str().unwrap_or("An entry");
-                left_out.push(format!("{} is left out: {why}", line(id, MAX_NAME)));
+                left_out.push(format!("{}: {why}", line(id, MAX_NAME)));
             }
         }
     }
@@ -291,6 +290,7 @@ fn installed(dir: &Path, entry: &Value) -> Result<Installed, String> {
         about: text("description", MAX_TEXT),
         folder,
         has_code: scanned.has_code(),
+        needs: needs(&manifest),
         commands: commands(&manifest),
         manifest,
     })
@@ -301,6 +301,13 @@ fn shown_name(manifest: &Value) -> String {
     Some(name("displayName"))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| name("name"))
+}
+
+fn needs(manifest: &Value) -> Vec<String> {
+    let all = manifest["extensionDependencies"].as_array();
+    let ids = all.into_iter().flatten().filter_map(Value::as_str);
+    let ids = ids.map(|id| line(id, MAX_NAME).to_lowercase());
+    ids.filter(|id| !id.is_empty()).take(MAX_NEEDS).collect()
 }
 
 fn commands(manifest: &Value) -> Vec<Contributed> {
@@ -443,6 +450,7 @@ fn check(file: &Path) -> Result<Package, String> {
         name: shown_name(&shown),
         version: line(&text("version"), MAX_PART),
         publisher: text("publisher"),
+        is_pack: (raw["extensionPack"].as_array()).is_some_and(|all| !all.is_empty()),
         archive: Box::new((archive, raw)),
     })
 }
@@ -522,7 +530,8 @@ fn before_change(dir: &Path, id: &str) -> Result<(File, usize), String> {
     let lock = lock(dir)?;
     let file = dir.join("extensions.json");
     // Without a list the crate would take in every folder that is there.
-    if !file.exists() {
+    let there = file.try_exists();
+    if !there.map_err(|e| format!("{} cannot be read: {e}", file.display()))? {
         write_whole(&file, "[]").map_err(why)?;
     }
     let entries = entries(dir)?;

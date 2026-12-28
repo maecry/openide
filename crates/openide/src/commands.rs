@@ -67,6 +67,7 @@ pub fn applies(id: &str, place: Place) -> bool {
         | "workbench.view.explorer"
         | "workbench.action.findInFiles"
         | "workbench.view.scm"
+        | "workbench.view.extensions"
         | "workbench.action.nextEditor"
         | "workbench.action.previousEditor" => true,
         "renameFile"
@@ -164,7 +165,13 @@ fn acts_unseen(id: &str) -> bool {
 /// Whether a command lets an agent, language servers or extensions do something. Only a click may.
 fn approves(id: &str) -> bool {
     id.starts_with("openide.agent.allow")
-        || matches!(id, "openide.lsp.allow" | "openide.extensions.allow")
+        || matches!(
+            id,
+            "openide.lsp.allow"
+                | "openide.extensions.allow"
+                | "openide.extensions.install"
+                | "openide.extensions.enable"
+        )
 }
 
 pub struct Command {
@@ -511,6 +518,12 @@ impl Commands {
         });
         add("workbench.view.scm", "Show Source Control", Ide::show_scm);
         add("openide.side.scm", "", |s| s.press_side(Side::Scm));
+        add("workbench.view.extensions", "Show Extensions", |s| {
+            s.go_to_side(Side::Extensions)
+        });
+        add("openide.side.extensions", "", |s| {
+            s.press_side(Side::Extensions)
+        });
         add("workbench.action.focusSideBar", "Focus Side Bar", |s| {
             s.go_to_side(s.side)
         });
@@ -672,6 +685,7 @@ impl Commands {
             s.scm.discarding.clear();
             s.dismiss_servers();
             s.dismiss_extensions();
+            s.forget_package();
         });
         add("openide.lsp.allow", "", |s| s.answer_servers(true));
         add("openide.lsp.deny", "", |s| s.answer_servers(false));
@@ -695,6 +709,21 @@ impl Commands {
             "workbench.action.restartExtensionHost",
             "Restart Extension Host",
             Ide::restart_extensions,
+        );
+        add(
+            "workbench.extensions.action.installVSIX",
+            "Install Extension from VSIX",
+            Ide::pick_vsix,
+        );
+        // They need a row, or answer a question.
+        add("openide.extensions.install", "", Ide::install_package);
+        add("openide.extensions.enable", "", |s| s.set_enabled(true));
+        add("openide.extensions.disable", "", |s| s.set_enabled(false));
+        add("openide.extensions.uninstall", "", Ide::ask_uninstall);
+        add(
+            "openide.extensions.confirmUninstall",
+            "",
+            Ide::uninstall_extension,
         );
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
@@ -845,6 +874,7 @@ impl Commands {
             ("mod+shift+f", "workbench.action.findInFiles"),
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
+            ("mod+shift+x", "workbench.view.extensions"),
             ("mod+shift+m", problems::SHOW),
             ("mod+shift+u", output::SHOW),
             ("mod+0", "workbench.action.focusSideBar"),
@@ -1118,6 +1148,8 @@ mod tests {
             "openide.lsp.deny",
             "openide.extensions.allow",
             "openide.extensions.deny",
+            "openide.extensions.install",
+            "openide.extensions.enable",
         ] {
             let command = commands.all().iter().find(|c| c.id == id).unwrap();
             assert_eq!(command.title, "", "{id}");
@@ -1175,6 +1207,7 @@ mod tests {
             ("mod+shift+f", "workbench.action.findInFiles"),
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
+            ("mod+shift+x", "workbench.view.extensions"),
             ("mod+shift+m", "workbench.actions.view.problems"),
             ("mod+shift+u", "workbench.action.output.toggleOutput"),
             ("mod+alt+i", "workbench.action.chat.open"),
@@ -1504,6 +1537,7 @@ mod tests {
                 "workbench.view.explorer",
                 "workbench.action.findInFiles",
                 "workbench.view.scm",
+                "workbench.view.extensions",
                 "workbench.action.nextEditor",
                 "workbench.action.previousEditor",
             ]

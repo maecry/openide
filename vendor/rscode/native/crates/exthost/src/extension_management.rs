@@ -757,6 +757,15 @@ pub fn write_whole(file: &Path, text: &str) -> anyhow::Result<()> {
         new.write_all(text.as_bytes())?;
         new.sync_all()?;
         drop(new);
+        // Another program, such as a virus scanner, may hold the old one for a moment.
+        for _ in 0..10 {
+            match std::fs::rename(&temp, file) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                done => return done,
+            }
+        }
         std::fs::rename(&temp, file)
     });
     if written.is_err() {

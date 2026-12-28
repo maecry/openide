@@ -191,7 +191,7 @@ index b91cb07..44abd84 100644
      });
      let pid = written(dir, "pid").trim().parse::<i32>().expect("session is awaiting its RPC");
 diff --git a/native/crates/exthost/src/extension_management.rs b/native/crates/exthost/src/extension_management.rs
-index 9c10a1b..ae5dd4d 100644
+index 9c10a1b..9d6e660 100644
 --- a/native/crates/exthost/src/extension_management.rs
 +++ b/native/crates/exthost/src/extension_management.rs
 @@ -1,7 +1,9 @@
@@ -236,7 +236,7 @@ index 9c10a1b..ae5dd4d 100644
      }
  
      /// ExtensionsWatcher `deleteExtensions`: only a folder no profile lists any more is marked.
-@@ -725,22 +732,39 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
+@@ -725,22 +732,48 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
      Ok(())
  }
  
@@ -274,6 +274,15 @@ index 9c10a1b..ae5dd4d 100644
 +        new.write_all(text.as_bytes())?;
 +        new.sync_all()?;
 +        drop(new);
++        // Another program, such as a virus scanner, may hold the old one for a moment.
++        for _ in 0..10 {
++            match std::fs::rename(&temp, file) {
++                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
++                    std::thread::sleep(std::time::Duration::from_millis(50));
++                }
++                done => return done,
++            }
++        }
 +        std::fs::rename(&temp, file)
 +    });
 +    if written.is_err() {
