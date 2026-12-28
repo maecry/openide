@@ -161,9 +161,10 @@ fn acts_unseen(id: &str) -> bool {
         )
 }
 
-/// Whether a command lets an agent or the folder's language servers do something. Only a click may.
+/// Whether a command lets an agent, language servers or extensions do something. Only a click may.
 fn approves(id: &str) -> bool {
-    id.starts_with("openide.agent.allow") || id == "openide.lsp.allow"
+    id.starts_with("openide.agent.allow")
+        || matches!(id, "openide.lsp.allow" | "openide.extensions.allow")
 }
 
 pub struct Command {
@@ -670,6 +671,7 @@ impl Commands {
             s.moving = None;
             s.scm.discarding.clear();
             s.dismiss_servers();
+            s.dismiss_extensions();
         });
         add("openide.lsp.allow", "", |s| s.answer_servers(true));
         add("openide.lsp.deny", "", |s| s.answer_servers(false));
@@ -677,6 +679,22 @@ impl Commands {
             "openide.lsp.restart",
             "Restart Language Server",
             Ide::restart_server,
+        );
+        add("openide.extensions.allow", "", |s| {
+            s.answer_extensions(true)
+        });
+        add("openide.extensions.deny", "", |s| {
+            s.answer_extensions(false)
+        });
+        add(
+            "openide.extensions.changeFolder",
+            "Change Extension Permission for This Folder",
+            Ide::ask_about_extensions,
+        );
+        add(
+            "workbench.action.restartExtensionHost",
+            "Restart Extension Host",
+            Ide::restart_extensions,
         );
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
@@ -1094,6 +1112,8 @@ mod tests {
             "openide.agent.allowSession",
             "openide.lsp.allow",
             "openide.lsp.deny",
+            "openide.extensions.allow",
+            "openide.extensions.deny",
         ] {
             let command = commands.all().iter().find(|c| c.id == id).unwrap();
             assert_eq!(command.title, "", "{id}");

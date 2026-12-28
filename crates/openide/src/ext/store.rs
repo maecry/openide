@@ -155,6 +155,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ext::store_native::hold_logs;
     use crate::testing::link_dir;
 
     /// A stored entry. `size` is what the zip says of it.
@@ -385,6 +386,31 @@ mod tests {
         assert_eq!(fs::read(all[0].folder.join("main.js")).unwrap(), b"run");
         clean_up(&f.dir());
         assert!(!old.exists() && f.list().0.len() == 1);
+    }
+
+    #[test]
+    fn only_old_logs_that_nobody_writes_are_deleted() {
+        let f = Fixture::new();
+        // Nothing is made for an app without extensions.
+        clean_up(&f.dir());
+        assert_eq!(f.files(), [f.0.path().join("cfg")]);
+        let logs = f.0.path().join("cfg/extensions-data/logs");
+        let run = |i: usize| logs.join(format!("20261229T0047{i:02}"));
+        for i in 0..14 {
+            fs::create_dir_all(run(i).join("window1")).unwrap();
+        }
+        fs::create_dir(logs.join("mine")).unwrap();
+        // The first is in use twice, the second was.
+        let held = [(); 2].map(|()| hold_logs(&run(0)).unwrap());
+        hold_logs(&run(1)).unwrap();
+        clean_up(&f.dir());
+        let left = |i: &usize| run(*i).exists();
+        let kept: Vec<_> = (0..14).filter(left).collect();
+        assert_eq!(kept, [&[0][..], &(4..14).collect::<Vec<_>>()].concat());
+        assert!(logs.join("mine").exists());
+        drop(held);
+        clean_up(&f.dir());
+        assert!(!run(0).exists() && run(4).exists());
     }
 
     #[test]

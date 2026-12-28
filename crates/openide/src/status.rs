@@ -91,7 +91,8 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .children(s.server_status().map(|said| item("lsp", said, k)))
             .child(item("language", language(doc.language()), k));
     }
-    bar.children(right)
+    bar.children((s.extension_status()).map(|said| item("extensions", said, k)))
+        .children(right)
 }
 
 /// The wait for the second step of a chord. A press anywhere ends it.

@@ -460,6 +460,13 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
 - The host gets only the variables in `native::PASSED`. One more goes in there, if it can hold no secret.
 - The fake host is the example `fake_exthost`, which a test puts in the place of `bun.exe` (its script is described there). `testing::exthost()` is the real one, if it was made, and `testing::install_hello` installs `tests/hello`.
+- `ext/mod.rs` decides when the host runs. Only `Ide::check_extensions` starts one; call it after whatever may change that, but not in `save_cfg` before the file is written: it reads the settings file again
+  before each start, and what the file says of disabled extensions wins over a change that is not in it yet. In there only `check_extension_folder` is right, which can only stop the host.
+- `Ide::stop_host` for whatever stops it on purpose. What belongs to a host is dropped in `Ide::forget_host`. A new one waits in `State::Waiting` until the threads in `Ext::ending` are done: two would share the stored state.
+- Ask `Ide::extensions_allowed(folder)`, never the settings: an answer that could not be saved is in `Ext::unsaved`. While `Ext::asked` or `ask_due` is set nothing runs, also with an older yes.
+- The question comes from `tick_ext`, once no overlay is open. What takes its place calls `Ext::ask_again`.
+- Tests: `ide.attach_fake_host(extensions)` gives the other ends of a host that is `Starting`; send `FromHost::Ready`, then `pump_ext`. `Ext::start` and `Ext::find` are there to be replaced.
+- `.in-use` below `extensions-data/logs/<start>` is locked while a host writes there. The start of the app deletes the folders without a lock but the newest 10.
 - `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.
 
 ## Follow mode

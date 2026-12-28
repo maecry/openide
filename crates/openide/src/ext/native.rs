@@ -20,7 +20,8 @@ use exthost::main_thread_storage::MainThreadStorage;
 use exthost::rpc::{Arg, Reply};
 use exthost::scan::ScannedExtension;
 use exthost::session::{
-    ForwardedRequest, OBSERVED_REQ, Session, SessionPaths, init_data, workspace_data,
+    ForwardedRequest, OBSERVED_REQ, Session, SessionPaths, init_data, window_logs_path,
+    workspace_data,
 };
 use exthost::{ExtensionHost, HostOptions, Inbox, OnEnd, Program, Runtime, Waker};
 use openide_agent::tools;
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 use super::host::{Ends, FromHost, Host, Launch, ToHost};
 use super::runtime::VSCODE;
 use super::services::{By, by};
+use super::store_native::hold_logs;
 use crate::app::Wake;
 use crate::lsp::transport::filter_stderr;
 
@@ -139,6 +141,8 @@ impl Ui {
 }
 
 fn work(launch: Launch, ui: &Ui, sent: Receiver<ToHost>, inbox: Inbox) {
+    let logs = window_logs_path(&launch.data);
+    let _logs = logs.parent().and_then(hold_logs);
     let (process, gone) = channel();
     let (stderr, lines) = channel();
     let session = || run(launch, ui, sent, inbox, process, stderr, &lines);

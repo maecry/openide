@@ -10,7 +10,7 @@ pub mod transport;
 pub mod typing;
 pub mod uri;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -486,7 +486,7 @@ impl Ide {
     }
 
     /// What the notice says already may be about a file that was not saved.
-    fn add_notice(&mut self, said: String) {
+    pub fn add_notice(&mut self, said: String) {
         let all = [self.notice.take(), Some(said)].into_iter().flatten();
         self.notice = Some(all.collect::<Vec<_>>().join("\n"));
     }
@@ -513,7 +513,9 @@ impl Ide {
             return;
         };
         if self.folder.as_ref() == Some(&folder) {
-            self.remember_answer(folder, allow);
+            if !self.remember_answer(&folder, allow, |c| &mut c.language_server_folders) {
+                self.lsp.unsaved.insert(folder, allow);
+            }
             self.want_server(&file);
         }
     }
@@ -525,10 +527,15 @@ impl Ide {
         }
     }
 
-    fn remember_answer(&mut self, folder: PathBuf, allow: bool) {
+    /// Whether something may run in this folder, to the disk first. False if it could not be saved.
+    pub fn remember_answer(
+        &mut self,
+        folder: &Path,
+        allow: bool,
+        field: fn(&mut Config) -> &mut BTreeMap<String, bool>,
+    ) -> bool {
         let Some(key) = folder.to_str().map(str::to_owned) else {
-            self.lsp.unsaved.insert(folder, allow);
-            return;
+            return false;
         };
         let saved = match &self.cfg_error {
             Some(why) => Err(why.clone()),
@@ -536,18 +543,19 @@ impl Ide {
             None => Config::load(&self.cfg_path)
                 .and_then(|was| {
                     let mut cfg = was.clone();
-                    cfg.language_server_folders.insert(key.clone(), allow);
+                    field(&mut cfg).insert(key.clone(), allow);
                     cfg.save_changes(&was, &self.cfg_path)
                 })
                 .map_err(|e| format!("Could not save the settings: {e}")),
         };
         match saved {
             Ok(()) => {
-                self.cfg.language_server_folders.insert(key, allow);
+                field(&mut self.cfg).insert(key, allow);
+                true
             }
             Err(why) => {
                 self.notice = Some(why);
-                self.lsp.unsaved.insert(folder, allow);
+                false
             }
         }
     }

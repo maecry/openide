@@ -8,7 +8,6 @@ use crate::app::Wake;
 
 const NONE: &str = "This build of OpenIDE has no extension support.";
 
-#[cfg_attr(not(test), expect(dead_code, reason = "as `host`"))]
 pub fn start(_launch: Launch, wake: Wake) -> Host {
     Host::new(
         || (),

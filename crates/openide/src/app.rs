@@ -30,6 +30,7 @@ use crate::bulk::{Bulk, count, damage, list};
 use crate::chord::Chording;
 use crate::commands::{Commands, Place, Press};
 use crate::doc::{Doc, MAX_LEN, Opened};
+use crate::ext::Ext;
 use crate::file_ops::CopyJob;
 use crate::find::{self, Find};
 use crate::follow::{self, Follow, Following};
@@ -149,6 +150,7 @@ pub struct Ide {
     pub search: Search,
     pub scm: Scm,
     pub lsp: Lsp,
+    pub ext: Ext,
     pub bulk: Bulk,
     /// Files and folders being pasted.
     pub copying: Option<CopyJob>,
@@ -331,6 +333,7 @@ impl Ide {
             search: Search::default(),
             scm: Scm::default(),
             lsp: Lsp::new(),
+            ext: Ext::new(),
             bulk: Bulk::default(),
             copying: None,
             moving: None,
@@ -373,6 +376,7 @@ impl Ide {
     /// The last folder gets its last tabs back.
     pub fn open_start(&mut self, arg: Option<&Path>) {
         self.load_keys();
+        self.list_extensions();
         match arg {
             Some(path) if path.is_dir() => self.open_start_folder(path.to_owned()),
             Some(path) => match canonical_file(path) {
@@ -534,6 +538,7 @@ impl Ide {
         self.watch = Watch::new(&root, self.wake_handle())
             .map_err(|e| self.notice = Some(format!("Changes on disk will not show: {e}")))
             .ok();
+        self.check_extensions();
     }
 
     /// Open documents and terminals stay, as in `open_folder`.
@@ -544,12 +549,14 @@ impl Ide {
         self.notice = self.change_folder(None, explorer::Files::new());
         self.watch = None;
         self.save_cfg();
+        self.check_extensions();
     }
 
     /// Drops all that belongs to the folder before. What a copy that was cut short has to say.
     fn change_folder(&mut self, root: Option<PathBuf>, files: explorer::Files) -> Option<String> {
         let stopped = self.stop_copy();
         self.leave_servers();
+        self.leave_extensions();
         self.files = files;
         self.folder.clone_from(&root);
         self.agent.new_chat();
@@ -584,6 +591,7 @@ impl Ide {
                 self.cfg.language_server_folders = disk.language_server_folders;
                 self.cfg.extension_folders = disk.extension_folders;
                 self.check_servers();
+                self.check_extension_folder();
                 self.cfg.save_changes(&self.cfg_was, &self.cfg_path)
             }
             Err(e) => {
@@ -604,6 +612,7 @@ impl Ide {
         self.cfg.language_server_folders.clear();
         self.cfg.extension_folders.clear();
         self.check_servers();
+        self.check_extension_folder();
     }
 
     /// Takes in the settings file, which was saved as a text. While it cannot be read, the settings
@@ -631,6 +640,7 @@ impl Ide {
             }
         }
         self.notice = Some(said).filter(|said| !said.is_empty());
+        self.check_extensions();
     }
 
     pub fn keys_path(&self) -> PathBuf {
@@ -1150,8 +1160,12 @@ impl Ide {
         let limit = self.lsp.clients.iter().filter_map(Client::next_limit).min();
         let sync = self.sync_docs(now, false);
         let (card, hover) = self.hover_due(now);
-        let next = [save, bars, chord, limit, sync, hover];
-        (hit | over | card, next.into_iter().flatten().min())
+        let (changed, ext) = self.tick_ext(now);
+        let next = [save, bars, chord, limit, sync, hover, ext];
+        (
+            hit | over | card | changed,
+            next.into_iter().flatten().min(),
+        )
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -1285,6 +1299,7 @@ impl Ide {
         self.target = None;
         self.saving_all = None;
         self.lsp.asked = None;
+        self.ext.ask_again();
         self.overlay = Overlay::Confirm(Confirm {
             message: format!("Save the changes to {} before closing?", dirty.join(", ")),
             buttons: vec![
@@ -1397,6 +1412,7 @@ impl Ide {
         // They end while the rest does.
         let start = Instant::now();
         self.stop_servers(|_| true);
+        self.end_extensions();
         self.search.stop();
         self.bulk.stop();
         self.scm.stop();
@@ -1410,7 +1426,9 @@ impl Ide {
             .collect();
         wait_for(&ending, Instant::now() + Duration::from_secs(2));
         // One that ignores `shutdown` and `exit` takes four. What is left then ends with us.
-        wait_for(&self.lsp.ending, start + Duration::from_secs(5));
+        let until = start + Duration::from_secs(5);
+        wait_for(&self.lsp.ending, until);
+        wait_for(&self.ext.ending, until);
     }
 
     /// The answer of a file dialog, if there is one. `notice` says if none could show.
@@ -1680,6 +1698,7 @@ pub fn poll(ide: &mut Ide) -> bool {
         | ide.pump_terminals()
         | ide.pump_search()
         | ide.pump_lsp()
+        | ide.pump_ext()
 }
 
 /// Runs in the window's `poll`: does what is due, and has the window polled again for the rest.

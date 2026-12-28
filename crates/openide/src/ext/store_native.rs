@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use exthost::zip::{Archive, Entry, MAX_ENTRIES};
 use openide_agent::workspace::valid_name;
 use serde_json::{Map, Value, json};
 
+use super::DATA;
 use super::runtime::VSCODE;
 use super::store::{Contributed, Done, Installed, Job, Package};
 use crate::agent_panel::visible;
@@ -40,6 +41,10 @@ const MAX_TEXT: usize = 500;
 
 /// The crate ends the name of a folder like this before it deletes it.
 const DELETED: &str = ".vsctmp";
+/// Logs of so many runs of the app stay.
+const KEPT_LOGS: usize = 10;
+/// In the folder with the logs of one run. Locked while a host writes there.
+const IN_USE: &str = ".in-use";
 const DAMAGED: &str = "The package is damaged.";
 
 /// `dir` is the folder `extensions`.
@@ -60,6 +65,47 @@ pub fn run(dir: &Path, job: Job) -> Done {
 /// still run what goes here.
 pub fn clean_up(dir: &Path) {
     guarded(|| clear(dir)).ok();
+    clear_logs(&dir.with_file_name(DATA).join("logs"));
+}
+
+/// Deletes the logs of earlier runs but the newest, and none that a host still writes.
+fn clear_logs(logs: &Path) {
+    let children = fs::read_dir(logs).into_iter().flatten().flatten();
+    // Named by the crate: 20261229T004700. Not through a link.
+    let is_run = |name: &str| {
+        let mut time = name.bytes().enumerate();
+        name.len() == 15
+            && time.all(|(i, b)| {
+                if i == 8 {
+                    b == b'T'
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+    };
+    let runs = children.filter(|c| c.file_type().is_ok_and(|t| t.is_dir()));
+    let runs = runs.filter(|c| c.file_name().to_str().is_some_and(is_run));
+    let mut runs: Vec<PathBuf> = runs.map(|c| c.path()).collect();
+    runs.sort();
+    runs.truncate(runs.len().saturating_sub(KEPT_LOGS));
+    for run in runs {
+        // One that cannot be opened may be in use.
+        let free = match File::open(run.join(IN_USE)) {
+            Ok(file) => file.try_lock().is_ok(),
+            Err(e) => e.kind() == ErrorKind::NotFound,
+        };
+        if free {
+            fs::remove_dir_all(run).ok(); // the next start tries again
+        }
+    }
+}
+
+/// Keeps `clear_logs` of another window from this folder while the file is open. Two windows of one second share it.
+pub fn hold_logs(run: &Path) -> Option<File> {
+    fs::create_dir_all(run).ok()?;
+    let file = File::create(run.join(IN_USE)).ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
 }
 
 /// Not the crate's own: that one deletes what a mark names although it is listed, if only in other

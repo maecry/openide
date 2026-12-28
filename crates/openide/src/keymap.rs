@@ -325,6 +325,8 @@ mod tests {
             "openide.agent.allowSession",
             "openide.lsp.allow",
             "openide.lsp.deny",
+            "openide.extensions.allow",
+            "openide.extensions.deny",
         ] {
             assert!(ids.contains(&id));
         }

@@ -364,6 +364,7 @@ mod tests {
                 assert_eq!(commands.bindable(id), Some(id), "{id}");
                 assert!(!id.starts_with("openide.agent.allow"), "{id}");
                 assert!(!id.starts_with("openide.lsp."), "{id}");
+                assert!(!id.starts_with("openide.extensions."), "{id}");
                 assert!(!id.to_lowercase().contains("confirm"), "{id}");
                 // Not one of the file tree or a terminal only: a menu is for all of the window.
                 let places = [Place::Elsewhere, Place::Editor];
