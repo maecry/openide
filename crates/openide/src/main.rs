@@ -47,6 +47,10 @@ use std::path::Path;
 use openide_agent::config::config_path;
 use rune::{App, AppSpec};
 
+// Nothing calls it yet, which cargo warns about.
+#[cfg(feature = "extensions")]
+use exthost as _;
+
 fn init() -> app::Ide {
     let mut ide = app::Ide::new(config_path());
     ide.open_start(rune::extra_args().first().map(Path::new));

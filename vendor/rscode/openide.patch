@@ -1,0 +1,767 @@
+diff --git a/native/Cargo.toml b/native/Cargo.toml
+index 2110ddd..8a9e95b 100644
+--- a/native/Cargo.toml
++++ b/native/Cargo.toml
+@@ -1,8 +1,7 @@
++# Changed by OpenIDE, see vendor/rscode/README.md.
+ [workspace]
+ resolver = "3"
+ members = ["crates/*"]
+-# vendor/gpui-fast is its own small workspace the vendored GPUI crates inherit from.
+-exclude = ["vendor"]
+ 
+ [workspace.package]
+ edition = "2024"
+@@ -30,39 +29,3 @@ unimplemented = "deny"
+ anyhow = "1"
+ serde = { version = "1", features = ["derive", "rc"] }
+ serde_json = { version = "1", features = ["preserve_order"] }
+-# Tree-sitter with its wasm grammar loader on wasmtime; wasmtime stays at the 48.x tree-sitter's C API pins, so Cargo builds one copy.
+-tree-sitter = { version = "0.27.3", features = ["wasm"] }
+-wasmtime = { version = "48.0.12", default-features = false }
+-wasmtime-wasi = { version = "48.0.12", default-features = false }
+-# GPUI from gpui-fast, a Zed GPUI fork with Retained Mode (port/notes.md "GPUI on gpui-fast"); each crate used is Apache-2.0 (port/tools/ci/check-licenses).
+-gpui = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e" }
+-gpui_platform = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e" }
+-gpui_sum_tree = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e" }
+-# Benchmarks: Criterion with gpui-fast's metrics (.agents/skills/gpui-bench), never with a test-support feature.
+-bench_metrics = { git = "https://github.com/longbridge/gpui-fast", rev = "c606fa619ddeed9fb6b2635a9a3ecba31b70f99e", package = "gpui_bench_metrics" }
+-criterion = "0.8.2"
+-
+-# The GPUI crates the port changes, copied from that commit (vendor/README.md); every gpui-fast crate uses them.
+-[patch."https://github.com/longbridge/gpui-fast"]
+-gpui = { path = "vendor/gpui-fast/crates/gpui" }
+-gpui_platform_apple = { path = "vendor/gpui-fast/crates/gpui_platform_apple" }
+-gpui_platform_linux = { path = "vendor/gpui-fast/crates/gpui_platform_linux" }
+-gpui_platform_macos = { path = "vendor/gpui-fast/crates/gpui_platform_macos" }
+-gpui_platform_windows = { path = "vendor/gpui-fast/crates/gpui_platform_windows" }
+-
+-# onig 6.5.3 with a search or match error read as no match, where the crate panics (vendor/README.md).
+-# khronos-egl 6.0.0 with a failed call that sets no EGL error read as an error, where the crate panics (vendor/README.md).
+-[patch.crates-io]
+-khronos-egl = { path = "vendor/khronos-egl" }
+-notify = { path = "vendor/notify" }
+-onig = { path = "vendor/onig" }
+-
+-# Dependencies (GPUI included) at opt-level 1, the port's crates at 0: settings_editor tests 21.5 s -> 4.3 s (port/notes.md "Build speed").
+-[profile.dev.package."*"]
+-opt-level = 1
+-
+-# Fat LTO in one codegen unit: the macOS arm64 binary 90.0 -> 70.3 MB (stripped 68.8 -> 59.5), a rebuild of app 4.3 -> 11.0 min (port/notes.md "Build speed").
+-[profile.release]
+-debug = "limited"
+-lto = "fat"
+-codegen-units = 1
+diff --git a/native/crates/config/src/registry.rs b/native/crates/config/src/registry.rs
+index fbafaf2..5a756e8 100644
+--- a/native/crates/config/src/registry.rs
++++ b/native/crates/config/src/registry.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! platform/configuration/common/configurationRegistry.ts and the `configuration` and `configurationDefaults`
+ //! extension points of workbench/api/common/configurationExtensionPoint.ts: every registered setting with its
+ //! schema, scope and default, and the defaults model built from them.
+@@ -207,7 +208,7 @@ impl Registry {
+             "enum": ["latest", "pre-release"],
+             "default": channel,
+             "scope": 1,
+-            "description": "Configure which releases you receive updates from. The updates are fetched from the GitHub releases of RSCode.",
++            "description": "Configure which releases you receive updates from. The updates are fetched from the GitHub releases of OpenIDE.",
+             "enumDescriptions": ["Receive only releases that are not marked as pre-release.", "Receive pre-releases too, and any newer release."],
+             "tags": ["usesOnlineServices"],
+             "section": { "id": "update", "title": "Update", "order": 15 },
+diff --git a/native/crates/config/src/service.rs b/native/crates/config/src/service.rs
+index 6d14879..54a6e3e 100644
+--- a/native/crates/config/src/service.rs
++++ b/native/crates/config/src/service.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! The configuration service of one window (workbench/services/configuration/browser/configurationService.ts
+ //! and configuration.ts): it loads the user and folder settings files, reloads them when they change on disk,
+ //! and writes values into them as common/configurationEditing.ts does.
+@@ -59,13 +60,12 @@ enum Editable {
+     WorkspaceFolder,
+ }
+ 
+-/// Port decision, not upstream: a folder's configuration is read from each, the later winning per key. `.vsrustium`
+-/// is the folder of the port's name before RSCode.
+-pub const FOLDER_CONFIG_DIRS: [&str; 3] = [".vscode", ".vsrustium", ".rscode"];
++/// Where a folder's configuration is read from, as upstream.
++pub const FOLDER_CONFIG_DIRS: [&str; 1] = [".vscode"];
+ 
+-/// Where UI writes a folder's configuration: `.rscode` when that folder exists, else `.vsrustium`, else `.vscode`.
++/// Where UI writes a folder's configuration.
+ pub fn folder_config_dir(folder: &Path) -> PathBuf {
+-    [".rscode", ".vsrustium"].map(|dir| folder.join(dir)).into_iter().find(|dir| dir.is_dir()).unwrap_or_else(|| folder.join(".vscode"))
++    folder.join(".vscode")
+ }
+ 
+ /// `TASKS_DEFAULT`: what configurationEditing.ts writes into a new tasks.json before editing it.
+@@ -1074,39 +1074,15 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn rscode_wins_over_vscode_and_takes_writes_when_present() {
+-        let mut fixture = Fixture::new("rscode", true);
+-        let (test, two) = (Some("configurationEditing.service.testSetting"), Some("configurationEditing.service.testSettingTwo"));
+-        write_file(&fixture.folder("settings.json"), r#"{ "configurationEditing.service.testSetting": "vscode", "configurationEditing.service.testSettingTwo": "vscode" }"#);
+-        fixture.settings.reload_changed_files().unwrap();
+-        fixture.write("configurationEditing.service.testSetting", Some(json!("written")), Target::Workspace).unwrap();
+-        assert_eq!(parsed(&fixture.folder("settings.json"))["configurationEditing.service.testSetting"], "written", "without .rscode writes go to .vscode");
+-
+-        let rscode = fixture.root.join("folder/.rscode/settings.json");
+-        write_file(&rscode, r#"{ "configurationEditing.service.testSetting": "rscode" }"#);
+-        fixture.settings.reload_changed_files().expect("the .rscode file is watched");
+-        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(json!("rscode")));
+-        assert_eq!(fixture.settings.get_value(two, &Overrides::default()), Some(json!("vscode")));
+-
+-        fixture.write("configurationEditing.service.testSettingTwo", Some(json!("written")), Target::Workspace).unwrap();
+-        assert_eq!(parsed(&rscode)["configurationEditing.service.testSettingTwo"], "written");
+-        assert_eq!(fixture.settings.get_value(two, &Overrides::default()), Some(json!("written")));
+-    }
+-
+-    #[test]
+-    fn a_vsrustium_folder_is_read_and_written_until_an_rscode_folder_exists() {
+-        let mut fixture = Fixture::new("vsrustium", true);
++    fn only_a_vscode_folder_holds_a_folders_settings() {
++        let mut fixture = Fixture::new("only-vscode", true);
+         let test = Some("configurationEditing.service.testSetting");
+-        let legacy = fixture.root.join("folder/.vsrustium/settings.json");
+-        write_file(&legacy, r#"{ "configurationEditing.service.testSetting": "vsrustium" }"#);
+-        fixture.settings.reload_changed_files().expect("the .vsrustium file is watched");
+-        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(json!("vsrustium")));
+-        fixture.write("configurationEditing.service.testSettingTwo", Some(json!("written")), Target::Workspace).unwrap();
+-        assert_eq!(parsed(&legacy)["configurationEditing.service.testSettingTwo"], "written");
+-
+-        write_file(&fixture.root.join("folder/.rscode/settings.json"), r#"{ "configurationEditing.service.testSetting": "rscode" }"#);
+-        fixture.settings.reload_changed_files().unwrap();
+-        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(json!("rscode")));
++        let other = r#"{ "configurationEditing.service.testSetting": "rscode" }"#;
++        write_file(&fixture.root.join("folder/.rscode/settings.json"), other);
++        fixture.settings.reload_changed_files();
++        assert_ne!(fixture.settings.get_value(test, &Overrides::default()), Some(json!("rscode")));
++        fixture.write("configurationEditing.service.testSetting", Some(json!("written")), Target::Workspace).unwrap();
++        assert_eq!(parsed(&fixture.folder("settings.json"))["configurationEditing.service.testSetting"], "written");
+     }
+ 
+     #[test]
+diff --git a/native/crates/exthost/src/extension_management/tests.rs b/native/crates/exthost/src/extension_management/tests.rs
+index a1c59b1..e7a40c3 100644
+--- a/native/crates/exthost/src/extension_management/tests.rs
++++ b/native/crates/exthost/src/extension_management/tests.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ use super::*;
+ use crate::zip::write_stored;
+ 
+@@ -82,7 +83,7 @@ fn keeps_double_spaces_in_manifest_strings() {
+ fn refuses_an_incompatible_engine() {
+     let fixture = Fixture::new("engine");
+     let Err(error) = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.200.0")) else { panic!("installed") };
+-    assert_eq!(error.to_string(), "Unable to install extension 'port.sample' as it is not compatible with RSCode '1.147.0'.");
++    assert_eq!(error.to_string(), "Unable to install extension 'port.sample' as it is not compatible with OpenIDE '1.147.0'.");
+     assert!(!fixture.extensions.folder.join("port.sample-1.0.0").exists());
+ }
+ 
+diff --git a/native/crates/exthost/src/extension_validator/tests.rs b/native/crates/exthost/src/extension_validator/tests.rs
+index ee72d3d..0be9468 100644
+--- a/native/crates/exthost/src/extension_validator/tests.rs
++++ b/native/crates/exthost/src/extension_validator/tests.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! The cases of extensionValidator.test.ts.
+ 
+ use super::*;
+@@ -322,5 +323,5 @@ fn rejects_an_unspecific_engine() {
+     assert_eq!(error, "Version specified in `engines.vscode` (x.x.x) is not specific enough. For vscode versions before 1.0.0, please define at a minimum the major and minor desired version. E.g. ^0.10.0, 0.10.x, 0.11.0, etc.");
+     let manifest = serde_json::json!({ "name": "a", "publisher": "p", "version": "1.0.0", "engines": { "vscode": "^1.200.0" }, "main": "./out" });
+     let error = validate_extension_manifest("1.147.0", None, &manifest, false).unwrap_err();
+-    assert_eq!(error, "Extension is not compatible with RSCode 1.147.0. Extension requires: ^1.200.0.");
++    assert_eq!(error, "Extension is not compatible with OpenIDE 1.147.0. Extension requires: ^1.200.0.");
+ }
+diff --git a/native/crates/exthost/src/lib.rs b/native/crates/exthost/src/lib.rs
+index 225ce3e..a84f13e 100644
+--- a/native/crates/exthost/src/lib.rs
++++ b/native/crates/exthost/src/lib.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! Parent side of the extension host connection: starts the host process on Bun or Node,
+ //! speaks `PersistentProtocol` over a Unix socket (a named pipe on Windows), and runs the Ready / init data / Initialized handshake.
+ 
+@@ -144,7 +145,7 @@ fn bundled_runtime_paths(exe: &Path, file: &str) -> Vec<PathBuf> {
+     let dir = exe.parent();
+     let mut paths = Vec::new();
+     if cfg!(target_os = "macos")
+-        && exe.ends_with("Contents/MacOS/rscode")
++        && exe.ends_with("Contents/MacOS/openide")
+         && let Some(contents) = dir.and_then(Path::parent)
+     {
+         paths.push(contents.join("Resources").join(file));
+@@ -265,7 +266,7 @@ fn pick_runtime(runtime: Runtime, bun: &Path, node: &Path) -> anyhow::Result<Run
+         }
+         BunCheck::CannotRun(message) => {
+             let (major, minor, _) = MIN_NODE_VERSION;
+-            Err(anyhow::anyhow!("{message}. If this CPU cannot run Bun (it needs x86-64-v2), put Node {major}.{minor} or newer on PATH, which RSCode then uses, or start RSCode with --node"))
++            Err(anyhow::anyhow!("{message}. If this CPU cannot run Bun (it needs x86-64-v2), put Node {major}.{minor} or newer on PATH, which OpenIDE then uses"))
+         }
+     }
+ }
+@@ -1026,7 +1027,7 @@ mod tests {
+     }
+ 
+     /// rscode#1086: a Bun killed by SIGILL on a CPU older than its build falls back to a Node that runs, and names
+-    /// `--node` and Node's version when none does. A Bun that runs but is too old is still refused.
++    /// Node's version when none does. A Bun that runs but is too old is still refused.
+     #[cfg(unix)]
+     #[test]
+     fn a_bun_that_cannot_run_falls_back_to_node() {
+@@ -1053,9 +1054,9 @@ mod tests {
+         std::fs::remove_dir_all(&dir).unwrap();
+         assert_eq!(picked.unwrap(), Runtime::Node);
+         assert!(rejected.is_err(), "{rejected:?}");
+-        assert!(no_node.contains("--node") && no_node.contains("Node 22.12"), "{no_node}");
+-        assert!(no_bun.contains("--node"), "{no_bun}");
+-        assert!(too_old.contains("found 1.3.0") && !too_old.contains("--node"), "{too_old}");
++        assert!(no_node.contains("Node 22.12"), "{no_node}");
++        assert!(no_bun.contains("Node 22.12"), "{no_bun}");
++        assert!(too_old.contains("found 1.3.0") && !too_old.contains("Node 22.12"), "{too_old}");
+         assert_eq!(pick_runtime(Runtime::Node, &missing, &missing).unwrap(), Runtime::Node);
+     }
+ 
+@@ -1072,15 +1073,15 @@ mod tests {
+     /// still keeps bun beside rscode must keep working.
+     #[test]
+     fn a_bundled_runtime_is_found_in_resources_before_macos() {
+-        let exe = Path::new("/Applications/RSCode.app/Contents/MacOS/rscode");
++        let exe = Path::new("/Applications/OpenIDE.app/Contents/MacOS/openide");
+         let paths = bundled_runtime_paths(exe, "bun");
+         if cfg!(target_os = "macos") {
+             assert_eq!(paths, vec![
+-                PathBuf::from("/Applications/RSCode.app/Contents/Resources/bun"),
+-                PathBuf::from("/Applications/RSCode.app/Contents/MacOS/bun"),
++                PathBuf::from("/Applications/OpenIDE.app/Contents/Resources/bun"),
++                PathBuf::from("/Applications/OpenIDE.app/Contents/MacOS/bun"),
+             ]);
+         } else {
+-            assert_eq!(paths, vec![PathBuf::from("/Applications/RSCode.app/Contents/MacOS/bun")]);
++            assert_eq!(paths, vec![PathBuf::from("/Applications/OpenIDE.app/Contents/MacOS/bun")]);
+         }
+     }
+ 
+diff --git a/native/crates/exthost/src/request/windows.rs b/native/crates/exthost/src/request/windows.rs
+index 612bfa9..0069cfe 100644
+--- a/native/crates/exthost/src/request/windows.rs
++++ b/native/crates/exthost/src/request/windows.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! request.rs on Windows: `send` is linux.rs's curl (the curl.exe Windows 10 1803 and later ship in System32) with
+ //! the proxy Chromium's ProxyConfigServiceWin would pick: the session proxy, else the IE settings of WinHTTP.
+ 
+@@ -48,7 +49,7 @@ pub(super) fn resolve_proxy_with(url: &str, proxy: Option<&SessionProxy>) -> Opt
+ /// WPAD and the PAC script through `WinHttpGetProxyForUrl`, on one session so WinHTTP keeps the script cached.
+ fn automatic_proxy(url: &str, auto_detect: bool, pac_url: Option<&str>) -> Option<String> {
+     static SESSION: OnceLock<usize> = OnceLock::new();
+-    let agent = wide("RSCode");
++    let agent = wide("OpenIDE");
+     // SAFETY: a session without a proxy of its own; the handle lives for the process.
+     let session = *SESSION.get_or_init(|| unsafe { WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0) } as usize);
+     if session == 0 {
+diff --git a/native/crates/exthost/src/session.rs b/native/crates/exthost/src/session.rs
+index a06e183..b527c50 100644
+--- a/native/crates/exthost/src/session.rs
++++ b/native/crates/exthost/src/session.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! Main-thread side of one extension host session: init data, the startup calls the
+ //! workbench's MainThread* actors make, and a dispatcher for requests from the host.
+ 
+@@ -885,7 +886,7 @@ impl Session {
+ }
+ 
+ /// product.json `urlProtocol`.
+-pub const URL_PROTOCOL: &str = "rscode";
++pub const URL_PROTOCOL: &str = "openide";
+ 
+ /// urlService.ts `NativeURLService.create`: the uri with the product's scheme.
+ pub fn app_uri(uri: &Value) -> Value {
+@@ -985,7 +986,7 @@ mod tests {
+     #[test]
+     fn app_uris_take_the_product_scheme() {
+         let uri = json!({ "scheme": "vscode", "authority": "pub.ext", "path": "callback", "query": "a=1" });
+-        assert_eq!(app_uri(&uri), json!({ "$mid": 1, "scheme": "rscode", "authority": "pub.ext", "path": "/callback", "query": "a=1", "fragment": "" }));
++        assert_eq!(app_uri(&uri), json!({ "$mid": 1, "scheme": "openide", "authority": "pub.ext", "path": "/callback", "query": "a=1", "fragment": "" }));
+     }
+ 
+     /// 1.150.0 mainThreadWorkspace.ts: `$initializeWorkspace(data, mode, trusted)`, the mode always `WorkbenchMode.Editor`.
+@@ -1029,7 +1030,7 @@ mod tests {
+         let workspace = Workspace::from_file(file.clone());
+         let paths = SessionPaths { app_root: Path::new("/app"), user_data: Path::new("/user"), workspace: Some(&workspace) };
+         let init = init_data(&paths, &[], "1.147.0");
+-        assert_eq!(init.fields["environment"]["appName"], "RSCode");
++        assert_eq!(init.fields["environment"]["appName"], "OpenIDE");
+         let name = format!("session-test-{} (Workspace)", std::process::id());
+         assert_eq!(init.fields["workspace"]["name"], name);
+         assert_eq!(init.fields["workspace"]["configuration"], file_uri(&file));
+diff --git a/native/crates/exthost/src/stores/static_registry.rs b/native/crates/exthost/src/stores/static_registry.rs
+index 28370f2..57ceafe 100644
+--- a/native/crates/exthost/src/stores/static_registry.rs
++++ b/native/crates/exthost/src/stores/static_registry.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! RSCode's signed, static counterpart to extensionGalleryService.ts query and download.
+ //! Only the signed payload supplies package URLs. Store settings supply the trust anchor.
+ use std::collections::{HashSet, VecDeque};
+@@ -268,7 +269,7 @@ fn state_dir() -> Result<PathBuf> {
+     #[cfg(test)]
+     return Ok(std::env::temp_dir().join(format!("registry-tests-{}", std::process::id())));
+     #[cfg(not(test))]
+-    Ok(std::env::home_dir().context("No home for registry state")?.join(".rscode/registries"))
++    Ok(std::env::home_dir().context("No home for registry state")?.join(".openide/registries"))
+ }
+ 
+ fn get(url: &str, previous: Option<&Arc<Snapshot>>, limit: u64) -> Result<ureq::http::Response<ureq::Body>> {
+diff --git a/port/product.json b/port/product.json
+index 3e52024..f771775 100644
+--- a/port/product.json
++++ b/port/product.json
+@@ -1,427 +1,17 @@
+ {
+-	"nameShort": "RSCode",
+-	"nameLong": "RSCode",
+-	"applicationName": "rscode",
+-	"dataFolderName": ".rscode",
+-	"darwinBundleIdentifier": "com.rokartur.rscode",
+-	"linuxDesktopName": "com.rokartur.rscode",
+-	"linuxIconName": "rscode",
+-	"urlProtocol": "rscode",
+-	"updateUrl": "https://github.com/rokartur/rscode/releases",
+-	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
+-	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
+-	"release": 6,
+-	"extensionEnabledApiProposals": {
+-		"mrleemurray.theme-2026": [
+-			"css"
+-		],
+-		"ms-azuretools.vscode-containers": [
+-			"authenticationChallenges"
+-		],
+-		"ms-azuretools.vscode-azureresourcegroups": [
+-			"authenticationChallenges"
+-		],
+-		"ms-azuretools.vscode-azure-github-copilot": [
+-			"authenticationChallenges"
+-		],
+-		"ms-azuretools.vscode-dev-azurecloudshell": [
+-			"contribEditSessions",
+-			"authenticationChallenges"
+-		],
+-		"ms-toolsai.vscode-ai": [
+-			"authenticationChallenges"
+-		],
+-		"TeamsDevApp.vscode-ai-foundry": [
+-			"authenticationChallenges"
+-		],
+-		"ms-vscode.vscode-selfhost-test-provider": [
+-			"testObserver",
+-			"testRelatedCode"
+-		],
+-		"VisualStudioExptTeam.vscodeintellicode-completions": [
+-			"inlineCompletionsAdditions"
+-		],
+-		"ms-vsliveshare.vsliveshare": [
+-			"contribMenuBarHome",
+-			"contribShareMenu",
+-			"contribStatusBarItems",
+-			"diffCommand",
+-			"documentFiltersExclusive",
+-			"fileSearchProvider",
+-			"findTextInFiles",
+-			"notebookLiveShare",
+-			"terminalDimensions",
+-			"terminalDataWriteEvent",
+-			"textSearchProvider"
+-		],
+-		"ms-vscode.js-debug": [
+-			"portsAttributes",
+-			"findTextInFiles",
+-			"workspaceTrust",
+-			"tunnels",
+-			"browser"
+-		],
+-		"ms-toolsai.vscode-ai-remote": [
+-			"resolvers",
+-			"authenticationChallenges"
+-		],
+-		"ms-windows-ai-studio.vscode-foundry-training": [
+-			"resolvers"
+-		],
+-		"ms-python.python": [
+-			"codeActionAI",
+-			"contribEditorContentMenu",
+-			"quickPickSortByLabel",
+-			"portsAttributes",
+-			"testObserver",
+-			"quickPickItemTooltip",
+-			"terminalDataWriteEvent",
+-			"terminalExecuteCommandEvent",
+-			"notebookReplDocument",
+-			"notebookVariableProvider",
+-			"terminalShellEnv"
+-		],
+-		"ms-python.vscode-python-envs": [
+-			"terminalShellEnv",
+-			"terminalDataWriteEvent",
+-			"taskExecutionTerminal"
+-		],
+-		"ms-dotnettools.dotnet-interactive-vscode": [
+-			"notebookMessaging"
+-		],
+-		"GitHub.codespaces": [
+-			"contribEditSessions",
+-			"contribMenuBarHome",
+-			"contribRemoteHelp",
+-			"contribViewsRemote",
+-			"resolvers",
+-			"tunnels",
+-			"terminalDataWriteEvent",
+-			"treeViewReveal",
+-			"notebookKernelSource"
+-		],
+-		"ms-vscode.azure-repos": [
+-			"extensionRuntime",
+-			"fileSearchProvider",
+-			"textSearchProvider"
+-		],
+-		"ms-vscode.remote-repositories": [
+-			"canonicalUriProvider",
+-			"contribEditSessions",
+-			"contribRemoteHelp",
+-			"contribMenuBarHome",
+-			"contribViewsRemote",
+-			"contribViewsWelcome",
+-			"contribShareMenu",
+-			"documentFiltersExclusive",
+-			"editSessionIdentityProvider",
+-			"extensionRuntime",
+-			"fileSearchProvider",
+-			"quickPickSortByLabel",
+-			"workspaceTrust",
+-			"shareProvider",
+-			"scmActionButton",
+-			"scmSelectedProvider",
+-			"scmValidation",
+-			"textSearchProvider"
+-		],
+-		"ms-vscode-remote.remote-wsl": [
+-			"resolvers",
+-			"contribRemoteHelp",
+-			"contribViewsRemote",
+-			"telemetry"
+-		],
+-		"ms-vscode-remote.remote-ssh": [
+-			"resolvers",
+-			"tunnels",
+-			"terminalDataWriteEvent",
+-			"terminalRemoteResolver",
+-			"contribRemoteHelp",
+-			"contribViewsRemote",
+-			"telemetry"
+-		],
+-		"ms-vscode.remote-server": [
+-			"resolvers",
+-			"tunnels",
+-			"contribViewsWelcome"
+-		],
+-		"ms-vscode.remote-explorer": [
+-			"contribRemoteHelp",
+-			"contribViewsRemote",
+-			"extensionsAny"
+-		],
+-		"ms-vscode-remote.remote-containers": [
+-			"contribEditSessions",
+-			"resolvers",
+-			"portsAttributes",
+-			"tunnels",
+-			"workspaceTrust",
+-			"terminalDimensions",
+-			"contribRemoteHelp",
+-			"contribViewsRemote"
+-		],
+-		"ms-vscode.js-debug-nightly": [
+-			"portsAttributes",
+-			"findTextInFiles",
+-			"workspaceTrust",
+-			"tunnels",
+-			"browser"
+-		],
+-		"ms-vscode.lsif-browser": [
+-			"documentFiltersExclusive"
+-		],
+-		"ms-vscode.vscode-speech": [
+-			"speech"
+-		],
+-		"GitHub.vscode-pull-request-github": [
+-			"activeComment",
+-			"authIssuers",
+-			"chatContextProvider",
+-			"chatParticipantAdditions",
+-			"chatParticipantPrivate",
+-			"chatSessionsProvider",
+-			"codiconDecoration",
+-			"codeActionRanges",
+-			"commentingRangeHint",
+-			"commentReactor",
+-			"commentReveal",
+-			"commentsDraftState",
+-			"commentThreadApplicability",
+-			"contribAccessibilityHelpContent",
+-			"contribCommentEditorActionsMenu",
+-			"contribCommentPeekContext",
+-			"contribCommentThreadAdditionalMenu",
+-			"contribCommentsViewThreadMenus",
+-			"contribEditorContentMenu",
+-			"contribMultiDiffEditorMenus",
+-			"contribShareMenu",
+-			"diffCommand",
+-			"externalUriOpener",
+-			"languageModelToolResultAudience",
+-			"markdownAlertSyntax",
+-			"quickDiffProvider",
+-			"remoteCodingAgents",
+-			"shareProvider",
+-			"tabInputMultiDiff",
+-			"tabInputTextMerge",
+-			"tokenInformation",
+-			"treeItemMarkdownLabel",
+-			"treeViewMarkdownMessage"
+-		],
+-		"GitHub.copilot": [
+-			"inlineCompletionsAdditions",
+-			"devDeviceId"
+-		],
+-		"GitHub.copilot-nightly": [
+-			"inlineCompletionsAdditions",
+-			"devDeviceId"
+-		],
+-		"GitHub.copilot-chat": [
+-			"agentsWindowConfiguration",
+-			"interactive",
+-			"terminalDataWriteEvent",
+-			"terminalExecuteCommandEvent",
+-			"terminalSelection",
+-			"terminalQuickFixProvider",
+-			"chatParticipantAdditions",
+-			"defaultChatParticipant",
+-			"embeddings",
+-			"chatProvider",
+-			"mappedEditsProvider",
+-			"aiRelatedInformation",
+-			"aiSettingsSearch",
+-			"codeActionAI",
+-			"findTextInFiles",
+-			"findTextInFiles2",
+-			"textSearchProvider",
+-			"textSearchProvider2",
+-			"activeComment",
+-			"commentReveal",
+-			"contribSourceControlInputBoxMenu",
+-			"contribCommentEditorActionsMenu",
+-			"contribCommentThreadAdditionalMenu",
+-			"contribCommentsViewThreadMenus",
+-			"contribChatEditorInlineGutterMenu",
+-			"extensionAffinity",
+-			"newSymbolNamesProvider",
+-			"findFiles2",
+-			"chatReferenceDiagnostic",
+-			"extensionsAny",
+-			"authLearnMore",
+-			"authIssuers",
+-			"testObserver",
+-			"aiTextSearchProvider",
+-			"documentFiltersExclusive",
+-			"chatParticipantPrivate",
+-			"contribDebugCreateConfiguration",
+-			"inlineCompletionsAdditions",
+-			"chatReferenceBinaryData",
+-			"languageModelSystem",
+-			"languageModelCapabilities",
+-			"languageModelThinkingPart",
+-			"languageModelToolSupportsModel",
+-			"chatStatusItem",
+-			"taskProblemMatcherStatus",
+-			"contribLanguageModelToolSets",
+-			"textDocumentChangeReason",
+-			"resolvers",
+-			"taskExecutionTerminal",
+-			"dataChannels",
+-			"chatSessionsProvider",
+-			"chatSessionCustomizationProvider",
+-			"devDeviceId",
+-			"contribEditorContentMenu",
+-			"tokenInformation",
+-			"toolInvocationApproveCombination",
+-			"chatPromptFiles",
+-			"mcpServerDefinitions",
+-			"tabInputMultiDiff",
+-			"workspaceTrust",
+-			"chatHooks",
+-			"chatDebug",
+-			"envIsConnectionMetered",
+-			"environmentPower",
+-			"terminalTitle",
+-			"languageModelPricing",
+-			"languageModelRateLimit",
+-			"chatInputNotification",
+-			"speech"
+-		],
+-		"GitHub.remotehub": [
+-			"authIssuers",
+-			"contribRemoteHelp",
+-			"contribMenuBarHome",
+-			"contribViewsRemote",
+-			"contribViewsWelcome",
+-			"documentFiltersExclusive",
+-			"extensionRuntime",
+-			"fileSearchProvider",
+-			"quickPickSortByLabel",
+-			"workspaceTrust",
+-			"scmSelectedProvider",
+-			"scmValidation",
+-			"textSearchProvider"
+-		],
+-		"ms-python.vscode-pylance": [
+-			"terminalShellEnv",
+-			"portsAttributes",
+-			"codeActionAI"
+-		],
+-		"ms-python.debugpy": [
+-			"contribViewsWelcome",
+-			"debugVisualization",
+-			"portsAttributes"
+-		],
+-		"ms-toolsai.jupyter-renderers": [
+-			"contribNotebookStaticPreloads"
+-		],
+-		"ms-toolsai.jupyter": [
+-			"notebookDeprecated",
+-			"notebookMessaging",
+-			"notebookMime",
+-			"portsAttributes",
+-			"quickPickSortByLabel",
+-			"notebookKernelSource",
+-			"interactiveWindow",
+-			"notebookControllerAffinityHidden",
+-			"contribNotebookStaticPreloads",
+-			"quickPickItemTooltip",
+-			"notebookExecution",
+-			"notebookCellExecution",
+-			"notebookVariableProvider",
+-			"notebookReplDocument"
+-		],
+-		"donjayamanne.kusto": [
+-			"notebookVariableProvider"
+-		],
+-		"ms-toolsai.tensorboard": [
+-			"portsAttributes"
+-		],
+-		"dbaeumer.vscode-eslint": [],
+-		"ms-vscode.azure-sphere-tools-ui": [
+-			"tunnels"
+-		],
+-		"ms-azuretools.vscode-azureappservice": [
+-			"terminalDataWriteEvent"
+-		],
+-		"ms-vscode.anycode": [
+-			"extensionsAny"
+-		],
+-		"ms-vscode.cpptools": [
+-			"terminalDataWriteEvent",
+-			"chatParticipantAdditions"
+-		],
+-		"vscjava.vscode-java-pack": [],
+-		"ms-dotnettools.csdevkit": [
+-			"inlineCompletionsAdditions"
+-		],
+-		"ms-dotnettools.vscodeintellicode-csharp": [
+-			"inlineCompletionsAdditions"
+-		],
+-		"ms-dotnettools.vscode-dotnet-modernize": [
+-			"chatParticipantAdditions",
+-			"chatPromptFiles"
+-		],
+-		"microsoft-IsvExpTools.powerplatform-vscode": [
+-			"fileSearchProvider",
+-			"textSearchProvider"
+-		],
+-		"microsoft-IsvExpTools.powerplatform-vscode-preview": [
+-			"fileSearchProvider",
+-			"textSearchProvider"
+-		],
+-		"TeamsDevApp.ms-teams-vscode-extension": [
+-			"chatParticipantAdditions",
+-			"languageModelSystem",
+-			"mcpServerDefinitions"
+-		],
+-		"ms-toolsai.datawrangler": [],
+-		"ms-vscode.vscode-commander": [],
+-		"ms-vscode.vscode-websearchforcopilot": [],
+-		"ms-vscode.vscode-copilot-vision": [
+-			"chatReferenceBinaryData",
+-			"codeActionAI"
+-		],
+-		"ms-autodev.vscode-autodev": [
+-			"chatParticipantAdditions"
+-		],
+-		"vscjava.migrate-java-to-azure": [
+-			"chatParticipantAdditions",
+-			"chatParticipantPrivate"
+-		],
+-		"vscjava.vscode-java-upgrade": [
+-			"chatParticipantAdditions",
+-			"chatParticipantPrivate"
+-		],
+-		"FoundryLocal.foundry-local-chat": [
+-			"chatProvider"
+-		],
+-		"Microsoft.foundry-local-chat": [
+-			"chatProvider"
+-		],
+-		"ms-wmcp.windows-mcp-server-extension": [
+-			"mcpToolDefinitions"
+-		],
+-		"openai.chatgpt": [
+-			"languageModelProxy",
+-			"chatSessionsProvider"
+-		],
+-		"TypeScriptTeam.vscode-typescript": [
+-			"editorHoverVerbosityLevel",
+-			"multiDocumentHighlightProvider"
+-		],
+-		"TypeScriptTeam.native-preview": [
+-			"editorHoverVerbosityLevel",
+-			"multiDocumentHighlightProvider"
+-		],
+-		"ms-vscode.vscode-eng-codereview": [
+-			"chatContextProvider"
+-		],
+-		"ms-vscode.vscode-chat-customizations-evaluations": [
+-			"chatSessionCustomizationProvider",
+-			"contribEditorContentMenu"
+-		]
+-	},
++	"nameShort": "OpenIDE",
++	"nameLong": "OpenIDE",
++	"applicationName": "openide",
++	"dataFolderName": ".openide",
++	"darwinBundleIdentifier": "com.maecry.openide",
++	"linuxDesktopName": "com.maecry.openide",
++	"linuxIconName": "openide",
++	"urlProtocol": "openide",
++	"updateUrl": "https://github.com/maecry/openide/releases",
++	"downloadUrl": "https://github.com/maecry/openide/releases/latest",
++	"releaseNotesUrl": "https://github.com/maecry/openide/releases",
++	"release": 0,
++	"extensionEnabledApiProposals": {},
+ 	"extensionDistribution": {
+ 		"rscode": {
+ 			"rscode.theme": {

@@ -12,6 +12,19 @@ The file icons in `crates/openide/assets/material-icons/` are from **Material Ic
 the MIT License in [LICENSE](crates/openide/assets/material-icons/LICENSE) beside them, © 2025 Material Extensions.
 The open folders and some icons in other colours are drawn from them as its own build does.
 
+The crates in `vendor/rscode/` that run extensions are from **RSCode**, commit `408c9e284dbfa3ce12127391db5fb3cbb55e3b5d`, from
+<https://github.com/rokartur/rscode>, © 2026 - present Artur Rok, under the Apache License 2.0 in
+[LICENSE.txt](vendor/rscode/LICENSE.txt). We changed them: [README.md](vendor/rscode/README.md) there lists how. Its own
+[NOTICE.txt](vendor/rscode/NOTICE.txt) names Visual Studio Code, from which RSCode is derived, and the landing page of poo,
+© 2026 Mo Rajabi, which is only in RSCode's website and not part of OpenIDE.
+
+RSCode's code and one file in `vendor/rscode/upstream/` are from **Visual Studio Code**, commit
+`b0a88f1ae0e77a6c2f8c67a67ff4f514ab307a97`, from <https://github.com/microsoft/vscode>, © 2015 - present Microsoft
+Corporation, under the MIT License in [LICENSE.txt](vendor/rscode/upstream/LICENSE.txt).
+
+The table of the CP950 encoding in `vendor/rscode/native/crates/files/src/cp950.json` has its license beside it, in
+[cp950.LICENSE](vendor/rscode/native/crates/files/src/cp950.LICENSE).
+
 ---
 
 MIT License

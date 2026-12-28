@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# vendor/rscode/native is a workspace of its own, which its crates inherit from.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]

@@ -291,7 +291,8 @@ fn merge(was: &Map<String, Value>, is: &Map<String, Value>, disk: &mut Map<Strin
     let keys: BTreeSet<_> = was.keys().chain(is.keys()).collect();
     for key in keys.into_iter().filter(|key| was.get(*key) != is.get(*key)) {
         let Some(new) = is.get(key) else {
-            disk.remove(key);
+            // Not `remove`: with `preserve_order` that puts the last key in its place.
+            disk.retain(|k, _| k != key);
             continue;
         };
         match (key.as_str(), was.get(key), new, disk.get_mut(key)) {
@@ -711,6 +712,38 @@ mod tests {
             read(),
             json!({"last_folder": "ours", "open_files": [], "active_file": null})
         );
+    }
+
+    /// With serde_json's `preserve_order`, which the `extensions` feature of the app turns on, and without.
+    #[test]
+    fn settings_keep_a_steady_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let lines = || -> Vec<String> {
+            let text = fs::read_to_string(&path).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        let mut was = sample();
+        was.language_server_folders
+            .extend([("c".into(), true), ("d".into(), true)]);
+        was.save(&path).unwrap();
+        let first = lines();
+
+        let was = Config::load(&path).unwrap();
+        let mut is = was.clone();
+        is.dark = Some(false);
+        is.save_changes(&was, &path).unwrap();
+        let mut want = first;
+        let dark = want.iter_mut().find(|l| l.contains("\"dark\"")).unwrap();
+        *dark = dark.replace("true", "false");
+        assert_eq!(lines(), want);
+
+        // A key that goes leaves the others where they are.
+        let was = is.clone();
+        is.language_server_folders.remove("b");
+        is.save_changes(&was, &path).unwrap();
+        want.retain(|l| l.trim() != "\"b\": false,");
+        assert_eq!(lines(), want);
     }
 
     #[test]
