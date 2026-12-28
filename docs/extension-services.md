@@ -19,7 +19,7 @@ Where there is nothing to give, such as accounts, the answer is an empty list. T
 | `MainThreadClipboard` | not yet |  |
 | `MainThreadCommands` | not yet |  |
 | `MainThreadComments` | not yet |  |
-| `MainThreadConfiguration` | not yet |  |
+| `MainThreadConfiguration` | all |  |
 | `MainThreadConsole` | `$logExtensionHostMessage` |  |
 | `MainThreadDebugService` |  | `$registerDebugTypes` |
 | `MainThreadDecorations` | not yet |  |

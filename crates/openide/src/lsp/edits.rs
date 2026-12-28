@@ -375,7 +375,11 @@ impl Ide {
         if all.is_empty() {
             return Err(NOTHING.to_owned());
         }
-        let own = [self.cfg_path.clone(), self.keys_path()];
+        let own = [
+            self.cfg_path.clone(),
+            self.keys_path(),
+            self.extension_settings_path(),
+        ];
         let own = own.map(|path| canonical_file(&path).unwrap_or(path));
         let open: HashMap<_, _> = self.docs.iter().map(|d| (folded(&d.path), d)).collect();
         let docs: HashMap<_, _> = docs.iter().map(|d| (folded(&d.0), d)).collect();

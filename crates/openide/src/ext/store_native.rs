@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::DATA;
 use super::runtime::VSCODE;
+use super::settings_native::MAX_NAME as MAX_SETTING;
 use super::store::{Contributed, Done, Installed, Job, Package};
 use crate::agent_panel::visible;
 
@@ -373,6 +374,17 @@ fn translate(value: &mut Value, words: &Map<String, Value>, room: &mut usize) ->
     }
 }
 
+/// Whether a key anywhere in it is longer than a setting's may be.
+fn has_long_name(value: &Value) -> bool {
+    match value {
+        Value::Array(all) => all.iter().any(has_long_name),
+        Value::Object(all) => all
+            .iter()
+            .any(|(key, value)| key.len() > MAX_SETTING || has_long_name(value)),
+        _ => false,
+    }
+}
+
 /// Whether we take an extension with this manifest.
 fn sound(manifest: &Value) -> Result<(), String> {
     let part = |key: &str| {
@@ -392,6 +404,12 @@ fn sound(manifest: &Value) -> Result<(), String> {
         ));
     }
     validate_extension_manifest(VSCODE, None, manifest, false)?;
+    let contributes = &manifest["contributes"];
+    if ["configuration", "configurationDefaults"].map(|part| has_long_name(&contributes[part]))
+        != [false; 2]
+    {
+        return Err("The name of a setting is too long.".into());
+    }
     let version = manifest["version"].as_str().unwrap_or_default();
     // The name of its folder. The crate has rules of its own for that too.
     let folder = format!("{id}-{version}");

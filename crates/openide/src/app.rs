@@ -696,18 +696,21 @@ impl Ide {
         }
     }
 
-    /// Opens the user's keys, in a new file with an empty list if there is none.
     pub fn open_keys_file(&mut self) {
-        let path = self.keys_path();
+        self.open_own_file(&self.keys_path(), "[]\n");
+    }
+
+    /// Opens one of the app's own files, a new one with this text if there is none.
+    pub fn open_own_file(&mut self, path: &Path, empty: &str) {
         let made = (path.parent().map_or(Ok(()), fs::create_dir_all))
-            .and_then(|()| fs::File::create_new(&path))
-            .and_then(|mut file| file.write_all(b"[]\n"));
+            .and_then(|()| fs::File::create_new(path))
+            .and_then(|mut file| file.write_all(empty.as_bytes()));
         match made {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                 self.notice = Some(format!("Could not make {}: {e}", path.display()));
             }
             _ => {
-                self.open_for_user(&path);
+                self.open_for_user(path);
             }
         }
     }

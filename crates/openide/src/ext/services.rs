@@ -74,7 +74,6 @@ pub const SERVICES: &[(&str, &str, By)] = &[
 #[cfg(all(test, feature = "extensions"))]
 const NEXT: &[&str] = &[
     "MainThreadCommands",
-    "MainThreadConfiguration",
     "MainThreadMessageService",
     "MainThreadStatusBar",
 ];

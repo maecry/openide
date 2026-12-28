@@ -785,6 +785,8 @@ mod tests {
         for more in [
             json!({"rscodeWasm": {"main": "a.wasm"}}),
             json!({"__metadata": "x"}),
+            json!({"contributes": {"configuration": [{"properties": {"a.".repeat(501): {}}}]}}),
+            json!({"contributes": {"configurationDefaults": {"[x]": {"a.".repeat(501): 1}}}}),
         ] {
             assert!(f.check(&package(more)).is_err());
         }

@@ -696,6 +696,11 @@ impl Commands {
             "Restart Extension Host",
             Ide::restart_extensions,
         );
+        add(
+            "openide.extensions.openSettings",
+            "Open Extension Settings File",
+            Ide::open_extension_settings,
+        );
         add("openide.extensions.showLog", "", Ide::show_extension_log);
         add("openide.close.save", "", Ide::save_and_close);
         add("openide.close.discard", "", Ide::discard_and_close);
