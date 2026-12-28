@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use openide_agent::agent::ScriptedLlm;
 use openide_agent::config::{ActiveModel, Config, PRESETS, Provider};
@@ -19,12 +20,21 @@ use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, run_command};
+use crate::doc::Doc;
 use crate::editor_page::{self, Numbers};
 use crate::keys::{self, server};
 
 const CUSTOM: &str = "Custom";
 
 const KEY_DROPPED: &str = "Key not saved: correct the base URL first, then paste the key again.";
+
+const SAVING: &str = "Saving what was typed in Settings.";
+const SAVED: &str = "What was typed in Settings is saved. Close the window again.";
+const NO_ANSWER: &str = "The system's credential store does not answer, so what was changed about a \
+    key may not be saved. Close the window again to close it all the same.";
+
+/// How long a closing window waits for the credential store, which may be asking for a password.
+const KEY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Page {
@@ -64,6 +74,13 @@ pub struct Settings {
     status: Option<(String, Status)>,
     /// Stops that request, whose answer is then dropped.
     cancel: Arc<AtomicBool>,
+    /// How many jobs that change the credential store have not answered yet.
+    writing: usize,
+    /// The window closes once they have, or stays after this time. And whether the user has already
+    /// said not to save the documents.
+    pub closing: Option<(Instant, bool)>,
+    /// They took too long: the next close does not wait.
+    given_up: bool,
     jobs: Sender<keys::Job>,
     events: (Sender<Event>, Receiver<Event>),
 }
@@ -76,8 +93,14 @@ enum Status {
 
 enum Event {
     /// Whether the named provider has a stored key now, or a message on what did not work, and the
-    /// server that its key is for, unless that cannot be read.
-    Key(String, Result<bool, String>, Result<Option<String>, String>),
+    /// server that its key is for, unless that cannot be read. The last one: whether the job was to
+    /// change the store.
+    Key(
+        String,
+        Result<bool, String>,
+        Result<Option<String>, String>,
+        bool,
+    ),
     /// The request to the named provider with this `cancel` flag ended.
     Answer(String, Arc<AtomicBool>, Result<Answer, String>),
 }
@@ -109,6 +132,9 @@ impl Settings {
             key_server: HashMap::new(),
             status: None,
             cancel: Arc::default(),
+            writing: 0,
+            closing: None,
+            given_up: false,
             jobs: keys::queue(),
             events: channel(),
         }
@@ -175,7 +201,7 @@ impl Ide {
         s.url = TextEdit::new(p.base_url);
         s.key_env = TextEdit::new(p.key_env.unwrap_or_default());
         // One that could not be deleted shows too, so that it can be tried again.
-        self.key_job(p.name, |name| match keys::key_server(name) {
+        self.key_job(p.name, false, |name| match keys::key_server(name) {
             _ if keys::is_stuck(name) => Ok(true),
             Ok(server) => Ok(server.is_some()),
             Err(e) => Err(format!("Could not read the saved key for {name}: {e}")),
@@ -328,7 +354,7 @@ impl Ide {
         // What the last one said, that the key is held back, is no longer so.
         self.stop_request(&p.name);
         let shown = self.settings.key_server.get(&p.name).cloned();
-        self.key_job(p.name.clone(), move |name| {
+        self.key_job(p.name.clone(), true, move |name| {
             keys::confirm(&p, shown.as_deref())
                 .map_err(|e| format!("The server for {name} was not confirmed: {e}"))
         });
@@ -360,7 +386,10 @@ impl Ide {
         }
         self.notice = None;
         self.close_settings();
-        let said = "What was typed in Settings is saved. Close the window again.";
+        let said = match self.settings.writing {
+            0 => SAVED,
+            _ => SAVING,
+        };
         self.notice.get_or_insert_with(|| said.into());
         true
     }
@@ -421,7 +450,7 @@ impl Ide {
             return;
         }
         self.notice.take_if(|n| n == KEY_DROPPED);
-        self.key_job(p.name.clone(), move |name| {
+        self.key_job(p.name.clone(), true, move |name| {
             key.expose_secret(|k| keys::set_key(&p, k))
                 .map(|()| true)
                 .map_err(|e| format!("The key for {name} was not saved: {e}"))
@@ -430,25 +459,84 @@ impl Ide {
 
     pub fn forget_key(&mut self) {
         if let Some(name) = self.selected().map(|p| p.name.clone()) {
-            self.key_job(name, delete_key);
+            self.key_job(name, true, delete_key);
         }
     }
 
     /// Runs `job` for a provider on the key thread; it tells whether there is a stored key now.
+    /// `writes`: it changes the store, so the window must not close before its answer.
     fn key_job(
-        &self,
+        &mut self,
         provider: String,
+        writes: bool,
         job: impl FnOnce(&str) -> Result<bool, String> + Send + 'static,
     ) {
+        if writes {
+            self.settings.writing += 1;
+            self.settings.given_up = false;
+        }
         let (events, wake) = (self.settings.events.0.clone(), self.wake_handle());
         let job = Box::new(move || {
             let result = job(&provider);
             let server = keys::key_server(&provider);
-            if events.send(Event::Key(provider, result, server)).is_ok() {
+            let answer = Event::Key(provider, result, server, writes);
+            if events.send(answer).is_ok() {
                 wake();
             }
         });
         self.settings.jobs.send(job).ok();
+    }
+
+    /// The window is to close. True if it has to wait for the key thread: it closes by itself then, or
+    /// stays and says what went wrong.
+    pub fn waits_for_keys(&mut self) -> bool {
+        let s = &mut self.settings;
+        if s.writing == 0 || s.given_up {
+            return false;
+        }
+        let unsaved = self.docs.iter().any(Doc::dirty);
+        s.closing.get_or_insert((Instant::now() + KEY_WAIT, unsaved));
+        // The user chose not to save these, so auto save must not either.
+        for doc in &mut self.docs {
+            doc.edited = None;
+        }
+        self.notice = Some(SAVING.into());
+        true
+    }
+
+    /// Ends that wait if it was too long. Whether it did, and when it will.
+    pub fn end_key_wait(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let s = &mut self.settings;
+        match s.closing {
+            Some((until, _)) if until <= now => {
+                s.closing = None;
+                s.given_up = true;
+                self.notice = Some(NO_ANSWER.into());
+                (true, None)
+            }
+            closing => (false, closing.map(|c| c.0)),
+        }
+    }
+
+    /// The key thread has written all it was to write.
+    fn keys_written(&mut self) {
+        if let Some(said) = &mut self.notice
+            && [SAVING, NO_ANSWER].contains(&said.as_str())
+        {
+            *said = SAVED.into();
+        }
+        let Some((_, unsaved)) = self.settings.closing.take() else {
+            return;
+        };
+        // What was typed since, in Settings or in a file, is a reason to stay.
+        if self.typed_in_settings() {
+            return;
+        }
+        if unsaved && self.docs.iter().all(|d| d.edited.is_none()) {
+            self.effects.push(Effect::CloseWindow);
+        } else {
+            self.close_window();
+        }
     }
 
     pub fn fetch_models(&mut self) {
@@ -538,8 +626,13 @@ impl Ide {
         while let Ok(event) = self.settings.events.1.try_recv() {
             hit = true;
             match event {
-                Event::Key(name, result, server) => {
+                Event::Key(name, result, server, wrote) => {
                     let s = &mut self.settings;
+                    s.writing -= usize::from(wrote);
+                    if wrote && result.is_err() {
+                        s.closing = None;
+                    }
+                    let last = wrote && s.writing == 0;
                     // There may be one, and deleting it is the way out.
                     if server.is_err() {
                         s.has_key.insert(name.clone(), true);
@@ -552,6 +645,9 @@ impl Ide {
                     match result {
                         Ok(has) => _ = s.has_key.insert(name, has),
                         Err(e) => self.notice = Some(e),
+                    }
+                    if last {
+                        self.keys_written();
                     }
                 }
                 Event::Answer(name, cancel, result) if !cancel.load(Ordering::Relaxed) => {
@@ -1336,7 +1432,6 @@ mod tests {
     use crate::commands::Commands;
     use std::fs;
     use std::path::Path;
-    use std::time::{Duration, Instant};
 
     fn provider(name: &str, base_url: &str, models: &[&str]) -> Provider {
         Provider {
@@ -1386,17 +1481,15 @@ mod tests {
         let mut cfg = two();
         cfg.providers[0].name = "typed at close".into();
         let mut ide = ide(dir.path(), &cfg);
-        let closes = |ide: &mut Ide| {
-            let answer = crate::app::on_close_request(ide, &mut Tx::default());
-            matches!(answer, rune::CloseResponse::Close)
-        };
         ide.open_settings();
         ide.settings.key.replace("sk-typed");
         ide.settings.url.replace_text("https://new/v1");
         assert!(!closes(&mut ide));
         assert!(matches!(ide.overlay, Overlay::None));
-        assert!(ide.notice.as_ref().unwrap().contains("is saved"));
+        // Not before it is.
+        assert!(!ide.notice.as_ref().unwrap().contains("is saved"));
         drain_keys(&mut ide);
+        assert!(ide.notice.as_ref().unwrap().contains("is saved"));
         let p = ide.cfg.providers[0].clone();
         assert_eq!(p.base_url, "https://new/v1");
         assert_eq!(keys::tests::get_key(&p).as_deref(), Some("sk-typed"));
@@ -1410,6 +1503,103 @@ mod tests {
         assert_eq!(ide.notice.as_deref(), Some(KEY_DROPPED));
         ide.open_settings();
         assert!(closes(&mut ide));
+    }
+
+    fn closes(ide: &mut Ide) -> bool {
+        let answer = crate::app::on_close_request(ide, &mut Tx::default());
+        matches!(answer, rune::CloseResponse::Close)
+    }
+
+    /// Keeps the key thread busy until something is sent, or this is dropped.
+    fn hold_keys(ide: &Ide) -> Sender<()> {
+        let (go, wait) = channel();
+        let job = Box::new(move || _ = wait.recv());
+        ide.settings.jobs.send(job).unwrap();
+        go
+    }
+
+    #[test]
+    fn a_quick_second_click_waits_for_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "quick close".into();
+        let p = cfg.providers[0].clone();
+        let mut ide = ide(dir.path(), &cfg);
+        let type_key = |ide: &mut Ide| {
+            ide.open_settings();
+            let go = hold_keys(ide);
+            ide.settings.key.replace("sk-quick");
+            assert!(!closes(ide) && !closes(ide) && !closes(ide));
+            assert!(!ide.effects.contains(&Effect::CloseWindow));
+            go
+        };
+        // The window closes by itself then.
+        drop(type_key(&mut ide));
+        poll_until(&mut ide, |s| s.effects.contains(&Effect::CloseWindow));
+        assert_eq!(keys::tests::get_key(&p).as_deref(), Some("sk-quick"));
+        assert!(closes(&mut ide));
+
+        // It stays to say that the key was not saved.
+        ide.effects.clear();
+        let go = type_key(&mut ide);
+        keys::tests::BROKEN
+            .lock()
+            .unwrap()
+            .push(("write", "quick close"));
+        drop(go);
+        drain_keys(&mut ide);
+        assert!(ide.notice.as_ref().unwrap().contains("was not saved"));
+        assert!(!ide.effects.contains(&Effect::CloseWindow));
+        assert!(closes(&mut ide));
+        keys::tests::BROKEN
+            .lock()
+            .unwrap()
+            .retain(|b| b.1 != "quick close");
+
+        // And to ask about what was typed into a file meanwhile.
+        ide.effects.clear();
+        let go = type_key(&mut ide);
+        ide.new_untitled();
+        ide.docs[0].text.insert("new");
+        ide.docs[0].edited = Some(Instant::now());
+        drop(go);
+        drain_keys(&mut ide);
+        assert!(matches!(ide.overlay, Overlay::Confirm(_)));
+        assert!(!ide.effects.contains(&Effect::CloseWindow));
+        // Not again after the answer.
+        ide.overlay = Overlay::None;
+        let go = type_key(&mut ide);
+        assert!(!closes(&mut ide));
+        run(&mut ide, "openide.quit.discard");
+        ide.run_effects(&mut Tx::default());
+        assert!(ide.effects.is_empty());
+        drop(go);
+        drain_keys(&mut ide);
+        assert!(ide.effects.contains(&Effect::CloseWindow));
+    }
+
+    #[test]
+    fn a_store_that_does_not_answer_holds_the_window_up_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "no answer".into();
+        let mut ide = ide(dir.path(), &cfg);
+        ide.open_settings();
+        let go = hold_keys(&ide);
+        ide.settings.key.replace("sk-late");
+        assert!(!closes(&mut ide) && !closes(&mut ide));
+        let now = Instant::now();
+        let (_, next) = ide.tick(now);
+        assert!(next.unwrap() <= now + KEY_WAIT);
+        assert!(ide.tick(now + KEY_WAIT).0);
+        assert!(ide.notice.as_ref().unwrap().contains("does not answer"));
+        assert!(!ide.effects.contains(&Effect::CloseWindow));
+        assert!(closes(&mut ide));
+        // Late is not never.
+        drop(go);
+        drain_keys(&mut ide);
+        assert!(ide.notice.as_ref().unwrap().contains("is saved"));
+        assert!(!ide.effects.contains(&Effect::CloseWindow));
     }
 
     /// "What another program writes counts at the next start."

@@ -113,6 +113,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   user does, by Delete Key or by removing the provider in Settings. Auto save leaves both files out.
 - A stored key holds the server it is for, in the same entry of the credential store (`keys.rs`), so no edit of `config.json` can send it elsewhere.
   `keys::to_send(&provider)` is the one way to a key: the key, none, or why nothing may be sent. `keys::confirm` releases one held back. On the key thread.
+- The window does not close while the key thread has a write to answer (`Ide::waits_for_keys`, 5 s at most): a new job that changes the store passes `writes` to `key_job`.
 - `Chord::same_keys(&other, KeyPlatform::current())` finds `mod+s` and `ctrl+s` alike; `==` does not. `Chord::mods_on` gives `Primary` for Ctrl on Windows.
 - A character typed with AltGr comes as `Key::Text` with `ctrl` and `alt`, and `Chord::matches_tx` finds "ctrl+alt+q" in it: `chord::Step::matches` leaves it to the field.
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in

@@ -1163,8 +1163,9 @@ impl Ide {
         let limit = self.lsp.clients.iter().filter_map(Client::next_limit).min();
         let sync = self.sync_docs(now, false);
         let (card, hover) = self.hover_due(now);
-        let next = [save, bars, chord, limit, sync, hover];
-        (hit | over | card, next.into_iter().flatten().min())
+        let (late, keys) = self.end_key_wait(now);
+        let next = [save, bars, chord, limit, sync, hover, keys];
+        (hit | over | card | late, next.into_iter().flatten().min())
     }
 
     /// Tells follow mode that the user wrote this. It never hears of changes outside the folder, so
@@ -1307,6 +1308,8 @@ impl Ide {
         if dirty.is_empty() {
             return self.effects.push(Effect::CloseWindow);
         }
+        // The answer decides, not the key thread.
+        self.settings.closing = None;
         // This may take the place of a question that Save All or `want_server` asked.
         self.target = None;
         self.saving_all = None;
@@ -1500,6 +1503,7 @@ impl Ide {
                         }
                     })
                 }
+                Effect::CloseWindow if self.waits_for_keys() => {}
                 Effect::CloseWindow => {
                     self.shut_down();
                     tx.close_window()
@@ -1827,6 +1831,8 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
         CloseResponse::Defer
     } else if s.unfinished() || s.docs.iter().any(Doc::dirty) {
         run_command(s, "workbench.action.closeWindow", tx);
+        CloseResponse::Defer
+    } else if s.waits_for_keys() {
         CloseResponse::Defer
     } else {
         s.shut_down();
