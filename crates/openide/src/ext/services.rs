@@ -74,12 +74,7 @@ pub const SERVICES: &[(&str, &str, By)] = &[
 
 /// In the table, but without effect until their part is written. Those of the app are logged as missing until then.
 #[cfg(all(test, feature = "extensions"))]
-const NEXT: &[&str] = &[
-    "MainThreadCommands",
-    "MainThreadConfiguration",
-    "MainThreadMessageService",
-    "MainThreadStatusBar",
-];
+const NEXT: &[&str] = &["MainThreadConfiguration", "MainThreadStatusBar"];
 
 /// `None`: not in the table.
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
@@ -87,6 +82,20 @@ pub fn by(service: &str, method: &str) -> Option<By> {
     let fits = |(s, m, _): &&(&str, &str, By)| *s == service && (*m == "*" || *m == method);
     SERVICES.iter().find(fits).map(|row| row.2)
 }
+
+/// The commands of the app that an extension may run, and only if the user has just pressed something of extensions.
+/// None that opens a list, writes, or answers a question.
+pub const ALLOWED: &[&str] = &[
+    "workbench.action.openSettings",
+    "workbench.view.explorer",
+    "workbench.view.scm",
+    "workbench.view.extensions",
+    "workbench.action.findInFiles",
+    "workbench.actions.view.problems",
+    "workbench.action.output.toggleOutput",
+    "workbench.action.togglePanel",
+    "workbench.action.toggleSidebarVisibility",
+];
 
 /// How many names `Missing` keeps.
 const MAX_NAMES: usize = 4096;

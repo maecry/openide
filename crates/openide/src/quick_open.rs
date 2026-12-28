@@ -14,6 +14,7 @@ use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, Ide, Overlay, Wake};
 use crate::commands::{Commands, chord_label};
 use crate::explorer;
+use crate::ext::commands::ROW;
 use crate::icons::for_file;
 use crate::lsp::edits::new_name;
 use crate::settings;
@@ -99,7 +100,7 @@ pub struct Picker {
 }
 
 pub struct Row {
-    /// What `choose` gets: a path, a command id, a place in the file, a model's index, a branch, the index of
+    /// What `choose` gets: a path, a command id (with `ROW` before that of an extension), a place in the file, a model's index, a branch, the index of
     /// a place in `Lsp::places`, or a symbol's new name.
     pub id: String,
     pub label: String,
@@ -180,15 +181,29 @@ impl Ide {
                     .filter(|c| !c.title.is_empty())
                     .collect();
                 let titles: Vec<_> = listed.iter().map(|c| c.title.to_owned()).collect();
-                fuzzy_rank(&p.input.text, &titles)
-                    .into_iter()
-                    .map(|i| Row {
-                        id: listed[i].id.to_owned(),
-                        label: titles[i].clone(),
-                        detail: String::new(),
-                        keys: self.commands.keys_for(listed[i].id).map(str::to_owned),
-                    })
-                    .collect()
+                let own = fuzzy_rank(&p.input.text, &titles).into_iter().map(|i| Row {
+                    id: listed[i].id.to_owned(),
+                    label: titles[i].clone(),
+                    detail: String::new(),
+                    keys: self.commands.keys_for(listed[i].id).map(str::to_owned),
+                });
+                let typed = p.input.text.trim().to_lowercase();
+                let is_loose = |title: &str| !title.to_lowercase().contains(&typed);
+                let more: Vec<_> = self.extension_rows().collect();
+                let titles: Vec<_> = more.iter().map(|c| c.title.clone()).collect();
+                let mut ranked = fuzzy_rank(&p.input.text, &titles);
+                ranked.sort_by_cached_key(|i| is_loose(&titles[*i]));
+                let more = ranked.into_iter().take(MAX_ROWS).map(|i| Row {
+                    id: format!("{ROW}{}", more[i].id),
+                    label: more[i].title.clone(),
+                    detail: more[i].from.clone(),
+                    keys: None,
+                });
+                // Those with the words as typed come first, whosever they are. Of the same kind ours are always above:
+                // a title may look like one of them.
+                let mut rows: Vec<_> = own.chain(more).collect();
+                rows.sort_by_cached_key(|r| is_loose(&r.label));
+                rows
             }
             Overlay::GoToLine(p) => parse_place(&p.input.text)
                 .filter(|_| self.active.is_some())
@@ -326,7 +341,10 @@ pub fn choose(s: &mut Ide, id: &str) {
             // Not where it was before the palette opened.
             s.keyboard = EDITOR;
             s.back = EDITOR;
-            Commands::run(s, id);
+            match id.strip_prefix(ROW) {
+                Some(id) => s.choose_extension_command(id),
+                None => _ = Commands::run(s, id),
+            }
         }
         Overlay::GoToLine(_) => {
             if let Some((line, column)) = parse_place(id) {

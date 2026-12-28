@@ -17,7 +17,7 @@ Where there is nothing to give, such as accounts, the answer is an empty list. T
 | `MainThreadLanguageModelTools` | `$getTools` |  |
 | `MainThreadGitExtension` | not yet |  |
 | `MainThreadClipboard` | not yet |  |
-| `MainThreadCommands` | not yet |  |
+| `MainThreadCommands` | all |  |
 | `MainThreadComments` | not yet |  |
 | `MainThreadConfiguration` | not yet |  |
 | `MainThreadConsole` | `$logExtensionHostMessage` |  |
@@ -36,7 +36,7 @@ Where there is nothing to give, such as accounts, the answer is an empty list. T
 | `MainThreadLanguageFeatures` | not yet |  |
 | `MainThreadLanguages` | not yet |  |
 | `MainThreadLogger` | all |  |
-| `MainThreadMessageService` | not yet |  |
+| `MainThreadMessageService` | `$showMessage` |  |
 | `MainThreadOutputService` | all |  |
 | `MainThreadProgress` | not yet |  |
 | `MainThreadQuickDiff` | not yet |  |
