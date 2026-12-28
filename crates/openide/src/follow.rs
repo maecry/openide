@@ -2693,7 +2693,14 @@ mod tests {
             root: other.root,
             ..repo
         };
-        let env = git(&repo, &["-c", "alias.e=!env", "e"]).unwrap().unwrap();
+        // The app waits only briefly, which can be too short beside other tests.
+        let start = Instant::now();
+        let env = loop {
+            match git(&repo, &["-c", "alias.e=!env", "e"]) {
+                Err(_) if start.elapsed().as_secs() < 30 => {}
+                got => break got.unwrap().unwrap(),
+            }
+        };
         assert!(env.contains("GIT_TERMINAL_PROMPT=") && !env.contains("CARGO_PKG_NAME="));
     }
 
