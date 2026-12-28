@@ -24,8 +24,8 @@ All are in `openide.patch`, and each changed file says so in its first line, but
 | `exthost/src/request/windows.rs` | the user agent is `OpenIDE` |
 | `exthost/src/stores/static_registry.rs` | the registry's state is in `.openide/registries` |
 | `exthost/src/lib.rs` | the program's name on a Mac, and the text about a Bun that cannot run, and their tests |
-| `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking |
-| `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already |
+| `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking; `Archive::open` takes 50,000 entries |
+| `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already; `write_whole` for `extensions.json` and `.obsolete`; `folder_size` does not call itself |
 | `exthost/src/{extension_management,extension_validator}/tests.rs` | our name in the expected texts |
 | `config/src/service.rs` | only `.vscode` holds a folder's settings; one test in place of two |
 | `config/src/registry.rs` | our name in a description |

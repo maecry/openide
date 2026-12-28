@@ -448,7 +448,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Without `--no-install`, and with no `node_modules` on the way up, Bun fetches a missing package from npm and runs it (seen). With the flag it is an error.
 - RSCode's `Runtime::Bun` falls back to Node without failing if no `bun.exe` is beside the program: look for `runtime=bun` in what a try prints.
 - `ext/store_native.rs` reads what others made: `manifest` bounds and checks a `package.json` before the crate's `scan_extension` sees it, which has no limit of its own, also not for translated texts.
-  Never use `UserExtensions::scan`: it takes every folder for installed if `extensions.json` is missing, and follows an entry anywhere. Before the crate changes that list call `before_change`.
+  Never use `UserExtensions::scan`: it takes every folder for installed if `extensions.json` is missing, and follows an entry anywhere. Before the crate changes that list call `before_change`, and hold the lock it gives.
+  Nor its `clean_up`, which can delete what is listed; ours is `clear`. Never walk an extension's folder by a function that calls itself: an overflow of the stack ends the app.
 - `Installed::manifest` is what the host gets; what is shown comes from the other fields, which are cut and went through `visible`.
 - `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.
 

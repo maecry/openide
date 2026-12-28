@@ -3,17 +3,17 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
-use exthost::extension_management::UserExtensions;
+use exthost::extension_management::{UserExtensions, write_whole};
 use exthost::extension_validator::{is_engine_valid, validate_extension_manifest};
 use exthost::scan::scan_extension;
-use exthost::zip::{Archive, Entry};
+use exthost::zip::{Archive, Entry, MAX_ENTRIES};
 use openide_agent::workspace::valid_name;
 use serde_json::{Map, Value, json};
 
@@ -24,7 +24,8 @@ use crate::agent_panel::visible;
 const MB: u64 = 1024 * 1024;
 const MAX_PACKAGE: u64 = 200 * MB;
 const MAX_UNPACKED: u64 = 1024 * MB;
-const MAX_ENTRIES: usize = 50_000;
+/// Of folders in each other, with the file.
+const MAX_DEPTH: usize = 64;
 /// Of each JSON file, and of what translating puts into a manifest.
 const MAX_JSON: u64 = 4 * MB;
 const MAX_INSTALLED: usize = 200;
@@ -37,6 +38,8 @@ const MAX_PART: usize = 128;
 const MAX_NAME: usize = 200;
 const MAX_TEXT: usize = 500;
 
+/// The crate ends the name of a folder like this before it deletes it.
+const DELETED: &str = ".vsctmp";
 const DAMAGED: &str = "The package is damaged.";
 
 /// `dir` is the folder `extensions`.
@@ -52,17 +55,78 @@ pub fn run(dir: &Path, job: Job) -> Done {
     }
 }
 
-/// Deletes the folders of what was uninstalled or replaced. For the start of the app: until its end a
-/// host may use them.
+/// Deletes the folders of what was uninstalled or replaced, and what an install left that did not
+/// come to its end. For the start of the app, before it runs a host. The host of another window may
+/// still run what goes here.
 pub fn clean_up(dir: &Path) {
-    let Ok(marked) = read(&dir.join(".obsolete"), MAX_JSON) else {
-        return;
-    };
-    let marked: Map<String, Value> =
-        serde_json::from_slice(&marked.unwrap_or_default()).unwrap_or_default();
-    // The crate deletes what these names lead to.
-    if marked.keys().all(|name| is_name(name)) {
-        guarded(|| user(dir).clean_up().map_err(why)).ok();
+    guarded(|| clear(dir)).ok();
+}
+
+/// Not the crate's own: that one deletes what a mark names although it is listed, if only in other
+/// letters.
+fn clear(dir: &Path) -> Result<(), String> {
+    // With it nobody is unpacking now.
+    let _lock = lock(dir)?;
+    // While nobody knows what is listed, nothing goes.
+    let entries = entries(dir)?;
+    let listed = entries
+        .iter()
+        .filter_map(|e| e["relativeLocation"].as_str());
+    let listed: HashSet<_> = listed.map(str::to_lowercase).collect();
+    let listed = |name: &str| listed.contains(&name.to_lowercase());
+
+    let file = dir.join(".obsolete");
+    let marks = read(&file, MAX_JSON)?.unwrap_or_default();
+    let mut marks: Map<String, Value> = serde_json::from_slice(&marks).unwrap_or_default();
+    let count = marks.len();
+    marks.retain(|name, _| {
+        let folder = dir.join(name);
+        // First another name: that fails, and leaves all of it, while a program in there runs.
+        let goes = is_name(name) && !listed(name) && folder.is_dir();
+        goes && fs::rename(&folder, dir.join(format!("{name}{DELETED}"))).is_err()
+    });
+    if marks.len() != count {
+        write_whole(&file, &Value::Object(marks).to_string()).map_err(why)?;
+    }
+
+    for child in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let name = child.file_name().to_string_lossy().into_owned();
+        if (name.ends_with(DELETED) || is_half_done(&name)) && !listed(&name) {
+            let path = child.path();
+            // Not through a link.
+            let gone = match path.is_dir() {
+                true => fs::remove_dir_all(path),
+                false => fs::remove_file(path),
+            };
+            gone.ok(); // the next start tries again
+        }
+    }
+    Ok(())
+}
+
+/// Whether the crate names what it is writing like this: the process and the time, 16 digits, in hex.
+fn is_half_done(name: &str) -> bool {
+    let digits = name.strip_prefix('.').unwrap_or_default();
+    digits.len() > 16 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Held while something is changed. It ends with the file, also if the app is stopped.
+fn lock(dir: &Path) -> Result<File, String> {
+    // Windows locks no file that is open only to append.
+    let mut open = File::options();
+    let file = open
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".lock"));
+    let failed = |e| format!("The extensions cannot be locked: {e}");
+    let file = file.map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err("Another window is changing the extensions. Try again.".into())
+        }
+        Err(TryLockError::Error(e)) => Err(failed(e)),
     }
 }
 
@@ -114,10 +178,10 @@ fn is_name(name: &str) -> bool {
 /// The crate's own `scan` takes every folder for installed if there is no `extensions.json`, and
 /// follows an entry anywhere on the disk.
 fn entries(dir: &Path) -> Result<Vec<Value>, String> {
-    let text = read(&dir.join("extensions.json"), MAX_JSON)?.unwrap_or_default();
-    if text.trim_ascii().is_empty() {
+    // An empty file is a broken one: we write `[]`.
+    let Some(text) = read(&dir.join("extensions.json"), MAX_JSON)? else {
         return Ok(Vec::new());
-    }
+    };
     let list = serde_json::from_slice(&text);
     list.map_err(|_| "The list of extensions, extensions.json, cannot be read.".into())
 }
@@ -339,9 +403,6 @@ fn check(file: &Path) -> Result<Package, String> {
 
 /// Looks at all of it before a byte is written.
 fn names_and_sizes(entries: &[Entry]) -> Result<(), String> {
-    if entries.len() > MAX_ENTRIES {
-        return Err("The package holds more than 50,000 files.".into());
-    }
     let sum = |size: fn(&Entry) -> usize| {
         let sizes = entries.iter().map(|e| size(e) as u64);
         sizes.fold(0, u64::saturating_add)
@@ -353,7 +414,7 @@ fn names_and_sizes(entries: &[Entry]) -> Result<(), String> {
     if sum(Entry::compressed_size) > MAX_PACKAGE {
         return Err("The package holds more than 200 MB of packed files.".into());
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(entries.len());
     for entry in entries {
         let name = entry.name.strip_suffix('/').unwrap_or(&entry.name);
         if name.contains(':') || !name.split('/').all(is_name) {
@@ -363,8 +424,24 @@ fn names_and_sizes(entries: &[Entry]) -> Result<(), String> {
         if small == "extension/extension.toml" {
             return Err("The package is one for Zed.".into());
         }
+        // Whatever calls itself for each level must not come to the end of the stack.
+        if name.split('/').count() > MAX_DEPTH {
+            return Err("The package holds folders too deep in each other.".into());
+        }
         if !seen.insert(small) {
             return Err(format!("The package holds a file twice: {name}"));
+        }
+    }
+    // With the folders that are only in the name of a file.
+    let mut all: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    for mut name in seen.iter().map(String::as_str) {
+        while let Some((folder, _)) = name.rsplit_once('/')
+            && all.insert(folder)
+        {
+            name = folder;
+        }
+        if all.len() > MAX_ENTRIES {
+            return Err("The package holds more than 50,000 files and folders.".into());
         }
     }
     Ok(())
@@ -375,7 +452,8 @@ fn names_and_sizes(entries: &[Entry]) -> Result<(), String> {
 fn install(dir: &Path, package: Package) -> Result<Vec<Installed>, String> {
     let archive = package.archive.downcast::<(Archive, Value)>();
     let (archive, manifest) = *archive.map_err(|_| DAMAGED)?;
-    if before_change(dir, &package.id)? >= MAX_INSTALLED {
+    let (_lock, others) = before_change(dir, &package.id)?;
+    if others >= MAX_INSTALLED {
         return Err(format!(
             "{MAX_INSTALLED} extensions are installed. Uninstall one first."
         ));
@@ -386,20 +464,20 @@ fn install(dir: &Path, package: Package) -> Result<Vec<Installed>, String> {
 }
 
 fn uninstall(dir: &Path, id: &str) -> Result<Vec<Installed>, String> {
-    before_change(dir, id)?;
+    let _lock = before_change(dir, id)?;
     user(dir).uninstall(id).map_err(why)?;
     Ok(list(dir)?.0)
 }
 
-/// Makes the list ready for the crate, and says how many others are in it.
-fn before_change(dir: &Path, id: &str) -> Result<usize, String> {
+/// Makes the list ready for the crate. Gives the lock, to be held until all is done, and how many
+/// others are in the list.
+fn before_change(dir: &Path, id: &str) -> Result<(File, usize), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("{} cannot be made: {e}", dir.display()))?;
+    let lock = lock(dir)?;
     let file = dir.join("extensions.json");
     // Without a list the crate would take in every folder that is there.
-    let made = fs::create_dir_all(dir).and_then(|()| File::create_new(&file)?.write_all(b"[]"));
-    if let Err(e) = made
-        && e.kind() != ErrorKind::AlreadyExists
-    {
-        return Err(format!("{} cannot be written: {e}", file.display()));
+    if !file.exists() {
+        write_whole(&file, "[]").map_err(why)?;
     }
     let entries = entries(dir)?;
     let same = |entry: &&Value| {
@@ -413,5 +491,5 @@ fn before_change(dir: &Path, id: &str) -> Result<usize, String> {
             "extensions.json names a folder elsewhere for {id}."
         ));
     }
-    Ok(entries.iter().filter(|e| !same(e)).count())
+    Ok((lock, entries.iter().filter(|e| !same(e)).count()))
 }
