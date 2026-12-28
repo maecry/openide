@@ -603,7 +603,9 @@ mod tests {
         f.ide
             .store_did(Done::Listed(Err("It cannot be read.".into())));
         tick(&mut f.ide);
-        assert!(f.ide.ext.installed.len() == 1 && f.ide.ext.host.is_some());
+        assert_eq!(f.ide.ext.installed.len(), 1);
+        // Without the feature there is no list, and a host is none of ours.
+        assert_eq!(f.ide.ext.host.is_some(), cfg!(feature = "extensions"));
     }
 
     #[cfg(not(feature = "extensions"))]
