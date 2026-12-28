@@ -159,7 +159,7 @@ A key is stored in the Windows Credential Manager, never in a file, together wit
 
 ## Settings file
 
-It is `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start, and stays when OpenIDE saves a setting. The agent's tools do not write these two files, also if they lie in the open folder; a command that you allow it can.
+It is `%APPDATA%\openide\config.json` on Windows. Set the environment variable `OPENIDE_CONFIG_DIR` to keep `config.json` and `keybindings.json` in another folder. Open User Settings (JSON) in the File menu opens it. What you save there in OpenIDE counts at once; what another program writes counts at the next start, and stays when OpenIDE saves a setting. The agent's tools do not write these two files, also if they lie in the open folder, and neither read nor write a hard link to one of them; a command that you allow it can.
 
 ## Your own keys
 

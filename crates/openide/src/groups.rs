@@ -422,9 +422,9 @@ mod tests {
         f.ide.groups.split = true;
         f.ide.groups.other_front = Some(f.ide.docs[1].path.clone());
         assert_eq!(shown(&f.ide), "[a *c] | *b");
-        f.ide.move_tab(0, 1);
-        assert_eq!(shown(&f.ide), "[*c a] | *b");
-        f.ide.move_tab(1, 0);
+        f.ide.move_tab(0, 0, 1);
+        assert_eq!(shown(&f.ide), "[c *a] | *b");
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(shown(&f.ide), "[a *c] | *b");
         // A tab goes in at a place of the group too.
         f.ide.move_to_group(f.ide.active.unwrap(), 1, Some(0));
@@ -735,7 +735,7 @@ mod tests {
 
         // Within the strip: a tab that is not in front, and the one in front of the other group.
         for (tab, by, after) in [
-            ("t-c.txt", 90.0, "a *b | [*d c]"),
+            ("t-c.txt", 90.0, "a *b | [d *c]"),
             ("t-d.txt", -90.0, "a *b | [*d c]"),
         ] {
             let mut rt = start();
@@ -748,7 +748,53 @@ mod tests {
             rt.pointer_up(x + by, y);
             assert!(there(&mut rt), "{tab}");
             assert_eq!(shown(&rt.state), after);
+            typed(&mut rt, "x");
+            assert_eq!(texts(&rt).concat(), "", "{tab}");
         }
+    }
+
+    #[test]
+    fn a_tab_dragged_within_its_strip_comes_to_the_front() {
+        let drag = |rt: &mut Runtime<Ide>, tab: &str, by: f32| {
+            let (x, y) = rt.find(tab).unwrap();
+            rt.pointer_down(x, y);
+            for part in [0.5, 1.0] {
+                rt.pointer_move(x + by * part, y);
+                rt.frame(0.05);
+            }
+            rt.pointer_up(x + by, y);
+            rt.frame(0.4);
+        };
+        // The keyboard is in an editor, and goes along: in its group, and to the other.
+        let mut rt = live_window(two().ide);
+        drag(&mut rt, "t-a.txt", 90.0);
+        assert_eq!(shown(&rt.state), "[b *a] | c *d");
+        assert!(in_group(&mut rt, 0));
+        drag(&mut rt, "t-c.txt", 90.0);
+        assert_eq!(shown(&rt.state), "b *a | [d *c]");
+        assert!(in_group(&mut rt, 1));
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt), ["", "", "", "x"]);
+        // Under a question only the order changes: that may be about the document in front.
+        rt.update(|s, _| {
+            s.overlay = Overlay::Menu("menu/file");
+            s.move_tab(1, 1, 0);
+        });
+        assert_eq!(shown(&rt.state), "b *a | [*c d]");
+        rt.update(|s, _| s.move_tab(1, 1, 0));
+        assert_eq!(shown(&rt.state), "b *a | [d *c]");
+        // And for a tab of the other group neither that nor a change of Source Control goes away.
+        // Not by a drag: Rune ends one when either comes up.
+        let mut f = two();
+        f.ide.go_to_group(0);
+        f.ide.scm.shown = Some(crate::scm::Shown {
+            path: "a.txt".into(),
+            staged: false,
+            note: None,
+        });
+        f.ide.move_tab(1, 0, 1);
+        assert!(f.ide.scm.shown.is_some());
+        assert_eq!(shown(&f.ide), "[a *b] | *d c");
     }
 
     #[test]
@@ -868,6 +914,74 @@ mod tests {
             run_command(s, CLOSE, tx);
         });
         assert_eq!(shown(&rt.state), "[*a b] | *d");
+    }
+
+    #[test]
+    fn closing_an_unsaved_tab_behind_leaves_the_user_where_they_were() {
+        for how in ["openide.close.save", "openide.close.discard"] {
+            // In the same group: `c` was in front, not `b`, the neighbour of `a`.
+            let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+            for file in ["a.txt", "b.txt", "c.txt"] {
+                f.open(file);
+            }
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "b *c", "{how}");
+
+            // In the other group, which shows again what it did.
+            let mut f = two();
+            f.ide.move_to_group(2, 0, None);
+            f.ide.go_to_group(1);
+            assert_eq!(shown(&f.ide), "a b *c | [*d]");
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            assert_eq!(shown(&f.ide), "[*a b c] | *d");
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "b *c | [*d]", "{how}");
+
+            // The last of its group, which closes.
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            f.open("a.txt");
+            f.open("b.txt");
+            f.run(SPLIT);
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            assert_eq!(shown(&f.ide), "[*a] | *b");
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "*b", "{how}");
+        }
+        // One without a file, which a dialog gives a name.
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.run("workbench.action.files.newUntitledFile");
+        f.open("a.txt");
+        f.open("b.txt");
+        type_into(&mut f, 0);
+        let doc = f.ide.docs[0].path.clone();
+        f.ide.close_tab(0);
+        f.answer("openide.close.save");
+        let to = f.path("n.txt");
+        f.ide.save_as(&doc, &to, crate::save::Then::CloseTab);
+        assert_eq!(shown(&f.ide), "a *b");
+    }
+
+    #[test]
+    fn typing_goes_on_after_an_unsaved_tab_behind_closed() {
+        let mut f = two();
+        type_into(&mut f, 0);
+        let mut rt = live_window(f.ide);
+        ctrl(&mut rt, '2');
+        assert!(in_group(&mut rt, 1));
+        rt.update(|s, tx| {
+            s.target = Some(s.docs[0].path.clone());
+            run_command(s, CLOSE, tx);
+        });
+        rt.frame(0.3);
+        click(&mut rt, "confirm/openide.close.discard");
+        assert!(in_group(&mut rt, 1));
+        assert_eq!(shown(&rt.state), "*b | [c *d]");
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt), ["", "", "x"]);
     }
 
     #[test]

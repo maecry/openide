@@ -106,6 +106,9 @@ pub struct Ide {
     pub groups: Groups,
     /// The document a tab command or an open question is about, if not the active one.
     pub target: Option<PathBuf>,
+    /// What was in front in the group of a tab that `close_tab` brought up to ask about, and then the
+    /// document the user was in. Both come back once that tab is closed.
+    came_from: Vec<PathBuf>,
     /// What goes on once the question about a file that changed on disk is answered: `Then::All` or
     /// `Then::Quit`.
     pub saving_all: Option<Then>,
@@ -311,6 +314,7 @@ impl Ide {
             active: None,
             groups: Groups::new(),
             target: None,
+            came_from: Vec::new(),
             saving_all: None,
             notice: cfg_error.clone(),
             key_problems: None,
@@ -839,17 +843,26 @@ impl Ide {
         }
     }
 
-    /// Moves a tab of the group with the focus. Both numbers count the tabs of that group.
-    pub fn move_tab(&mut self, from: usize, to: usize) {
-        let group = self.groups.focused;
+    /// Moves a tab of a group, and takes the user there. Both numbers count the tabs of that group.
+    pub fn move_tab(&mut self, group: usize, from: usize, to: usize) {
         let Some(from) = self.in_group(group).nth(from) else {
             return;
         };
         let active = self.active_doc().map(|d| d.path.clone());
         let mut doc = self.docs.remove(from);
         doc.preview = false;
-        self.docs.insert(self.place_in(group, to), doc);
+        let at = self.place_in(group, to);
+        self.docs.insert(at, doc);
         self.active = active.and_then(|p| self.docs.iter().position(|d| d.path == p));
+        // What came up during the drag may be about the document in front.
+        if self.scm.shown.is_some() || !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        if self.active != Some(at) {
+            self.unfocus_docs();
+        }
+        self.show_tab(at);
+        self.brought_up(at);
     }
 
     /// Tab `i`, for the user, with the keyboard. Nothing if there is none.
@@ -1055,6 +1068,7 @@ impl Ide {
     /// Saves, or asks first: where to, if there is no file yet, or whether to at all, if the file
     /// changed on disk since it was read. `then` is what follows once it is known where to.
     pub fn save(&mut self, i: usize, then: Then) {
+        self.wants_saved();
         let doc = &self.docs[i];
         if doc.untitled {
             self.ask_save_as(i, then);
@@ -1166,9 +1180,10 @@ impl Ide {
         let sync = self.sync_docs(now, false);
         let (card, hover) = self.hover_due(now);
         let (changed, ext) = self.tick_ext(now);
-        let next = [save, bars, chord, limit, sync, hover, ext];
+        let (late, keys) = self.end_key_wait(now);
+        let next = [save, bars, chord, limit, sync, hover, ext, keys];
         (
-            hit | over | card | changed,
+            hit | over | card | changed | late,
             next.into_iter().flatten().min(),
         )
     }
@@ -1189,8 +1204,11 @@ impl Ide {
     /// Closes tab `i`, or shows it and asks first if it has unsaved changes.
     pub fn close_tab(&mut self, i: usize) {
         if self.docs[i].dirty() {
+            self.came_from.clear();
             // The question is about what the user sees.
             if self.active != Some(i) {
+                let fronts = [self.front_of(self.docs[i].group), self.active_doc()];
+                self.came_from = fronts.iter().flatten().map(|d| d.path.clone()).collect();
                 self.unfocus_docs();
                 self.show_tab(i);
             }
@@ -1222,6 +1240,16 @@ impl Ide {
         self.close_if_empty(doc.group);
         if !doc.untitled && !self.following.is_preview(&doc.path) {
             self.closed.push(doc.path);
+        }
+    }
+
+    /// Closes tab `i`, which `close_tab` asked about, and goes back to where the user was.
+    pub fn close_asked(&mut self, i: usize) {
+        self.remove_tab(i);
+        for path in std::mem::take(&mut self.came_from) {
+            if let Some(i) = self.docs.iter().position(|d| d.path == path) {
+                self.bring_to_front(i);
+            }
         }
     }
 
@@ -1300,6 +1328,8 @@ impl Ide {
         if dirty.is_empty() {
             return self.effects.push(Effect::CloseWindow);
         }
+        // The answer decides, not the key thread.
+        self.settings.closing = None;
         // This may take the place of a question that Save All or `want_server` asked.
         self.target = None;
         self.saving_all = None;
@@ -1336,14 +1366,14 @@ impl Ide {
         self.save(i, Then::CloseTab);
         // Still unsaved after an error, a conflict or without a file, all of which show now.
         if !self.docs[i].dirty() {
-            self.remove_tab(i);
+            self.close_asked(i);
             self.next_wants_server();
         }
     }
 
     pub fn discard_and_close(&mut self) {
         if let Some(i) = self.take_target() {
-            self.remove_tab(i);
+            self.close_asked(i);
             self.next_wants_server();
         }
     }
@@ -1497,6 +1527,7 @@ impl Ide {
                         }
                     })
                 }
+                Effect::CloseWindow if self.waits_for_keys() => {}
                 Effect::CloseWindow => {
                     self.shut_down();
                     tx.close_window()
@@ -1825,6 +1856,8 @@ pub fn on_close_request(s: &mut Ide, tx: &mut Tx) -> CloseResponse {
         CloseResponse::Defer
     } else if s.unfinished() || s.docs.iter().any(Doc::dirty) {
         run_command(s, "workbench.action.closeWindow", tx);
+        CloseResponse::Defer
+    } else if s.waits_for_keys() {
         CloseResponse::Defer
     } else {
         s.shut_down();
@@ -2890,14 +2923,14 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_tab_keeps_the_active_document() {
+    fn a_moved_tab_comes_to_the_front() {
         let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
         for n in ["a.txt", "b.txt", "c.txt"] {
             f.open(n);
         }
-        f.ide.move_tab(0, 2);
+        f.ide.move_tab(0, 0, 2);
         assert_eq!(f.names(), ["b.txt", "c.txt", "a.txt"]);
-        assert_eq!(name(&f.ide.active_doc().unwrap().path), "c.txt");
+        assert_eq!(name(&f.ide.active_doc().unwrap().path), "a.txt");
     }
 
     #[test]
@@ -3779,9 +3812,9 @@ mod tests {
         let mut f = Fixture::new(&["a.txt", "b.txt"]);
         f.open("a.txt");
         look(&mut f, "b.txt");
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(marked(&f.ide), ["b.txt?", "a.txt"]);
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(marked(&f.ide), ["a.txt", "b.txt"]);
     }
 

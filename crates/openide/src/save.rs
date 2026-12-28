@@ -160,6 +160,7 @@ impl Ide {
     /// Saves every document, and closes them with `close`. Asks about the first that needs it: for an
     /// untitled one its answer goes on with the rest.
     pub fn save_all(&mut self, close: bool) {
+        self.wants_saved();
         if self.refuse_saving() {
             return;
         }
@@ -204,6 +205,8 @@ impl Ide {
         if self.refuse_saving() {
             return;
         }
+        // The window must not close, or ask, under the dialog.
+        self.settings.closing = None;
         let doc = self.docs[i].path.clone();
         // Agents go on while the dialog is open.
         self.following.keep(&doc);
@@ -258,7 +261,7 @@ impl Ide {
         let at = self.effects.len();
         match then {
             Then::Stay => {}
-            Then::CloseTab => self.remove_tab(i),
+            Then::CloseTab => self.close_asked(i),
             Then::All { close } => self.save_all(close),
             Then::Quit => self.go_on_quitting(),
         }
@@ -738,7 +741,7 @@ mod tests {
         let (mut f, t) = auto(AutoSave::AfterDelay, &["a.txt", "b.txt"]);
         f.ide.docs[1].edited = Some(t + ms(500));
         f.ide.rename("a.txt", "c.txt");
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(f.names(), ["b.txt", "c.txt"]);
         assert_eq!(f.ide.tick(t + ms(1000)), (true, Some(t + ms(1500))));
         assert_eq!(disk(&f, "c.txt"), "new text\n");

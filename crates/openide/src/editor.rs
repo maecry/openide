@@ -14,7 +14,7 @@ use rune_kit::{Button, CodeEditor, IconButton, IconButtonVariant, IndentStyle, K
 use rune_theme_opencode::icons;
 
 use crate::agent_panel::visible;
-use crate::app::{EDITOR, Effect, Ide, name, run_command};
+use crate::app::{EDITOR, Effect, Ide, Overlay, name, run_command};
 use crate::commands::{KEEP, SPLIT};
 use crate::doc::Doc;
 use crate::icons::for_file;
@@ -295,8 +295,13 @@ fn drop_tab(s: &mut Ide, panes: &[[f32; 4]], out: TabTearOut, tx: &mut Tx) {
 /// What a drag does to the tabs. The keyboard goes along only if it was in an editor.
 fn keeping_keyboard(s: &mut Ide, tx: &mut Tx, act: impl FnOnce(&mut Ide)) {
     let typing = [0, 1].map(|g| tx.focus_within(groups::key(g, EDITOR))) != [false; 2];
+    s.note_back(tx);
     act(s);
     if !typing {
+        // A question that this led to gives it back to where it was too.
+        if let (Overlay::Confirm(c), true) = (&mut s.overlay, s.lsp.asked.is_some()) {
+            c.focus = s.back;
+        }
         (s.effects).retain(|e| !matches!(e, Effect::Focus(EDITOR) | Effect::Blur));
     }
     s.run_effects(tx);
@@ -442,10 +447,7 @@ fn tabs(
             }
         })
         .on_reorder(move |s: &mut Ide, r: TabReorder, tx| {
-            keeping_keyboard(s, tx, |s| {
-                enter(s, group);
-                s.move_tab(r.from, r.to);
-            });
+            keeping_keyboard(s, tx, |s| s.move_tab(group, r.from, r.to));
         })
         .tear_out(Some(TearOutSpec {
             detach_distance: 36.0,

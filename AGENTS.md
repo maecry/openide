@@ -113,6 +113,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
   user does, by Delete Key or by removing the provider in Settings. Auto save leaves both files out.
 - A stored key holds the server it is for, in the same entry of the credential store (`keys.rs`), so no edit of `config.json` can send it elsewhere.
   `keys::to_send(&provider)` is the one way to a key: the key, none, or why nothing may be sent. `keys::confirm` releases one held back. On the key thread.
+- The window does not close while the key thread has a write to answer (`Ide::waits_for_keys`, 5 s at most): a new job that changes the store passes `writes` to `key_job`.
 - `Chord::same_keys(&other, KeyPlatform::current())` finds `mod+s` and `ctrl+s` alike; `==` does not. `Chord::mods_on` gives `Primary` for Ctrl on Windows.
 - A character typed with AltGr comes as `Key::Text` with `ctrl` and `alt`, and `Chord::matches_tx` finds "ctrl+alt+q" in it: `chord::Step::matches` leaves it to the field.
 - A chord is one string with a space, in `default_set` and in `keybindings.json`: `("mod+k mod+s", id)`. `chord.rs` reads it (`Keys`, `Step`, also "numpad0") and holds the wait in
@@ -152,7 +153,7 @@ fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {   // App::on_key_ca
 
 - A tab leaves its strip after 36 points across it (`TabStrip::tear_out`), and only then `groups::landing` decides at the drop, over the `editor/group` of each. The drag carries the tab's id: look up its index and group
   at the drop, a group may have closed. `close_gaps` (`timers`) takes away the gap in the other strip, as Escape calls neither `on_tear_move` nor `on_tear_out`. The keyboard stays where it is: the `pill` of a tab does not take it, `select_on_drag_start(false)` has
-  the strip select at the release only, and what a drag does goes through `editor::keeping_keyboard`.
+  the strip select at the release only (`move_tab` brings up a tab that got another place), and what a drag does goes through `editor::keeping_keyboard`.
 - A tab in another group gets another editor, at the top: `Effect::KeepScroll(editor::scroll_key(..))`, before it moves, keeps the lines that show (up and down only).
 
 ## Menu bar and window parts
