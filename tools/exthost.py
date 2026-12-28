@@ -285,6 +285,7 @@ def main():
     fresh.mkdir()
     try:
         (build if args.build else from_release)(fresh)
+        shutil.copy(ROOT / "tools/exthost/bun-gaps.js", fresh)
         for name in ("bun-LICENSE.md", "vscode-LICENSE.txt", "vscode-ThirdPartyNotices.txt"):
             shutil.copy(download(name), fresh / "licenses")
         without = package_licenses(fresh)

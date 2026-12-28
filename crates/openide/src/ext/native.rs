@@ -253,13 +253,17 @@ fn begin(
     // Else nobody knows which extension wrote a line of the log.
     init.fields["consoleForward"]["includeStack"] = json!(true);
 
+    // Else Bun fetches a missing package from the network and runs it.
+    let mut extra_args = vec!["--no-install".to_owned()];
+    if let Some(file) = launch.runtime.preload() {
+        extra_args.push(format!("--preload={}", file.display()));
+    }
     let options = HostOptions {
         program: Some(program),
         runtime: Runtime::Bun,
         entry: &launch.runtime.entry(),
         extra_env: Vec::new(),
-        // Else Bun fetches a missing package from the network and runs it.
-        extra_args: vec!["--no-install".into()],
+        extra_args,
         inbox,
     };
     let mut session = Session::new(ExtensionHost::start(options, &init)?);
