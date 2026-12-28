@@ -87,6 +87,8 @@ pub struct Ext {
     /// something else, or the app ends.
     unsaved: HashMap<PathBuf, (bool, Option<bool>)>,
     pub care: Care,
+    /// The user ran Restart Extension Host, and the list for that is on its way.
+    restarting: bool,
     /// When a host stopped by itself.
     restarts: Vec<Instant>,
     /// With `State::Waiting`. `None` while the store lists what is installed.
@@ -136,7 +138,7 @@ impl Care {
     /// Each key, before anything else sees it. One that is held down gives no answer.
     pub fn note_key(&mut self, escape: bool, repeat: bool, now: Instant) {
         self.counts = !repeat && self.is_calm(now);
-        self.escape = escape;
+        self.escape = escape && !repeat;
         self.key = Some(now);
     }
 
@@ -188,6 +190,7 @@ impl Ext {
             dismissed: HashSet::new(),
             unsaved: HashMap::new(),
             care: Care::default(),
+            restarting: false,
             restarts: Vec::new(),
             next_start: None,
             number: 0,
@@ -470,6 +473,13 @@ impl Ide {
             self.ext.dismissed.remove(folder);
         }
         self.ext.told = false;
+        // Also if there was nothing the last time. `pump_ext` goes on from here.
+        if let Some(store) = &self.ext.store {
+            store.send(Job::List);
+            self.ext.restarting = true;
+            self.ext.state = State::Waiting;
+            return;
+        }
         self.check_extensions();
         self.say_why_off();
     }
@@ -534,6 +544,11 @@ impl Ide {
             self.ext.state = State::Waiting;
             return;
         }
+        self.stay_stopped(why);
+    }
+
+    /// Until the user tries again, or something changes.
+    fn stay_stopped(&mut self, why: &str) {
         let why = short(why);
         let why = why.trim_end_matches('.');
         self.ext.state = State::Stopped(why.into());
@@ -542,15 +557,45 @@ impl Ide {
         ));
     }
 
+    /// What was known to be installed stays, and nothing starts. A host that runs goes on.
+    fn list_failed(&mut self, why: &str) {
+        let restarting = std::mem::take(&mut self.ext.restarting);
+        // A build without extensions has no other list, which is news only to who asks.
+        if cfg!(not(feature = "extensions")) {
+            self.stop_host();
+            if restarting {
+                self.add_notice(why.into());
+            }
+            return;
+        }
+        let awaited =
+            restarting || self.ext.state == State::Waiting || self.ext.installed.is_empty();
+        if awaited && self.ext.host.is_none() {
+            self.stop_host();
+            self.ext.runs = self.may_run();
+            self.stay_stopped(why);
+        }
+    }
+
     /// Takes in what the store and the host sent.
     pub fn pump_ext(&mut self) -> bool {
         self.ext.ending.retain(|t| !t.is_finished());
         let mut hit = false;
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
-            if let Done::Listed(all, _) | Done::Changed(Ok(all)) = done {
-                self.ext.installed = all;
-                self.check_extensions_at(Instant::now(), true);
+            match done {
+                // It says nothing about what is installed.
+                Done::Listed(all, why) if all.is_empty() && !why.is_empty() => {
+                    self.list_failed(&why[0]);
+                }
+                Done::Listed(all, _) | Done::Changed(Ok(all)) => {
+                    self.ext.installed = all;
+                    self.check_extensions_at(Instant::now(), true);
+                    if std::mem::take(&mut self.ext.restarting) {
+                        self.say_why_off();
+                    }
+                }
+                Done::Checked(_) | Done::Changed(Err(_)) => {}
             }
         }
         let Some(host) = &self.ext.host else {
@@ -1136,6 +1181,9 @@ mod tests {
         assert!(!care.takes(true, 1, at(1)));
         care.note_key(false, false, at(2));
         assert!(!care.takes(true, 0, at(2)));
+        // Held down since it closed something else.
+        care.note_key(true, true, at(3));
+        assert!(!care.takes(true, 0, at(3)));
     }
 
     /// What another window uninstalled does not start here.
@@ -1158,6 +1206,73 @@ mod tests {
         crate::testing::poll_until(&mut f.ide, |s| s.ext.installed.is_empty());
         tick(&mut f.ide);
         assert!(count_starts() == 1 && f.ide.ext.state == State::Off);
+        // Installed again there: the user can start it without starting the app again.
+        crate::testing::install_hello(&dir);
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(starts(), (2, vec!["openide.hello".to_owned()]));
+    }
+
+    #[cfg(not(feature = "extensions"))]
+    #[test]
+    fn a_build_without_extensions_says_so_only_when_asked() {
+        let mut ide = Fixture::new(&[]).ide;
+        ide.list_extensions();
+        let start = Instant::now();
+        while !ide.pump_ext() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((notice(&ide), ide.extension_status()), ("", None));
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.notice.is_some());
+        assert!(notice(&ide).contains("has no extension support"));
+        assert_eq!(ide.extension_status(), None);
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn a_list_that_cannot_be_read_once_does_not_turn_extensions_off() {
+        let mut f = with(vec![]);
+        let dir = f.ide.cfg_path.with_file_name("extensions");
+        crate::testing::install_hello(&dir);
+        f.ide.list_extensions();
+        crate::testing::poll_until(&mut f.ide, |s| !s.ext.installed.is_empty());
+        tick(&mut f.ide);
+        f.answer(ALLOW);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        let list = dir.join("extensions.json");
+        let good = fs::read(&list).unwrap();
+        fs::write(&list, "{").unwrap();
+        f.run(RESTART);
+        let stopped = |s: &Ide| matches!(s.ext.state, State::Stopped(_));
+        crate::testing::poll_until(&mut f.ide, stopped);
+        assert_eq!(
+            notice(&f.ide),
+            "Extensions stopped: The list of extensions, extensions.json, cannot be read. Run \"Restart Extension Host\" to try again."
+        );
+        assert_eq!(f.ide.extension_status().unwrap(), "Extensions stopped");
+        assert_eq!(f.ide.ext.installed.len(), 1);
+        // Nothing but the user tries again.
+        assert!(f.ide.save_cfg());
+        tick(&mut f.ide);
+        assert!(stopped(&f.ide) && count_starts() == 1);
+        fs::write(&list, &good).unwrap();
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 2);
+
+        // The same for the first list of the app.
+        fs::write(&list, "{").unwrap();
+        let mut ide = Ide::new(f.ide.cfg_path.clone());
+        ide.ext.start = fake_start;
+        ide.ext.find = f.ide.ext.find;
+        ide.open_start(None);
+        crate::testing::poll_until(&mut ide, stopped);
+        fs::write(&list, &good).unwrap();
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 3);
     }
 
     #[test]
