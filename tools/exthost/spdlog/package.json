@@ -1,0 +1,8 @@
+{
+  "name": "@vscode/spdlog",
+  "version": "0.15.8",
+  "description": "OpenIDE's own: the part of @vscode/spdlog that the extension host uses, without native code.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js"
+}

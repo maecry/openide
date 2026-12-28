@@ -12,6 +12,7 @@ mod doc;
 mod editor;
 mod editor_page;
 mod explorer;
+mod ext;
 mod file_ops;
 mod find;
 mod follow;
