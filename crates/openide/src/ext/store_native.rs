@@ -1,0 +1,417 @@
+//! Reads, unpacks and removes extensions with RSCode's crates. A package is what somebody else made, and
+//! other programs can write in the folder: nothing here is taken as it is.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::slice;
+use std::sync::Arc;
+
+use exthost::extension_management::UserExtensions;
+use exthost::extension_validator::{is_engine_valid, validate_extension_manifest};
+use exthost::scan::scan_extension;
+use exthost::zip::{Archive, Entry};
+use openide_agent::workspace::valid_name;
+use serde_json::{Map, Value, json};
+
+use super::runtime::VSCODE;
+use super::store::{Contributed, Done, Installed, Job, Package};
+use crate::agent_panel::visible;
+
+const MB: u64 = 1024 * 1024;
+const MAX_PACKAGE: u64 = 200 * MB;
+const MAX_UNPACKED: u64 = 1024 * MB;
+const MAX_ENTRIES: usize = 50_000;
+/// Of each JSON file, and of what translating puts into a manifest.
+const MAX_JSON: u64 = 4 * MB;
+const MAX_INSTALLED: usize = 200;
+const MAX_COMMANDS: usize = 1000;
+/// Of the id of a command, in bytes.
+const MAX_ID: usize = 256;
+/// Of a publisher, a name or a version.
+const MAX_PART: usize = 128;
+/// Characters shown of a name or a title, and of a longer text.
+const MAX_NAME: usize = 200;
+const MAX_TEXT: usize = 500;
+
+const DAMAGED: &str = "The package is damaged.";
+
+/// `dir` is the folder `extensions`.
+pub fn run(dir: &Path, job: Job) -> Done {
+    match job {
+        Job::List => {
+            let (all, why) = guarded(|| list(dir)).unwrap_or_else(|why| (Vec::new(), vec![why]));
+            Done::Listed(all, why)
+        }
+        Job::Check(file) => Done::Checked(guarded(|| check(&file).map(Box::new))),
+        Job::Install(package) => Done::Changed(guarded(|| install(dir, *package))),
+        Job::Uninstall(id) => Done::Changed(guarded(|| uninstall(dir, &id))),
+    }
+}
+
+/// Deletes the folders of what was uninstalled or replaced. For the start of the app: until its end a
+/// host may use them.
+pub fn clean_up(dir: &Path) {
+    let Ok(marked) = read(&dir.join(".obsolete"), MAX_JSON) else {
+        return;
+    };
+    let marked: Map<String, Value> =
+        serde_json::from_slice(&marked.unwrap_or_default()).unwrap_or_default();
+    // The crate deletes what these names lead to.
+    if marked.keys().all(|name| is_name(name)) {
+        guarded(|| user(dir).clean_up().map_err(why)).ok();
+    }
+}
+
+/// The crates index and `expect` in places. The error is one line, fit to be shown.
+fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let done = catch_unwind(AssertUnwindSafe(work));
+    done.unwrap_or_else(|_| Err(DAMAGED.into()))
+        .map_err(|why| line(&why, MAX_TEXT))
+}
+
+fn why(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+/// The first `max` characters as one line.
+fn line(text: &str, max: usize) -> String {
+    let start: String = text.chars().take(max).collect();
+    let words: Vec<_> = start.split_whitespace().collect();
+    visible(&words.join(" ")).chars().take(max).collect()
+}
+
+fn user(dir: &Path) -> UserExtensions {
+    UserExtensions::new(dir.to_owned(), VSCODE)
+}
+
+/// `None` if there is no such file.
+fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let mut bytes = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(max + 1).read_to_end(&mut bytes));
+    match read {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read: {e}", path.display())),
+        Ok(_) if bytes.len() as u64 > max => Err(too_large(&path.display().to_string(), max)),
+        Ok(_) => Ok(Some(bytes)),
+    }
+}
+
+fn too_large(name: &str, max: u64) -> String {
+    format!("{name} is larger than {} MB.", max / MB)
+}
+
+/// Whether this is the name of one thing in a folder, and of nothing elsewhere.
+fn is_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\']) && valid_name(OsStr::new(name))
+}
+
+// ---- What is installed ----
+
+/// The crate's own `scan` takes every folder for installed if there is no `extensions.json`, and
+/// follows an entry anywhere on the disk.
+fn entries(dir: &Path) -> Result<Vec<Value>, String> {
+    let text = read(&dir.join("extensions.json"), MAX_JSON)?.unwrap_or_default();
+    if text.trim_ascii().is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = serde_json::from_slice(&text);
+    list.map_err(|_| "The list of extensions, extensions.json, cannot be read.".into())
+}
+
+/// The folder of an entry, if it is one in `extensions`.
+fn place(entry: &Value) -> Option<&str> {
+    let name = entry["relativeLocation"].as_str();
+    name.filter(|name| is_name(name))
+}
+
+fn list(dir: &Path) -> Result<(Vec<Installed>, Vec<String>), String> {
+    let (mut all, mut left_out) = (Vec::<Installed>::new(), Vec::new());
+    let entries = entries(dir)?;
+    for entry in entries.iter().take(MAX_INSTALLED) {
+        match guarded(|| installed(dir, entry)) {
+            Ok(one) if all.iter().any(|other| other.id == one.id) => {
+                left_out.push(format!("{} is in extensions.json twice.", one.id));
+            }
+            Ok(one) => all.push(one),
+            Err(why) => {
+                let id = entry["identifier"]["id"].as_str().unwrap_or("An entry");
+                left_out.push(format!("{} is left out: {why}", line(id, MAX_NAME)));
+            }
+        }
+    }
+    if let more @ 1.. = entries.len().saturating_sub(MAX_INSTALLED) {
+        left_out.push(format!("{more} more than {MAX_INSTALLED} are left out."));
+    }
+    Ok((all, left_out))
+}
+
+fn installed(dir: &Path, entry: &Value) -> Result<Installed, String> {
+    let name = place(entry).ok_or("It does not name a folder in extensions.")?;
+    let folder = dir.join(name);
+    let real = |path: &Path| path.canonicalize().map_err(|e| format!("{name}: {e}"));
+    if real(&folder)?.parent() != Some(&real(dir)?) {
+        return Err(format!("{name} leads out of the folder extensions."));
+    }
+    // Before the crate reads them without a limit.
+    manifest(|file| read(&folder.join(file), MAX_JSON))?;
+    let mut scanned = scan_extension(&folder, false).map_err(why)?;
+    let id = scanned.id.to_lowercase();
+    if entry["identifier"]["id"].as_str().map(str::to_lowercase) != Some(id.clone()) {
+        return Err(format!("{name} holds {id}."));
+    }
+    if let Some(all) = Arc::make_mut(&mut scanned.description).as_object_mut() {
+        all.remove("__metadata");
+        // Not through the crate's `ProposedApi`, which leaves all of it to an extension that has the
+        // name of one of Microsoft's.
+        if all.contains_key("enabledApiProposals") {
+            all.insert("enabledApiProposals".into(), json!([]));
+        }
+    }
+    let manifest = scanned.description.clone();
+    let text = |key: &str, max| line(manifest[key].as_str().unwrap_or_default(), max);
+    Ok(Installed {
+        id,
+        name: shown_name(&manifest),
+        version: text("version", MAX_PART),
+        publisher: text("publisher", MAX_PART),
+        about: text("description", MAX_TEXT),
+        folder,
+        has_code: scanned.has_code(),
+        commands: commands(&manifest),
+        manifest,
+    })
+}
+
+fn shown_name(manifest: &Value) -> String {
+    let name = |key: &str| line(manifest[key].as_str().unwrap_or_default(), MAX_NAME);
+    Some(name("displayName"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| name("name"))
+}
+
+fn commands(manifest: &Value) -> Vec<Contributed> {
+    let all = &manifest["contributes"]["commands"];
+    // One alone needs no list.
+    let all = all.as_array().map_or(slice::from_ref(all), Vec::as_slice);
+    let text = |v: &Value| line(v.as_str().or(v["value"].as_str()).unwrap_or(""), MAX_NAME);
+    let command = |c: &Value| {
+        let id = c["command"].as_str();
+        let id = id.filter(|id| !id.is_empty() && id.len() <= MAX_ID)?;
+        let (category, mut title) = (text(&c["category"]), text(&c["title"]));
+        if title.is_empty() {
+            return None;
+        }
+        if !category.is_empty() {
+            title = line(&format!("{category}: {title}"), MAX_NAME);
+        }
+        let id = id.to_owned();
+        Some(Contributed { id, title })
+    };
+    all.iter().take(MAX_COMMANDS).filter_map(command).collect()
+}
+
+// ---- A manifest ----
+
+/// As it is in the file, and translated. `read` gives a file beside it, within `MAX_JSON`.
+fn manifest(
+    read: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+) -> Result<(Value, Value), String> {
+    let text = read("package.json")?.ok_or("It has no package.json.")?;
+    let raw = serde_json::from_slice(&text).map_err(|_| "Its package.json is not valid JSON.")?;
+    sound(&raw)?;
+    // The files that the crate takes for English, which is what it is told.
+    let mut words = Map::new();
+    for file in ["package.nls.json", "package.nls.en.json"] {
+        let more = read(file)?.and_then(|text| serde_json::from_slice(&text).ok());
+        let Some(Value::Object(more)) = more else {
+            break;
+        };
+        words.extend(more);
+    }
+    let mut shown = raw.clone();
+    if !translate(&mut shown, &words, &mut (MAX_JSON as usize)) {
+        return Err("Its translations are too long.".into());
+    }
+    // The crate translates every text, also the name of the program.
+    sound(&shown)?;
+    Ok((raw, shown))
+}
+
+/// Puts the words in as the crate does, which has no limit. False once they are longer than `room`.
+fn translate(value: &mut Value, words: &Map<String, Value>, room: &mut usize) -> bool {
+    match value {
+        Value::String(text) => {
+            let key = text.strip_prefix('%').and_then(|t| t.strip_suffix('%'));
+            let word = key.and_then(|key| words.get(key));
+            let word = word.and_then(|word| word.as_str().or(word["message"].as_str()));
+            if let Some(word) = word {
+                let Some(left) = room.checked_sub(word.len()) else {
+                    return false;
+                };
+                *room = left;
+                *text = word.to_owned();
+            }
+            true
+        }
+        Value::Array(all) => all.iter_mut().all(|v| translate(v, words, room)),
+        Value::Object(all) => all.values_mut().all(|v| translate(v, words, room)),
+        _ => true,
+    }
+}
+
+/// Whether we take an extension with this manifest.
+fn sound(manifest: &Value) -> Result<(), String> {
+    let part = |key: &str| {
+        let text = manifest[key].as_str().unwrap_or_default();
+        let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        let good = !text.is_empty() && text.len() <= MAX_PART && text.chars().all(fits);
+        let wrong = || format!("Its {key} is missing or not one that can be used.");
+        good.then_some(text).ok_or_else(wrong)
+    };
+    let id = format!("{}.{}", part("publisher")?, part("name")?);
+    if let Some(engine) = manifest["engines"]["vscode"].as_str()
+        && !is_engine_valid(engine, VSCODE, None)
+    {
+        let engine = line(engine, 50);
+        return Err(format!(
+            "It needs VS Code {engine}. OpenIDE runs extensions for {VSCODE}."
+        ));
+    }
+    validate_extension_manifest(VSCODE, None, manifest, false)?;
+    let version = manifest["version"].as_str().unwrap_or_default();
+    // The name of its folder. The crate has rules of its own for that too.
+    let folder = format!("{id}-{version}");
+    let odd = folder.starts_with('.') || folder.contains("..");
+    if odd || version.len() > MAX_PART || version.contains(char::is_whitespace) || !is_name(&folder)
+    {
+        return Err("Its version or name is not one that can be used.".into());
+    }
+    if let Some(main) = manifest["main"].as_str()
+        && (main.contains(':')
+            || main.starts_with(['/', '\\'])
+            || main.split(['/', '\\']).any(|part| part == ".."))
+    {
+        return Err("Its program is outside its folder.".into());
+    }
+    if manifest.get("rscodeWasm").is_some() {
+        return Err("It is made for RSCode.".into());
+    }
+    // The crate writes into it.
+    if manifest.get("__metadata").is_some_and(|v| !v.is_object()) {
+        return Err(DAMAGED.into());
+    }
+    Ok(())
+}
+
+// ---- Packages ----
+
+fn check(file: &Path) -> Result<Package, String> {
+    let bytes = read(file, MAX_PACKAGE)?.ok_or("The file is not there.")?;
+    let archive = Archive::open(bytes).map_err(|e| format!("Not a VSIX file: {e:#}"))?;
+    names_and_sizes(&archive.entries)?;
+    let (raw, shown) = manifest(|name| {
+        // In other letters it would be the same file once unpacked.
+        let name = format!("extension/{name}");
+        let same = |e: &&Entry| e.name.eq_ignore_ascii_case(&name);
+        let Some(entry) = archive.entries.iter().find(same) else {
+            return Ok(None);
+        };
+        if entry.size() as u64 > MAX_JSON {
+            return Err(too_large(&name, MAX_JSON));
+        }
+        archive.read(entry).map(Some).map_err(why)
+    })?;
+    let text = |key: &str| shown[key].as_str().unwrap_or_default().to_owned();
+    // As the crate makes it, which does not translate it.
+    let id = |key: &str| raw[key].as_str().unwrap_or_default().to_lowercase();
+    Ok(Package {
+        id: format!("{}.{}", id("publisher"), id("name")),
+        name: shown_name(&shown),
+        version: line(&text("version"), MAX_PART),
+        publisher: text("publisher"),
+        archive: Box::new((archive, raw)),
+    })
+}
+
+/// Looks at all of it before a byte is written.
+fn names_and_sizes(entries: &[Entry]) -> Result<(), String> {
+    if entries.len() > MAX_ENTRIES {
+        return Err("The package holds more than 50,000 files.".into());
+    }
+    let sum = |size: fn(&Entry) -> usize| {
+        let sizes = entries.iter().map(|e| size(e) as u64);
+        sizes.fold(0, u64::saturating_add)
+    };
+    if sum(Entry::size) > MAX_UNPACKED {
+        return Err("The package is larger than 1 GB once unpacked.".into());
+    }
+    // More than the file has: many entries that share their data, each of which takes its time.
+    if sum(Entry::compressed_size) > MAX_PACKAGE {
+        return Err("The package holds more than 200 MB of packed files.".into());
+    }
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let name = entry.name.strip_suffix('/').unwrap_or(&entry.name);
+        if name.contains(':') || !name.split('/').all(is_name) {
+            return Err(format!("The package holds a file with a bad name: {name}"));
+        }
+        let small = name.to_lowercase();
+        if small == "extension/extension.toml" {
+            return Err("The package is one for Zed.".into());
+        }
+        if !seen.insert(small) {
+            return Err(format!("The package holds a file twice: {name}"));
+        }
+    }
+    Ok(())
+}
+
+// ---- Changes ----
+
+fn install(dir: &Path, package: Package) -> Result<Vec<Installed>, String> {
+    let archive = package.archive.downcast::<(Archive, Value)>();
+    let (archive, manifest) = *archive.map_err(|_| DAMAGED)?;
+    if before_change(dir, &package.id)? >= MAX_INSTALLED {
+        return Err(format!(
+            "{MAX_INSTALLED} extensions are installed. Uninstall one first."
+        ));
+    }
+    let done = user(dir).install_archive(&archive, &manifest);
+    done.map_err(why)?;
+    Ok(list(dir)?.0)
+}
+
+fn uninstall(dir: &Path, id: &str) -> Result<Vec<Installed>, String> {
+    before_change(dir, id)?;
+    user(dir).uninstall(id).map_err(why)?;
+    Ok(list(dir)?.0)
+}
+
+/// Makes the list ready for the crate, and says how many others are in it.
+fn before_change(dir: &Path, id: &str) -> Result<usize, String> {
+    let file = dir.join("extensions.json");
+    // Without a list the crate would take in every folder that is there.
+    let made = fs::create_dir_all(dir).and_then(|()| File::create_new(&file)?.write_all(b"[]"));
+    if let Err(e) = made
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(format!("{} cannot be written: {e}", file.display()));
+    }
+    let entries = entries(dir)?;
+    let same = |entry: &&Value| {
+        let other = entry["identifier"]["id"].as_str();
+        other.is_some_and(|other| other.eq_ignore_ascii_case(id))
+    };
+    // The crate looks at what the old entry names, and a look at a path of another computer sends
+    // the user's credentials there.
+    if entries.iter().filter(same).any(|e| place(e).is_none()) {
+        return Err(format!(
+            "extensions.json names a folder elsewhere for {id}."
+        ));
+    }
+    Ok(entries.iter().filter(|e| !same(e)).count())
+}

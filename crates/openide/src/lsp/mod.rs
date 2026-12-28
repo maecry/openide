@@ -1071,6 +1071,25 @@ mod tests {
         }
     }
 
+    /// The same for extensions.
+    #[test]
+    fn an_answer_about_extensions_counts_only_as_the_file_has_it() {
+        let mut f = Fixture::new(&[]);
+        let mut cfg = f.ide.cfg.clone();
+        cfg.extension_folders = [("a".to_owned(), true), ("b".to_owned(), true)].into();
+        cfg.save(&f.ide.cfg_path).unwrap();
+        f.ide.load_cfg();
+        assert_eq!(f.ide.cfg.extension_folders.len(), 2);
+        cfg.extension_folders.remove("a");
+        cfg.save(&f.ide.cfg_path).unwrap();
+        f.ide.use_model("P", "m");
+        assert_eq!(f.ide.cfg.extension_folders, cfg.extension_folders);
+        assert_eq!(saved(&f).extension_folders, cfg.extension_folders);
+        fs::write(&f.ide.cfg_path, "{ half").unwrap();
+        assert!(!f.ide.save_cfg());
+        assert!(f.ide.cfg.extension_folders.is_empty());
+    }
+
     #[test]
     fn a_settings_file_that_was_broken_since_is_not_written_over() {
         let mut f = installed(&["a.rs"], &["rust-analyzer"]);

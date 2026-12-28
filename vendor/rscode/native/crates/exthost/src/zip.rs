@@ -1,3 +1,4 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! Reads a zip archive as base/node/zip.ts does through yauzl: stored and deflated entries, CRC checked, and
 //! `extract` with its `sourcePath` filter and the check that keeps entries inside the target folder.
 
@@ -15,6 +16,18 @@ pub struct Entry {
     compressed_size: usize,
     size: usize,
     header_offset: usize,
+}
+
+impl Entry {
+    /// Its size once unpacked, as the archive says.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Its size in the archive, as the archive says.
+    pub fn compressed_size(&self) -> usize {
+        self.compressed_size
+    }
 }
 
 pub struct Archive {

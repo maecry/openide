@@ -3,8 +3,9 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -662,17 +663,26 @@ impl Ide {
         providers.filter_map(|p| p.key_env.clone()).collect()
     }
 
+    fn agent_workspace(&self, folder: &Path) -> io::Result<Workspace> {
+        let mut ws = Workspace::new(folder)?;
+        let beside = |name| self.cfg_path.with_file_name(name);
+        ws.keep_from_agent([
+            self.cfg_path.clone(),
+            Config::temp(&self.cfg_path),
+            self.keys_path(),
+            beside("extensions"),
+            beside("extensions-data"),
+        ]);
+        Ok(ws)
+    }
+
     /// False if nothing was started.
     fn run_agent(&mut self, text: Option<String>) -> bool {
         let Some(folder) = self.folder.as_ref().filter(|_| !self.agent.running) else {
             return false;
         };
-        let ws = match Workspace::new(folder) {
-            Ok(mut ws) => {
-                let tmp = Config::temp(&self.cfg_path);
-                ws.keep_from_agent([self.cfg_path.clone(), tmp, self.keys_path()]);
-                ws
-            }
+        let ws = match self.agent_workspace(folder) {
+            Ok(ws) => ws,
             Err(e) => {
                 self.notice = Some(format!("Could not open {}: {e}", folder.display()));
                 return false;
@@ -1123,6 +1133,7 @@ mod tests {
     use openide_agent::agent::ScriptedLlm;
     use openide_agent::config::{ActiveModel, Provider};
     use openide_agent::llm::{Message, Request, ToolCall};
+    use openide_agent::tools::plan_write;
     use rune_kit::diff::LineKind;
     use std::fs;
 
@@ -1988,6 +1999,23 @@ mod tests {
             assert!(said, "{file}");
         }
         assert!(!dir.path().join("keybindings.json").exists());
+    }
+
+    /// What is in there runs, or tells what runs.
+    #[test]
+    fn the_agent_cannot_write_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ide = Ide::new(dir.path().join("config.json"));
+        let ws = ide.agent_workspace(dir.path()).unwrap();
+        for file in [
+            "extensions/extensions.json",
+            "extensions/me.first-1.0.0/main.js",
+            "extensions-data/User/settings.json",
+        ] {
+            let refused = plan_write(&ws, file, "x").err().unwrap();
+            assert!(refused.contains("own settings"), "{file}: {refused}");
+        }
+        assert!(plan_write(&ws, "extensions.txt", "x").is_ok());
     }
 
     #[test]

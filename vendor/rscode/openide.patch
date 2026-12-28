@@ -145,6 +145,29 @@ index 6d14879..54a6e3e 100644
      }
  
      #[test]
+diff --git a/native/crates/exthost/src/extension_management.rs b/native/crates/exthost/src/extension_management.rs
+index 9c10a1b..62daf0e 100644
+--- a/native/crates/exthost/src/extension_management.rs
++++ b/native/crates/exthost/src/extension_management.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! The user extensions folder: `extensions.json` as extensionsProfileScannerService.ts keeps it, the `.obsolete`
+ //! list and `.vsctmp` folders of extensionManagementService.ts `ExtensionsScanner`, and the install and uninstall
+ //! tasks of a VSIX (`InstallExtensionInProfileTask`, `UninstallExtensionInProfileTask`).
+@@ -85,7 +86,12 @@ impl UserExtensions {
+     /// replacing other versions. Returns the installed extension as the host gets it.
+     pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
+         let (archive, manifest) = read_vsix(vsix)?;
+-        self.install(&manifest, None, |temp| archive.extract("extension", temp))
++        self.install_archive(&archive, &manifest)
++    }
++
++    /// `install_vsix` for a package that is read already. `manifest` is its `extension/package.json`.
++    pub fn install_archive(&self, archive: &Archive, manifest: &Value) -> anyhow::Result<ScannedExtension> {
++        self.install(manifest, None, |temp| archive.extract("extension", temp))
+     }
+ 
+     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
 diff --git a/native/crates/exthost/src/extension_management/tests.rs b/native/crates/exthost/src/extension_management/tests.rs
 index a1c59b1..e7a40c3 100644
 --- a/native/crates/exthost/src/extension_management/tests.rs
@@ -320,6 +343,34 @@ index 28370f2..57ceafe 100644
  }
  
  fn get(url: &str, previous: Option<&Arc<Snapshot>>, limit: u64) -> Result<ureq::http::Response<ureq::Body>> {
+diff --git a/native/crates/exthost/src/zip.rs b/native/crates/exthost/src/zip.rs
+index 7b69e99..e1cc8f9 100644
+--- a/native/crates/exthost/src/zip.rs
++++ b/native/crates/exthost/src/zip.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! Reads a zip archive as base/node/zip.ts does through yauzl: stored and deflated entries, CRC checked, and
+ //! `extract` with its `sourcePath` filter and the check that keeps entries inside the target folder.
+ 
+@@ -17,6 +18,18 @@ pub struct Entry {
+     header_offset: usize,
+ }
+ 
++impl Entry {
++    /// Its size once unpacked, as the archive says.
++    pub fn size(&self) -> usize {
++        self.size
++    }
++
++    /// Its size in the archive, as the archive says.
++    pub fn compressed_size(&self) -> usize {
++        self.compressed_size
++    }
++}
++
+ pub struct Archive {
+     bytes: Vec<u8>,
+     pub entries: Vec<Entry>,
 diff --git a/port/product.json b/port/product.json
 index 3e52024..f771775 100644
 --- a/port/product.json

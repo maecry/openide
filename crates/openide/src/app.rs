@@ -582,6 +582,7 @@ impl Ide {
                 // Every answer is on the disk already, so what is not there was taken away since, and
                 // must not come back: it lets programs run.
                 self.cfg.language_server_folders = disk.language_server_folders;
+                self.cfg.extension_folders = disk.extension_folders;
                 self.check_servers();
                 self.cfg.save_changes(&self.cfg_was, &self.cfg_path)
             }
@@ -601,11 +602,12 @@ impl Ide {
     /// While the settings file cannot be read, nobody knows which folders it still allows.
     fn forget_folders(&mut self) {
         self.cfg.language_server_folders.clear();
+        self.cfg.extension_folders.clear();
         self.check_servers();
     }
 
     /// Takes in the settings file, which was saved as a text. While it cannot be read, the settings
-    /// but `language_server_folders` stay as they are and are not written over it.
+    /// but the folders that may run something stay as they are and are not written over it.
     pub fn load_cfg(&mut self) {
         let read = Config::load(&self.cfg_path);
         // What else the notice says, such as which file could not be saved, stays.

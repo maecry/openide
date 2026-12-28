@@ -1,3 +1,4 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! The user extensions folder: `extensions.json` as extensionsProfileScannerService.ts keeps it, the `.obsolete`
 //! list and `.vsctmp` folders of extensionManagementService.ts `ExtensionsScanner`, and the install and uninstall
 //! tasks of a VSIX (`InstallExtensionInProfileTask`, `UninstallExtensionInProfileTask`).
@@ -85,7 +86,12 @@ impl UserExtensions {
     /// replacing other versions. Returns the installed extension as the host gets it.
     pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
         let (archive, manifest) = read_vsix(vsix)?;
-        self.install(&manifest, None, |temp| archive.extract("extension", temp))
+        self.install_archive(&archive, &manifest)
+    }
+
+    /// `install_vsix` for a package that is read already. `manifest` is its `extension/package.json`.
+    pub fn install_archive(&self, archive: &Archive, manifest: &Value) -> anyhow::Result<ScannedExtension> {
+        self.install(manifest, None, |temp| archive.extract("extension", temp))
     }
 
     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,

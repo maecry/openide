@@ -24,6 +24,8 @@ All are in `openide.patch`, and each changed file says so in its first line, but
 | `exthost/src/request/windows.rs` | the user agent is `OpenIDE` |
 | `exthost/src/stores/static_registry.rs` | the registry's state is in `.openide/registries` |
 | `exthost/src/lib.rs` | the program's name on a Mac, and the text about a Bun that cannot run, and their tests |
+| `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking |
+| `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already |
 | `exthost/src/{extension_management,extension_validator}/tests.rs` | our name in the expected texts |
 | `config/src/service.rs` | only `.vscode` holds a folder's settings; one test in place of two |
 | `config/src/registry.rs` | our name in a description |
@@ -36,7 +38,7 @@ Edit the files here, then, from the root of the repository, with `<rscode>` and 
 
 ```sh
 python -I tools/vendor_rscode.py <rscode> <vscode> --check   # names what you changed, and fills target/vendor-rscode
-git -C target/vendor-rscode --work-tree=../../vendor/rscode diff --output=../../vendor/rscode/openide.patch
+git -C target/vendor-rscode --work-tree=../../vendor/rscode diff --default-prefix --output=../../vendor/rscode/openide.patch
 python -I tools/vendor_rscode.py <rscode> <vscode> --check   # says nothing now
 ```
 
@@ -49,7 +51,7 @@ Without `--check` the script puts back what `openide.patch` says, and an edit th
 2. Change the two constants in `tools/vendor_rscode.py`, the table above and `exthost.json`.
 3. Run the script. If a part of `openide.patch` does not fit, it stops and leaves this folder alone. The rest is applied in
    `target/vendor-rscode`, with the parts that were rejected in `*.rej`. Mend the files there, delete the `*.rej`, then
-   `git -C target/vendor-rscode diff --output=../../vendor/rscode/openide.patch`, and run the script again.
+   `git -C target/vendor-rscode diff --default-prefix --output=../../vendor/rscode/openide.patch`, and run the script again.
 4. Build the bundle again (`tools/exthost.py`) **in the same commit**: crates and bundle speak one protocol.
 5. Run the tests of the app and those below, and try a real extension: install, start, a command, the Output panel.
 

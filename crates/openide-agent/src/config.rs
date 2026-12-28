@@ -202,6 +202,10 @@ pub struct Config {
     /// Whether language servers may run in a folder, by its real path. One that is not here was not
     /// asked about.
     pub language_server_folders: BTreeMap<String, bool>,
+    /// The same for extensions.
+    pub extension_folders: BTreeMap<String, bool>,
+    /// By their ids, in small letters.
+    pub disabled_extensions: Vec<String>,
 }
 
 impl Config {
@@ -297,13 +301,13 @@ fn merge(was: &Map<String, Value>, is: &Map<String, Value>, disk: &mut Map<Strin
         };
         match (key.as_str(), was.get(key), new, disk.get_mut(key)) {
             (
-                "editor" | "language_server_folders",
+                "editor" | "language_server_folders" | "extension_folders",
                 Some(Value::Object(was)),
                 Value::Object(is),
                 Some(Value::Object(disk)),
             ) => merge(was, is, disk),
             (
-                "providers" | "models",
+                "providers" | "models" | "disabled_extensions",
                 Some(Value::Array(was)),
                 Value::Array(is),
                 Some(Value::Array(disk)),
@@ -315,7 +319,7 @@ fn merge(was: &Map<String, Value>, is: &Map<String, Value>, disk: &mut Map<Strin
     }
 }
 
-/// The same for providers, each of which is known by its name, and for names of models.
+/// The same for providers, each of which is known by its name, and for names of models and extensions.
 fn merge_list(was: &[Value], is: &[Value], disk: &[Value]) -> Vec<Value> {
     fn find<'a>(list: &'a [Value], entry: &Value) -> Option<&'a Value> {
         let name = |v: &'a Value| v.get("name").unwrap_or(v);
@@ -513,6 +517,7 @@ mod tests {
         let old = r#"{"providers":[{"name":"A"}],"dark":true,"editor":{"tab_size":2}}"#;
         let config = load(old).unwrap();
         assert!(config.language_servers.is_empty() && config.language_server_folders.is_empty());
+        assert!(config.extension_folders.is_empty() && config.disabled_extensions.is_empty());
         assert_eq!((config.providers.len(), config.editor.tab_size), (1, 2));
         // And an entry that says only what it must.
         let own = r#"{"language_servers":[{"command":"x","extensions":["rs"]}]}"#;
@@ -711,6 +716,49 @@ mod tests {
         assert_eq!(
             read(),
             json!({"last_folder": "ours", "open_files": [], "active_file": null})
+        );
+    }
+
+    #[test]
+    fn an_answer_taken_from_the_file_does_not_come_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let was = Config {
+            extension_folders: [("a".into(), true), ("b".into(), true)].into(),
+            ..Config::default()
+        };
+        was.save(&path).unwrap();
+        let mut disk = was.clone();
+        disk.extension_folders.remove("a");
+        disk.extension_folders.insert("theirs".into(), false);
+        disk.save(&path).unwrap();
+        let mut is = was.clone();
+        is.dark = Some(true);
+        is.extension_folders.insert("ours".into(), true);
+        is.save_changes(&was, &path).unwrap();
+        let want = [("b", true), ("ours", true), ("theirs", false)];
+        let want = want.map(|(folder, allow)| (folder.to_owned(), allow));
+        assert_eq!(Config::load(&path).unwrap().extension_folders, want.into());
+    }
+
+    #[test]
+    fn a_disable_of_another_window_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let disabled = |ids: &[&str]| Config {
+            disabled_extensions: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..Config::default()
+        };
+        // This window enables one and disables one, the other did so with others.
+        let was = disabled(&["me.a", "me.b", "me.c"]);
+        disabled(&["me.a", "me.b", "me.theirs"])
+            .save(&path)
+            .unwrap();
+        let is = disabled(&["me.b", "me.c", "me.ours"]);
+        is.save_changes(&was, &path).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().disabled_extensions,
+            ["me.b", "me.ours", "me.theirs"]
         );
     }
 
