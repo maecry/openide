@@ -104,6 +104,8 @@ fn of_extensions(s: &Ide, k: &Kit) -> El {
         // Each has 8 points or more within it.
         .gap(2.0)
         .center_y()
+        // For the ring around the one with the keyboard.
+        .px(3.0)
         .clip_x()
         .on_layout_tx(|s: &mut Ide, [x, _, w, _], tx| {
             s.place_items(tx, |items| items.room = [x, x + w]);
