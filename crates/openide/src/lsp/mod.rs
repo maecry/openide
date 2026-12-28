@@ -534,8 +534,12 @@ impl Ide {
         }
     }
 
-    /// What the notice says already may be about a file that was not saved.
+    /// What the notice says already may be about a file that was not saved. It says nothing twice.
     pub fn add_notice(&mut self, said: String) {
+        let was = self.notice.as_deref().unwrap_or_default();
+        if format!("\n{was}\n").contains(&format!("\n{said}\n")) {
+            return;
+        }
         let all = [self.notice.take(), Some(said)].into_iter().flatten();
         self.notice = Some(all.collect::<Vec<_>>().join("\n"));
     }

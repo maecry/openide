@@ -18,6 +18,7 @@ use openide_agent::workspace::Workspace;
 use crate::agent_panel::visible;
 use crate::app::{Confirm, EDITOR, Effect, Ide, Overlay, name};
 use crate::doc::{Eol, MAX_LEN, normalise};
+use crate::ext;
 use crate::file_ops::rename_new;
 #[cfg(windows)]
 use crate::file_ops::wide;
@@ -697,10 +698,16 @@ fn change_file(
 pub fn is_behind_link(root: &Path, path: &Path) -> bool {
     let mut at = root.to_owned();
     path.strip_prefix(root).is_ok_and(|rest| {
-        rest.iter().any(|part| {
+        for part in rest {
             at.push(part);
-            at.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
-        })
+            match at.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => return true,
+                // Nothing is below what is not there.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                _ => {}
+            }
+        }
+        false
     })
 }
 
@@ -1063,14 +1070,18 @@ impl Ide {
 
     /// Whether a job runs that must not be broken off by closing the window or the folder.
     pub fn unfinished(&self) -> bool {
-        self.rewriting() || self.scm.busy.is_some()
+        self.rewriting() || self.scm.busy.is_some() || self.ext.is_changing()
     }
 
     /// `unfinished`, and says so.
     pub fn refuse_unfinished(&mut self) -> bool {
         let busy = self.unfinished();
         if busy {
-            let what = if self.rewriting() { BUSY } else { COMMITTING };
+            let what = match self.scm.busy {
+                _ if self.rewriting() => BUSY,
+                Some(_) => COMMITTING,
+                None => ext::view::CHANGING,
+            };
             self.notice = Some(what.to_owned());
         }
         busy

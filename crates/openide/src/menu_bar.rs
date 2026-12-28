@@ -108,6 +108,7 @@ const MENUS: [Entry; 7] = [
             "workbench.view.explorer",
             "workbench.action.findInFiles",
             "workbench.view.scm",
+            "workbench.view.extensions",
             "workbench.action.chat.open",
             LINE,
             problems::SHOW,

@@ -63,7 +63,7 @@ pub const EDITOR: &str = "editor/code";
 
 /// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
 /// goes to the editor.
-const KEEPS: [&str; 11] = [
+const KEEPS: [&str; 13] = [
     "explorer/tree",
     terminal_view::VIEW,
     "agent/input",
@@ -75,6 +75,8 @@ const KEEPS: [&str; 11] = [
     problems::TREE,
     problems::NONE,
     output::VIEW,
+    ext::view::LIST,
+    ext::view::INSTALL,
 ];
 
 /// More fields that get the keyboard back from a menu, which only passes through.
@@ -207,6 +209,7 @@ pub enum Side {
     Explorer,
     Search,
     Scm,
+    Extensions,
 }
 
 /// The views of the panel at the bottom.
@@ -252,6 +255,8 @@ pub struct Confirm {
 pub enum Effect {
     PickFolder,
     PickFile,
+    /// A package of an extension, to install it.
+    PickVsix,
     /// Ask where the document with this path goes. `Ide::save_as` takes the answer.
     PickSavePath {
         doc: PathBuf,
@@ -959,7 +964,7 @@ impl Ide {
     /// nothing that could take it, and it must not stay in a terminal.
     pub fn go_to_side(&mut self, side: Side) {
         self.show_side(side);
-        if self.folder.is_none() {
+        if self.folder.is_none() && side != Side::Extensions {
             return self.effects.push(Effect::Blur);
         }
         self.effects.push(Effect::Focus(match side {
@@ -969,12 +974,14 @@ impl Ide {
             // Without a row there is no tree, and the keyboard must not stay in the editor.
             Side::Scm if self.scm.status.entries.is_empty() => "scm/refresh",
             Side::Scm => "scm/tree",
+            Side::Extensions => self.extensions_place(),
         }));
     }
 
     /// If what has the keyboard in the side bar is about to leave: Rune would give it to an editor,
     /// of the other group too, and what is typed next would go into that file.
     fn keep_in_side(&mut self) {
+        self.keep_in_extensions();
         let (scm, search) = (&self.scm, &self.search);
         let to = match self.back {
             // Another folder, or none: `leave_side` has seen to it.
@@ -1519,6 +1526,17 @@ impl Ide {
                         }
                     })
                 }
+                Effect::PickVsix => {
+                    let options = FileDialogOptions {
+                        directory: self.folder.clone(),
+                        ..FileDialogOptions::new().filter("VSIX", &["vsix"])
+                    };
+                    tx.open_file(options, |s: &mut Ide, got, _| {
+                        if let Some(path) = s.chosen(got, "file") {
+                            s.install_vsix(path);
+                        }
+                    })
+                }
                 Effect::PickSavePath { doc, then } => {
                     let beside = doc.parent().filter(|_| doc.is_absolute());
                     let options = FileDialogOptions {
@@ -1565,9 +1583,14 @@ impl Ide {
                 }
                 Effect::Blur => tx.blur(),
                 Effect::LeaveSide => {
-                    let views = ["side/explorer", "side/Search", "side/Source Control"];
+                    let views = [
+                        "side/explorer",
+                        "side/Search",
+                        "side/Source Control",
+                        "side/Extensions",
+                    ];
                     // A menu had it since.
-                    let was = ["explorer/", "search/", "scm/"];
+                    let was = ["explorer/", "search/", "scm/", "extensions/"];
                     let at = self.back_at.as_deref().unwrap_or(self.back);
                     let was = was.iter().any(|part| at.starts_with(part));
                     if was || views.iter().any(|view| tx.focus_within(view)) {
@@ -2028,6 +2051,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         Side::Explorer => ("Explorer", None),
         Side::Search => ("Search", Some(search_view::view(s, k, &mut layer))),
         Side::Scm => ("Source Control", Some(scm_view::view(s, k, &mut layer))),
+        Side::Extensions => ("Extensions", Some(ext::view::view(s, k))),
     };
     // There also behind another view: its tree would lose its place if it left. It keeps some height
     // of its own then: Rune warns of a list without any.
@@ -2093,7 +2117,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     typing::view(s, cx, k, &mut layer);
     jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
-        if ext::is_question(c) {
+        if ext::safe_button(c).is_some() {
             s.ext.care.note_shown(Instant::now());
         }
         confirm(c, k, &mut layer);
@@ -2191,6 +2215,13 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
             "openide.side.scm",
             "workbench.view.scm",
         ))
+        .child(side_button(
+            &icons::EXTENSIONS,
+            Side::Extensions,
+            "activity/extensions",
+            "openide.side.extensions",
+            "workbench.view.extensions",
+        ))
         .child(button(
             &icons::SPEECH_BUBBLE,
             s.right.is_open(),
@@ -2217,13 +2248,15 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
 
 fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
     let focus = c.focus;
-    let careful = ext::is_question(c);
+    let safe = ext::safe_button(c);
     let answer = move |s: &mut Ide, id: &str, tx: &mut Tx| {
         let closes = id == "openide.confirm.cancel";
-        if careful && !(s.ext.care).takes(closes, tx.press_clicks(), Instant::now()) {
+        if let Some(safe) = safe
+            && !(s.ext.care).takes(closes, tx.press_clicks(), Instant::now())
+        {
             // The press has moved it.
             if tx.press_clicks() > 0 {
-                tx.focus(ext::SAFE, false);
+                tx.focus(safe, false);
             }
             return;
         }

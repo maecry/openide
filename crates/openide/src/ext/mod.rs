@@ -14,11 +14,12 @@ mod services;
 mod settings_native;
 #[cfg_attr(
     any(not(test), not(feature = "extensions")),
-    expect(dead_code, reason = "nothing shows the list yet")
+    expect(dead_code, reason = "nothing lists the commands yet")
 )]
 mod store;
 #[cfg(feature = "extensions")]
 mod store_native;
+pub mod view;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,12 +37,12 @@ use host::{FromHost, Host, Launch, ToHost};
 use output::Channels;
 pub use runtime::RuntimeDir;
 pub use store::Installed;
-use store::{Done, Job, Store};
+use store::{Job, Package, Store};
 
 #[cfg(feature = "extensions")]
-use native::{console_text, start};
+use native::start;
 #[cfg(not(feature = "extensions"))]
-use off::{clean_up, console_text, run, start};
+use off::{clean_up, run, start};
 #[cfg(feature = "extensions")]
 use store_native::{clean_up, run};
 
@@ -69,6 +70,9 @@ const CALM: Duration = Duration::from_millis(500);
 const ALLOW: &str = "openide.extensions.allow";
 const DENY: &str = "openide.extensions.deny";
 
+/// For a build without the feature `extensions`.
+const NO_SUPPORT: &str = "This build of OpenIDE has no extension support.";
+
 /// Gets the answer to a call. Dropped if the host ends before.
 pub type Then = Box<dyn FnOnce(&mut Ide, Result<Value, String>)>;
 
@@ -80,6 +84,24 @@ pub struct Ext {
     /// nothing but a change tries again.
     runs: Option<Runs>,
     store: Option<Store>,
+    /// What the store does for the user now. Until it is done nothing else is asked of it.
+    pub busy: Option<&'static str>,
+    /// The next list is the end of that. One that was asked for before a change is not.
+    list_ends: bool,
+    /// Since when it is to change what is installed. Until the list is read again after that, no host starts.
+    changing: Option<Instant>,
+    /// The change, until the hosts in `ending` are gone: Windows renames no folder that they have files of open.
+    job: Option<Job>,
+    /// The package that the user is asked about, or will be once no overlay is open.
+    package: Option<Box<Package>>,
+    /// The open question is about that package.
+    asks_install: bool,
+    /// The extension that a button, and then the question, is about.
+    target: Option<String>,
+    /// Why others in the list are left out.
+    left_out: Vec<String>,
+    /// Why there is no list.
+    no_list: Option<String>,
     /// The folder that the open question is about.
     asked: Option<PathBuf>,
     /// The question is to come once no overlay is open. Until it is answered nothing runs.
@@ -90,6 +112,8 @@ pub struct Ext {
     /// something else, or the app ends.
     unsaved: HashMap<PathBuf, (bool, Option<bool>)>,
     pub care: Care,
+    /// The user ran Restart Extension Host, and the list for that is on its way.
+    restarting: bool,
     /// When a host stopped by itself.
     restarts: Vec<Instant>,
     /// With `State::Waiting`. `None` while the store lists what is installed.
@@ -139,10 +163,16 @@ pub struct Care {
 }
 
 impl Care {
+    /// For a new question.
+    fn start(&mut self) {
+        self.shown.set(None);
+        self.escape = false;
+    }
+
     /// Each key, before anything else sees it. One that is held down gives no answer.
     pub fn note_key(&mut self, escape: bool, repeat: bool, now: Instant) {
         self.counts = !repeat && self.is_calm(now);
-        self.escape = escape;
+        self.escape = escape && !repeat;
         self.key = Some(now);
     }
 
@@ -161,12 +191,28 @@ impl Care {
     }
 }
 
-/// The button that has the keyboard: a Space that was meant for something else must not allow it.
-pub const SAFE: &str = "confirm/openide.extensions.deny";
+/// The button of the folder's question that has the keyboard: a Space that was meant for something else must
+/// not allow it.
+const SAFE: &str = "confirm/openide.extensions.deny";
+
+fn has_button(c: &Confirm, id: &str) -> bool {
+    c.buttons.iter().any(|button| button.1 == id)
+}
 
 /// Whether this is the question about the folder.
-pub fn is_question(c: &Confirm) -> bool {
-    c.buttons.iter().any(|(_, id)| *id == ALLOW)
+fn is_question(c: &Confirm) -> bool {
+    has_button(c, ALLOW)
+}
+
+/// For a question that takes no answer at once, see `Care`: the button that has the keyboard.
+pub fn safe_button(c: &Confirm) -> Option<&'static str> {
+    if is_question(c) {
+        Some(SAFE)
+    } else {
+        let ours = [view::INSTALL_IT, view::UNINSTALL_IT];
+        let ours = ours.iter().any(|id| has_button(c, id));
+        ours.then_some(view::KEEP_ALL)
+    }
 }
 
 #[derive(PartialEq)]
@@ -189,11 +235,21 @@ impl Ext {
             state: State::Off,
             runs: None,
             store: None,
+            busy: None,
+            list_ends: false,
+            changing: None,
+            job: None,
+            package: None,
+            asks_install: false,
+            target: None,
+            left_out: Vec::new(),
+            no_list: None,
             asked: None,
             ask_due: false,
             dismissed: HashSet::new(),
             unsaved: HashMap::new(),
             care: Care::default(),
+            restarting: false,
             restarts: Vec::new(),
             next_start: None,
             editor: EditorConfig::default(),
@@ -238,8 +294,8 @@ impl Ide {
     pub fn list_extensions(&mut self) {
         let dir = self.cfg_path.parent().unwrap_or(Path::new(""));
         let store = Store::new(dir.to_owned(), self.wake_handle());
-        store.send(Job::List);
         self.ext.store = Some(store);
+        self.ask_store("Reading", Job::List);
     }
 
     /// Starts the host, stops it, or sees to it that the user is asked: whatever fits now. Nothing else starts one.
@@ -275,7 +331,8 @@ impl Ide {
         if runs.is_none() || runs != was {
             self.ext.restarts.clear();
         }
-        if runs.is_none() {
+        // The list that comes after a change calls this again.
+        if runs.is_none() || self.ext.changing.is_some() {
             return;
         }
         if !self.ext.ending.is_empty() {
@@ -366,10 +423,13 @@ impl Ide {
 
     /// Those that are not disabled and have something to run.
     fn extensions_with_code(&self) -> impl Iterator<Item = &Installed> {
-        let off = &self.cfg.disabled_extensions;
-        let is_off = |e: &Installed| off.iter().any(|id| id.to_lowercase() == e.id);
         let all = self.ext.installed.iter();
-        all.filter(move |e| e.has_code && !is_off(e))
+        all.filter(|e| e.has_code && !self.is_disabled(&e.id))
+    }
+
+    fn is_disabled(&self, id: &str) -> bool {
+        let mut off = self.cfg.disabled_extensions.iter();
+        off.any(|other| other.to_lowercase() == id)
     }
 
     /// `None` if nothing may run, or there is nothing to.
@@ -414,8 +474,7 @@ impl Ide {
     fn ask_extensions(&mut self) {
         self.ext.ask_due = false;
         self.ext.asked.clone_from(&self.folder);
-        self.ext.care.shown.set(None);
-        self.ext.care.escape = false;
+        self.ext.care.start();
         self.overlay = Overlay::Confirm(Confirm {
             message: "Run extensions in this folder? They can read and change your files and start programs.".into(),
             buttons: vec![
@@ -481,7 +540,10 @@ impl Ide {
         let why = if let Some(why) = &self.cfg_error {
             why.clone()
         } else if self.ext.installed.is_empty() {
-            "No extension is installed.".into()
+            match self.ext.left_out.first() {
+                Some(why) => format!("No extension is installed that can be used. {why}"),
+                None => "No extension is installed.".into(),
+            }
         } else if self.extensions_with_code().next().is_none() {
             "No extension that is installed and enabled has anything to run.".into()
         } else if folder.is_some_and(is_on_network) {
@@ -492,9 +554,7 @@ impl Ide {
             // There is no runtime, which `check_extensions` said.
             return;
         };
-        if !self.notice.as_ref().is_some_and(|said| said.contains(&why)) {
-            self.add_notice(why);
-        }
+        self.add_notice(why);
     }
 
     pub fn restart_extensions(&mut self) {
@@ -504,6 +564,13 @@ impl Ide {
         }
         self.ext.told = false;
         self.ext.channels.failed.clear();
+        // Also if there was nothing the last time. `pump_ext` goes on from here.
+        if let Some(store) = &self.ext.store {
+            store.send(Job::List);
+            self.ext.restarting = true;
+            self.ext.state = State::Waiting;
+            return;
+        }
         self.check_extensions();
         self.say_why_off();
     }
@@ -531,6 +598,8 @@ impl Ide {
         self.ext.ask_due = false;
         self.ext.installed.clear();
         self.ext.store = None;
+        self.ext.job = None;
+        self.ext.package = None;
     }
 
     fn stop_host(&mut self) {
@@ -571,6 +640,11 @@ impl Ide {
             self.ext.state = State::Waiting;
             return;
         }
+        self.stay_stopped(why);
+    }
+
+    /// Until the user tries again, or something changes.
+    fn stay_stopped(&mut self, why: &str) {
         let why = short(why);
         let why = why.trim_end_matches('.');
         self.ext.state = State::Stopped(why.into());
@@ -579,16 +653,36 @@ impl Ide {
         ));
     }
 
+    /// What was known to be installed stays, and nothing starts. A host that runs goes on.
+    /// `changed`: it was to be the end of a change.
+    fn list_failed(&mut self, why: &str, changed: bool) {
+        let restarting = std::mem::take(&mut self.ext.restarting);
+        // A build without extensions has no other list, which is news only to who asks.
+        if cfg!(not(feature = "extensions")) {
+            self.stop_host();
+            if restarting {
+                self.add_notice(why.into());
+            }
+            return;
+        }
+        let awaited = restarting
+            || self.ext.state == State::Waiting
+            || self.ext.installed.is_empty()
+            || changed && self.may_run().is_some();
+        if awaited && self.ext.host.is_none() {
+            self.stop_host();
+            self.ext.runs = self.may_run();
+            self.stay_stopped(why);
+        }
+    }
+
     /// Takes in what the store and the host sent.
     pub fn pump_ext(&mut self) -> bool {
         self.ext.ending.retain(|t| !t.is_finished());
         let mut hit = self.pump_channels();
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
-            if let Done::Listed(all, _) | Done::Changed(Ok(all)) = done {
-                self.ext.installed = all;
-                self.check_extensions_at(Instant::now(), true);
-            }
+            self.store_did(done);
         }
         // This runs after each handler, so whatever changes them has not to say so.
         if self.ext.host.is_some() && self.ext.editor != self.cfg.editor {
@@ -616,7 +710,8 @@ impl Ide {
                     args,
                 } => {
                     self.take_call(req, service, &method, &args);
-                    hit = true;
+                    let only_log = matches!(service, "MainThreadConsole" | "MainThreadErrors");
+                    hit |= !only_log || self.shows_output();
                 }
                 FromHost::Saw {
                     service,
@@ -624,7 +719,8 @@ impl Ide {
                     args,
                 } => {
                     self.take_seen(service, &method, &args);
-                    hit = true;
+                    // That one makes a notice.
+                    hit |= method == "$onExtensionActivationError" || self.shows_output();
                 }
                 FromHost::Log(line) => {
                     self.log_host("", &line, false);
@@ -730,10 +826,17 @@ impl Ide {
             self.ask_extensions();
             hit = true;
         }
+        // The same for the question about a package.
+        self.ext.asks_install &=
+            matches!(&self.overlay, Overlay::Confirm(c) if has_button(c, view::INSTALL_IT));
+        if self.ext.package.is_some() && self.ext.busy.is_none() && !self.has_overlay() {
+            self.ask_install();
+            hit = true;
+        }
         let late = (self.ext.state == State::Starting).then_some(late);
         let read = self.tick_channels(now);
-        let next = self.ext.next_start.or(late);
-        (hit, [next, read].into_iter().flatten().min())
+        let next = [self.ext.next_start.or(late), self.start_change(now), read];
+        (hit, next.into_iter().flatten().min())
     }
 
     /// For the status bar.
@@ -778,8 +881,9 @@ impl Ide {
 #[cfg(all(test, feature = "extensions"))]
 pub(crate) fn installed(dir: &Path) -> Vec<Installed> {
     match run(dir, Job::List) {
-        Done::Listed(all, why) if why.is_empty() => all,
-        Done::Listed(_, why) => panic!("{why:?}"),
+        store::Done::Listed(Ok((all, why))) if why.is_empty() => all,
+        store::Done::Listed(Ok((_, why))) => panic!("{why:?}"),
+        store::Done::Listed(Err(why)) => panic!("{why}"),
         _ => unreachable!(),
     }
 }
@@ -816,7 +920,7 @@ mod tests {
     }
 
     /// How often, and with which extensions the last time.
-    fn starts() -> (usize, Vec<String>) {
+    pub(super) fn starts() -> (usize, Vec<String>) {
         STARTED.with_borrow(|all| {
             let last = all.last().map(|(launch, _)| launch);
             let ids = last.map(|l| l.extensions.iter().map(|e| e.id.clone()).collect());
@@ -828,11 +932,11 @@ mod tests {
         starts().0
     }
 
-    fn say(m: FromHost) {
+    pub(super) fn say(m: FromHost) {
         STARTED.with_borrow(|all| all.last().unwrap().1.say.send(m).unwrap());
     }
 
-    fn extension(id: &str, has_code: bool) -> Installed {
+    pub(super) fn extension(id: &str, has_code: bool) -> Installed {
         Installed {
             id: id.into(),
             name: id.into(),
@@ -842,11 +946,12 @@ mod tests {
             folder: id.into(),
             manifest: Arc::new(json!({})),
             has_code,
+            needs: Vec::new(),
             commands: Vec::new(),
         }
     }
 
-    fn prepare(ide: &mut Ide, extensions: Vec<Installed>) {
+    pub(super) fn prepare(ide: &mut Ide, extensions: Vec<Installed>) {
         ide.ext.start = fake_start;
         ide.ext.find = || Ok(RuntimeDir { root: "".into() });
         ide.ext.installed = extensions;
@@ -857,7 +962,7 @@ mod tests {
     }
 
     /// With these as the store has listed them.
-    fn with(extensions: Vec<Installed>) -> Fixture {
+    pub(super) fn with(extensions: Vec<Installed>) -> Fixture {
         let mut f = Fixture::new(&["a.txt", "a.rs"]);
         prepare(&mut f.ide, extensions);
         f
@@ -883,7 +988,7 @@ mod tests {
     }
 
     /// Until the hosts from before are gone, which only a thread knows. Then what is due.
-    fn tick(ide: &mut Ide) {
+    pub(super) fn tick(ide: &mut Ide) {
         tick_at(ide, Duration::from_millis(200));
     }
 
@@ -894,7 +999,7 @@ mod tests {
         ide.tick(Instant::now() + later);
     }
 
-    fn saved(f: &Fixture) -> Config {
+    pub(super) fn saved(f: &Fixture) -> Config {
         Config::load(&f.ide.cfg_path).unwrap()
     }
 
@@ -903,7 +1008,7 @@ mod tests {
         folder.to_str().unwrap().to_owned()
     }
 
-    fn notice(ide: &Ide) -> &str {
+    pub(super) fn notice(ide: &Ide) -> &str {
         ide.notice.as_deref().unwrap_or_default()
     }
 
@@ -1265,6 +1370,9 @@ mod tests {
         assert!(!care.takes(true, 1, at(1)));
         care.note_key(false, false, at(2));
         assert!(!care.takes(true, 0, at(2)));
+        // Held down since it closed something else.
+        care.note_key(true, true, at(3));
+        assert!(!care.takes(true, 0, at(3)));
     }
 
     /// What another window uninstalled does not start here.
@@ -1287,6 +1395,73 @@ mod tests {
         crate::testing::poll_until(&mut f.ide, |s| s.ext.installed.is_empty());
         tick(&mut f.ide);
         assert!(count_starts() == 1 && f.ide.ext.state == State::Off);
+        // Installed again there: the user can start it without starting the app again.
+        crate::testing::install_hello(&dir);
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(starts(), (2, vec!["openide.hello".to_owned()]));
+    }
+
+    #[cfg(not(feature = "extensions"))]
+    #[test]
+    fn a_build_without_extensions_says_so_only_when_asked() {
+        let mut ide = Fixture::new(&[]).ide;
+        ide.list_extensions();
+        let start = Instant::now();
+        while !ide.pump_ext() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((notice(&ide), ide.extension_status()), ("", None));
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.notice.is_some());
+        assert!(notice(&ide).contains("has no extension support"));
+        assert_eq!(ide.extension_status(), None);
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn a_list_that_cannot_be_read_once_does_not_turn_extensions_off() {
+        let mut f = with(vec![]);
+        let dir = f.ide.cfg_path.with_file_name("extensions");
+        crate::testing::install_hello(&dir);
+        f.ide.list_extensions();
+        crate::testing::poll_until(&mut f.ide, |s| !s.ext.installed.is_empty());
+        tick(&mut f.ide);
+        f.answer(ALLOW);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        let list = dir.join("extensions.json");
+        let good = fs::read(&list).unwrap();
+        fs::write(&list, "{").unwrap();
+        f.run(RESTART);
+        let stopped = |s: &Ide| matches!(s.ext.state, State::Stopped(_));
+        crate::testing::poll_until(&mut f.ide, stopped);
+        assert_eq!(
+            notice(&f.ide),
+            "Extensions stopped: The list of extensions, extensions.json, cannot be read. Run \"Restart Extension Host\" to try again."
+        );
+        assert_eq!(f.ide.extension_status().unwrap(), "Extensions stopped");
+        assert_eq!(f.ide.ext.installed.len(), 1);
+        // Nothing but the user tries again.
+        assert!(f.ide.save_cfg());
+        tick(&mut f.ide);
+        assert!(stopped(&f.ide) && count_starts() == 1);
+        fs::write(&list, &good).unwrap();
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 2);
+
+        // The same for the first list of the app.
+        fs::write(&list, "{").unwrap();
+        let mut ide = Ide::new(f.ide.cfg_path.clone());
+        ide.ext.start = fake_start;
+        ide.ext.find = f.ide.ext.find;
+        ide.open_start(None);
+        crate::testing::poll_until(&mut ide, stopped);
+        fs::write(&list, &good).unwrap();
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 3);
     }
 
     #[test]
@@ -1561,6 +1736,15 @@ mod tests {
             answered += fake.sent.try_iter().count();
         }
         rest.join().unwrap();
+    }
+
+    #[test]
+    fn a_notice_says_a_thing_once() {
+        let mut f = Fixture::new(&[]);
+        for said in ["One.", "One. Two.", "a\nb", "One.", "a\nb", "Two."] {
+            f.ide.add_notice(said.into());
+        }
+        assert_eq!(notice(&f.ide), "One.\nOne. Two.\na\nb\nTwo.");
     }
 
     #[test]

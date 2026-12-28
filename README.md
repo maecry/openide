@@ -140,7 +140,7 @@ All of them, and how to set your own: [the manual](docs/manual.md#keyboard-short
 - in language servers: code actions, peek, the symbols of a file, snippets
 - an installer, and tested builds for macOS and Linux
 
-**VS Code extensions: in progress.** In an experiment, OpenIDE's code has started VS Code's extension host. Nothing of that is in this version: you cannot install or run an extension yet.
+**VS Code extensions: in progress.** You can install one from a `.vsix` file and run it, but most of what extensions can do is still missing: see [Extensions](docs/manual.md#extensions) in the manual.
 
 The limits of what does work are listed in [the manual](docs/manual.md#known-limits).
 
