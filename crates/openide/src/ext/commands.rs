@@ -1,0 +1,735 @@
+//! Commands of extensions: their rows in the palette, and what an extension may run in another one or in the app.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::host::ToHost;
+use super::messages::one_line;
+use super::services::ALLOWED;
+use super::{State, Then};
+use crate::app::Ide;
+use crate::commands::Commands;
+
+/// Before the id of a palette row of an extension.
+pub const ROW: &str = "ext:";
+
+const MAX_REGISTERED: usize = 5000;
+/// Of an id, in bytes.
+const MAX_ID: usize = 256;
+/// Characters of the notice about a command that failed, without the extension's name.
+const MAX_FAILURE: usize = 300;
+/// How long after a press of the user an extension may run a command of the app.
+const JUST_PRESSED: Duration = Duration::from_secs(2);
+/// The host then runs the command itself, with arguments that need not cross to us.
+const RETRY: &str = "$executeCommand:retry";
+
+/// All of it belongs to one host.
+#[derive(Default)]
+pub struct ExtCommands {
+    registered: HashSet<String>,
+    /// From the manifests, none twice and none with an id of ours.
+    offered: Vec<Offered>,
+}
+
+/// Its texts are fit to be shown.
+pub struct Offered {
+    pub id: String,
+    pub title: String,
+    /// The extension's name.
+    pub from: String,
+    /// Not in the palette.
+    hidden: bool,
+}
+
+/// Whether the manifest keeps the command out of the palette. Other conditions count as true.
+fn is_hidden(manifest: &Value, id: &str) -> bool {
+    let all = manifest["contributes"]["menus"]["commandPalette"].as_array();
+    let mut own = all.into_iter().flatten().filter(|m| m["command"] == id);
+    own.next()
+        .is_some_and(|m| m["when"] == "false" && own.all(|m| m["when"] == "false"))
+}
+
+impl Ide {
+    /// Once a host is ready.
+    pub fn offer_commands(&mut self) {
+        let Some(runs) = &self.ext.runs else { return };
+        let ours: HashSet<_> = self.commands.all().iter().map(|c| c.id).collect();
+        let mut taken = HashSet::new();
+        let (mut offered, mut left_out) = (Vec::new(), Vec::new());
+        let all = self.ext.installed.iter();
+        for e in all.filter(|e| runs.extensions.iter().any(|(id, ..)| *id == e.id)) {
+            for c in &e.commands {
+                let why = if ours.contains(&*c.id) {
+                    "OpenIDE has a command with this id"
+                } else if !taken.insert(&c.id) {
+                    "another one has this id"
+                } else {
+                    offered.push(Offered {
+                        id: c.id.clone(),
+                        title: c.title.clone(),
+                        from: e.name.clone(),
+                        hidden: is_hidden(&e.manifest, &c.id),
+                    });
+                    continue;
+                };
+                left_out.push(format!(
+                    "{}: the command {} was left out: {why}",
+                    e.name, c.id
+                ));
+            }
+        }
+        self.ext.commands.offered = offered;
+        for line in left_out {
+            self.log_host("", &line, false);
+        }
+    }
+
+    /// For the palette. There are none unless a host runs.
+    pub fn extension_rows(&self) -> impl Iterator<Item = &Offered> {
+        self.ext.commands.offered.iter().filter(|c| !c.hidden)
+    }
+
+    /// The user chose its row in the palette.
+    pub fn choose_extension_command(&mut self, id: &str) {
+        let mut all = self.ext.commands.offered.iter();
+        let Some(c) = all.find(|c| c.id == id) else {
+            return self.add_notice(
+                "The extension with this command does not run any more. Its log is in the Output panel."
+                    .into(),
+            );
+        };
+        let (title, from) = (c.title.clone(), c.from.clone());
+        self.ext.pressed = Some(Instant::now());
+        let then = move |s: &mut Ide, got: Result<Value, String>| {
+            if let Err(why) = got {
+                let said = format!("{title}: {}", one_line(&why, MAX_FAILURE));
+                let said: String = said.chars().take(MAX_FAILURE).collect();
+                // The title and the reason are the extension's words, and must not pass for ours.
+                s.add_notice(format!("Extension {from}: {said}"));
+            }
+        };
+        self.run_extension_command(id, Vec::new(), Box::new(then));
+    }
+
+    /// Has the extensions that wait for the command start, then runs it.
+    pub fn run_extension_command(&mut self, id: &str, args: Vec<Value>, then: Then) {
+        let command = id.to_owned();
+        let run = move |s: &mut Ide, got: Result<Value, String>| match got {
+            Ok(_) => s.call_command(&command, args, then),
+            Err(why) => then(s, Err(why)),
+        };
+        self.activate_for(id, Box::new(run));
+    }
+
+    fn activate_for(&mut self, id: &str, then: Then) {
+        if self.ext.state != State::Running {
+            return then(self, Err("Extensions are not running".into()));
+        }
+        let args = vec![json!(format!("onCommand:{id}")), json!(0)];
+        self.call_host("ExtHostExtensionService", "$activateByEvent", args, then);
+    }
+
+    fn call_command(&mut self, id: &str, args: Vec<Value>, then: Then) {
+        let mut all = vec![json!(id)];
+        all.extend(args);
+        self.call_host("ExtHostCommands", "$executeContributedCommand", all, then);
+    }
+
+    /// `MainThreadCommands`
+    pub fn take_command_call(&mut self, req: u32, method: &str, args: &[Value]) {
+        let id = args.first().and_then(Value::as_str).unwrap_or_default();
+        let result = match method {
+            "$registerCommand" => self.register_command(id),
+            "$unregisterCommand" => {
+                self.ext.commands.registered.remove(id);
+                Ok(Value::Null)
+            }
+            "$getCommands" => Ok(self.commands_for_extensions()),
+            "$executeCommand" => match self.execute_for_extension(req, id, args) {
+                Some(result) => result,
+                // It is on its way.
+                None => return,
+            },
+            "$fireCommandActivationEvent" => Ok(Value::Null),
+            _ => {
+                self.log_missing("MainThreadCommands", method);
+                Ok(Value::Null)
+            }
+        };
+        self.send_host(ToHost::Answer { req, result });
+    }
+
+    fn register_command(&mut self, id: &str) -> Result<Value, String> {
+        let known = &mut self.ext.commands.registered;
+        if id.is_empty() || id.len() > MAX_ID {
+            return Err(format!("The id of a command has 1 to {MAX_ID} bytes"));
+        }
+        if self.commands.all().iter().any(|c| c.id == id) {
+            return Err(format!("command '{id}' is OpenIDE's own"));
+        }
+        if known.len() >= MAX_REGISTERED && !known.contains(id) {
+            return Err(format!(
+                "OpenIDE has no room for more than {MAX_REGISTERED} commands"
+            ));
+        }
+        known.insert(id.to_owned());
+        Ok(Value::Null)
+    }
+
+    /// The ids of all that `$executeCommand` would run now.
+    fn commands_for_extensions(&self) -> Value {
+        let ExtCommands {
+            registered,
+            offered,
+        } = &self.ext.commands;
+        let offered = offered.iter().map(|c| &*c.id);
+        let offered = offered.filter(|id| !registered.contains(*id));
+        let ours = ALLOWED.iter().copied();
+        let ours = ours.filter(|id| self.is_allowed(id) && self.may_run_ours().is_ok());
+        let all = registered.iter().map(|id| &**id).chain(offered).chain(ours);
+        all.collect()
+    }
+
+    fn is_allowed(&self, id: &str) -> bool {
+        ALLOWED.contains(&id) && self.commands.bindable(id).is_some()
+    }
+
+    /// Nothing may take the keyboard while the user types, nor act behind a question.
+    fn may_run_ours(&self) -> Result<(), String> {
+        if self.has_overlay() || self.agent.asking() {
+            return Err("OpenIDE is asking the user something".into());
+        }
+        let pressed = self.ext.pressed;
+        if pressed.is_none_or(|at| at.elapsed() > JUST_PRESSED) {
+            return Err("OpenIDE runs this only when the user asked for it".into());
+        }
+        Ok(())
+    }
+
+    /// `None`: the answer comes later.
+    fn execute_for_extension(
+        &mut self,
+        req: u32,
+        id: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, String>> {
+        let registered = self.ext.commands.registered.contains(id);
+        if registered || self.ext.commands.offered.iter().any(|c| c.id == id) {
+            let own = args.get(1).and_then(Value::as_array);
+            let own = own.cloned().unwrap_or_default();
+            let answer = move |s: &mut Ide, result| {
+                s.send_host(ToHost::Answer { req, result });
+            };
+            if registered {
+                self.call_command(id, own, Box::new(answer));
+            } else if !own.is_empty() && args.get(2) == Some(&Value::Bool(true)) {
+                let again = move |s: &mut Ide, got: Result<Value, String>| {
+                    answer(s, got.and(Err(RETRY.into())));
+                };
+                self.activate_for(id, Box::new(again));
+            } else {
+                self.run_extension_command(id, own, Box::new(answer));
+            }
+            return None;
+        }
+        if self.is_allowed(id) {
+            // The only way from an extension to a command of ours.
+            let may = self.may_run_ours();
+            if may.is_ok() {
+                self.begin_command();
+                Commands::run(self, id);
+            }
+            return Some(may.map(|()| Value::Null));
+        }
+        // It is for the `when` of menus and keys, which we do not have yet.
+        if id == "setContext" {
+            return Some(Ok(Value::Null));
+        }
+        Some(Err(format!("command '{id}' not found")))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    use openide_agent::agent::Approval;
+    use rune::{Key, KeyEvent, Mods, Tx};
+
+    use super::*;
+    use crate::agent_panel::Item;
+    use crate::app::{Overlay, on_key};
+    use crate::ext::Installed;
+    use crate::ext::host::{Fake, FromHost};
+    use crate::ext::store::Contributed;
+    use crate::quick_open::{Row, choose};
+    use crate::testing::Fixture;
+
+    const COMMANDS: &str = "MainThreadCommands";
+    const SETTINGS: &str = "workbench.action.openSettings";
+    const NOT_ASKED: &str = "OpenIDE runs this only when the user asked for it";
+    const ASKING: &str = "OpenIDE is asking the user something";
+
+    pub fn extension(
+        id: &str,
+        name: &str,
+        commands: &[(&str, &str)],
+        manifest: Value,
+    ) -> Installed {
+        let commands = commands.iter().map(|(id, title)| Contributed {
+            id: (*id).into(),
+            title: (*title).into(),
+        });
+        Installed {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            publisher: "me".into(),
+            about: String::new(),
+            folder: id.into(),
+            manifest: Arc::new(manifest),
+            has_code: true,
+            commands: commands.collect(),
+        }
+    }
+
+    fn first() -> Installed {
+        extension("me.first", "First", &[("first.go", "Go")], json!({}))
+    }
+
+    /// The other end of a host that runs.
+    pub struct Talk {
+        pub fake: Fake,
+        req: Cell<u32>,
+    }
+
+    pub fn running(ide: &mut Ide, all: Vec<Installed>) -> Talk {
+        let fake = ide.attach_fake_host(all);
+        fake.say.send(FromHost::Ready).unwrap();
+        ide.pump_ext();
+        assert_eq!(ide.ext.state, State::Running);
+        let req = Cell::new(0);
+        Talk { fake, req }
+    }
+
+    impl Talk {
+        /// Gives its number.
+        pub fn call(&self, ide: &mut Ide, service: &'static str, method: &str, args: Value) -> u32 {
+            self.req.set(self.req.get() + 1);
+            let Value::Array(args) = args else { panic!() };
+            let call = FromHost::Call {
+                req: self.req.get(),
+                service,
+                method: method.into(),
+                args,
+            };
+            self.fake.say.send(call).unwrap();
+            ide.pump_ext();
+            self.req.get()
+        }
+
+        /// The answers since the last look.
+        pub fn answers(&self) -> Vec<(u32, Result<Value, String>)> {
+            let sent = self.fake.sent.try_iter();
+            let answers = sent.filter_map(|m| match m {
+                ToHost::Answer { req, result } => Some((req, result)),
+                _ => None,
+            });
+            answers.collect()
+        }
+
+        /// A call that is answered at once.
+        fn ask(&self, ide: &mut Ide, method: &str, args: Value) -> Result<Value, String> {
+            let req = self.call(ide, COMMANDS, method, args);
+            let mut all = self.answers();
+            assert_eq!((all.len(), all[0].0), (1, req));
+            all.remove(0).1
+        }
+
+        fn run(&self, ide: &mut Ide, id: &str) -> Result<Value, String> {
+            self.ask(ide, "$executeCommand", json!([id, [], false]))
+        }
+
+        /// The one call that the app made: its method and arguments. It gets this answer.
+        fn called(&self, ide: &mut Ide, result: Result<Value, String>) -> (&'static str, Value) {
+            let mut sent: Vec<_> = self.fake.sent.try_iter().collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            let Some(ToHost::Call {
+                id, method, args, ..
+            }) = sent.pop()
+            else {
+                panic!()
+            };
+            self.fake.say.send(FromHost::Reply { id, result }).unwrap();
+            ide.pump_ext();
+            (method, Value::Array(args))
+        }
+    }
+
+    fn ago(ms: u64) -> Option<Instant> {
+        Instant::now().checked_sub(Duration::from_millis(ms))
+    }
+
+    fn rows(ide: &mut Ide, typed: &str) -> Vec<Row> {
+        ide.show_picker(Overlay::Palette);
+        let Overlay::Palette(p) = &mut ide.overlay else {
+            panic!()
+        };
+        p.input = rune::TextEdit::new(typed.to_owned());
+        ide.fill_picker();
+        let Overlay::Palette(p) = std::mem::replace(&mut ide.overlay, Overlay::None) else {
+            panic!()
+        };
+        ide.effects.clear();
+        p.rows
+    }
+
+    fn pick(ide: &mut Ide, id: &str) {
+        ide.show_picker(Overlay::Palette);
+        choose(ide, id);
+    }
+
+    #[test]
+    fn only_listed_commands_run() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let host = running(&mut f.ide, vec![first()]);
+        let look = |s: &Ide| {
+            let view = (s.sidebar.is_open(), s.side, s.panel_open, s.panel);
+            let agent = (s.right.is_open(), s.agent.items.len());
+            let docs = (s.docs.len(), s.active, s.docs[0].dirty(), s.groups.split);
+            let ext = (s.ext.state.clone(), s.ext.host.is_some());
+            let open = s.has_overlay();
+            (
+                view,
+                agent,
+                docs,
+                ext,
+                open,
+                s.effects.len(),
+                s.notice.clone(),
+            )
+        };
+        let mut ids: Vec<_> = f.ide.commands.all().iter().map(|c| c.id).collect();
+        for id in [
+            "openide.agent.allow",
+            "openide.agent.allowSession",
+            "openide.extensions.allow",
+            "openide.lsp.allow",
+            "openide.confirm.cancel",
+            "workbench.action.closeWindow",
+            "workbench.action.files.saveAll",
+            "workbench.action.showCommands",
+            "workbench.action.quickOpen",
+        ] {
+            assert!(ids.contains(&id), "{id}");
+        }
+        ids.push("no.such");
+        for id in ids {
+            f.ide.overlay = Overlay::None;
+            f.ide.effects.clear();
+            f.ide.ext.pressed = ago(0);
+            let before = look(&f.ide);
+            let got = host.run(&mut f.ide, id);
+            let changed = look(&f.ide) != before;
+            match ALLOWED.contains(&id) {
+                true => assert_eq!((got, changed), (Ok(Value::Null), true), "{id}"),
+                false => {
+                    let why = format!("command '{id}' not found");
+                    assert_eq!((got, changed), (Err(why), false), "{id}");
+                }
+            }
+        }
+        // It is dropped until there are conditions.
+        let args = json!(["setContext", ["a", 1], false]);
+        let got = host.ask(&mut f.ide, "$executeCommand", args);
+        assert_eq!(got, Ok(Value::Null));
+    }
+
+    #[test]
+    fn an_app_command_needs_a_press() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        for (pressed, runs) in [(None, false), (ago(1900), true), (ago(2100), false)] {
+            f.ide.overlay = Overlay::None;
+            f.ide.ext.pressed = pressed;
+            let listed = host.ask(&mut f.ide, "$getCommands", json!([])).unwrap();
+            let listed = listed.as_array().unwrap().contains(&json!(SETTINGS));
+            let got = host.run(&mut f.ide, SETTINGS);
+            assert_eq!((got.is_ok(), listed), (runs, runs));
+            assert_eq!(matches!(f.ide.overlay, Overlay::Settings), runs);
+            if let Err(why) = got {
+                assert_eq!(why, NOT_ASKED);
+            }
+        }
+        f.ide.overlay = Overlay::None;
+        pick(&mut f.ide, "ext:first.go");
+        assert!(f.ide.ext.pressed.is_some());
+        let host = running(&mut f.ide, vec![first()]);
+        assert_eq!(host.run(&mut f.ide, SETTINGS), Err(NOT_ASKED.into()));
+    }
+
+    #[test]
+    fn the_list_holds_nothing_unsafe() {
+        let ours = Commands::default_set();
+        for id in ALLOWED {
+            assert!(!id.starts_with("openide."), "{id}");
+            assert!(!id.ends_with("showCommands") && !id.ends_with("quickOpen"));
+            // It comes with the view of extensions. Until then nobody can run it.
+            let there = ours.all().iter().any(|c| c.id == *id);
+            if there || *id != "workbench.view.extensions" {
+                assert_eq!(ours.bindable(id), Some(*id));
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_runs_while_a_question_is_open() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let host = running(&mut f.ide, vec![first()]);
+        f.run("workbench.action.closeActiveEditor");
+        assert!(f.asks());
+        f.ide.ext.pressed = ago(0);
+        assert_eq!(host.run(&mut f.ide, SETTINGS), Err(ASKING.into()));
+        assert!(f.asks());
+        f.answer("openide.confirm.cancel");
+        f.ide.agent.items.push(Item::Ask {
+            approval: Approval::Command("x".into()),
+            answered: None,
+        });
+        assert_eq!(host.run(&mut f.ide, SETTINGS), Err(ASKING.into()));
+        let all = host.ask(&mut f.ide, "$getCommands", json!([])).unwrap();
+        assert_eq!(all, json!(["first.go"]));
+        assert!(f.ide.agent.asking() && !f.ide.has_overlay());
+    }
+
+    #[test]
+    fn an_extension_cannot_take_our_ids() {
+        let save = "workbench.action.files.save";
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.edit();
+        let all = [(save, "Save"), ("first.go", "Go"), ("first.go", "Again")];
+        let all = vec![
+            extension("me.first", "First", &all, json!({})),
+            extension("me.second", "Second", &[("first.go", "Go")], json!({})),
+        ];
+        let host = running(&mut f.ide, all);
+        let refused = host.ask(&mut f.ide, "$registerCommand", json!([save]));
+        assert!(refused.unwrap_err().contains("OpenIDE's own"));
+        let found = rows(&mut f.ide, "");
+        assert_eq!(found.iter().filter(|r| r.id.ends_with(save)).count(), 1);
+        assert_eq!(found.iter().filter(|r| r.id.starts_with(ROW)).count(), 1);
+        let log = f.ide.output.log(crate::output::EXTENSIONS).text();
+        assert_eq!(log.matches("was left out").count(), 3, "{log}");
+        let ctrl = KeyEvent {
+            key: Key::Command('s'),
+            mods: Mods::CTRL | Mods::CMD,
+        };
+        assert!(on_key(&mut f.ide, &ctrl, &mut Tx::default()));
+        assert!(!f.ide.docs[0].dirty());
+        assert!(host.fake.sent.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn rows_of_extensions_come_last_and_say_whose_they_are() {
+        let mut f = Fixture::new(&[]);
+        let all = &[("first.save", "Save"), ("first.go", "Go")];
+        running(
+            &mut f.ide,
+            vec![extension("me.first", "First", all, json!({}))],
+        );
+        let found = rows(&mut f.ide, "save");
+        let at = found.iter().position(|r| r.id == "ext:first.save").unwrap();
+        assert_eq!((at, &*found[at].detail), (found.len() - 1, "First"));
+        assert!(at > 1 && found[..at].iter().all(|r| r.detail.is_empty()));
+    }
+
+    #[test]
+    fn a_row_activates_then_runs() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        pick(&mut f.ide, "ext:first.go");
+        let event = ("$activateByEvent", json!(["onCommand:first.go", 0]));
+        assert_eq!(host.called(&mut f.ide, Ok(Value::Null)), event);
+        let run = ("$executeContributedCommand", json!(["first.go"]));
+        assert_eq!(host.called(&mut f.ide, Ok(json!(1))), run);
+        assert!(f.ide.notice.is_none() && !f.ide.has_overlay());
+    }
+
+    #[test]
+    fn a_command_answers_another_extension() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        // Not registered yet.
+        let args = json!(["first.go", [1, "a"], false]);
+        let req = host.call(&mut f.ide, COMMANDS, "$executeCommand", args.clone());
+        let (method, _) = host.called(&mut f.ide, Ok(Value::Null));
+        assert_eq!(method, "$activateByEvent");
+        let run = ("$executeContributedCommand", json!(["first.go", 1, "a"]));
+        assert_eq!(host.called(&mut f.ide, Ok(json!({"b": 2}))), run);
+        assert_eq!(host.answers(), [(req, Ok(json!({"b": 2})))]);
+
+        let id = json!(["first.go"]);
+        host.ask(&mut f.ide, "$registerCommand", id.clone())
+            .unwrap();
+        let req = host.call(&mut f.ide, COMMANDS, "$executeCommand", args);
+        assert_eq!(host.called(&mut f.ide, Err("broken".into())), run);
+        assert_eq!(host.answers(), [(req, Err("broken".into()))]);
+
+        // One that no manifest names, as long as it is registered.
+        let other = json!(["_other"]);
+        host.ask(&mut f.ide, "$registerCommand", other.clone())
+            .unwrap();
+        let all = host.ask(&mut f.ide, "$getCommands", json!([])).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        host.ask(&mut f.ide, "$unregisterCommand", other).unwrap();
+        assert!(host.run(&mut f.ide, "_other").is_err());
+        let event = host.ask(&mut f.ide, "$fireCommandActivationEvent", id);
+        assert_eq!(event, Ok(Value::Null));
+    }
+
+    #[test]
+    fn retry_is_said_back() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        let args = json!(["first.go", [1], true]);
+        let req = host.call(&mut f.ide, COMMANDS, "$executeCommand", args);
+        let (method, _) = host.called(&mut f.ide, Ok(Value::Null));
+        assert_eq!(method, "$activateByEvent");
+        assert_eq!(host.answers(), [(req, Err(RETRY.into()))]);
+        // Without arguments there is nothing to spare.
+        let args = json!(["first.go", [], true]);
+        host.call(&mut f.ide, COMMANDS, "$executeCommand", args);
+        host.called(&mut f.ide, Ok(Value::Null));
+        let (method, _) = host.called(&mut f.ide, Ok(Value::Null));
+        assert_eq!(method, "$executeContributedCommand");
+    }
+
+    #[test]
+    fn an_error_is_a_notice() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        pick(&mut f.ide, "ext:first.go");
+        host.called(&mut f.ide, Ok(Value::Null));
+        let why = format!("no\u{202e}\n{}", "x".repeat(1000));
+        host.called(&mut f.ide, Err(why));
+        let said = f.ide.notice.take().unwrap();
+        let said = said.strip_prefix("Extension First: ").unwrap();
+        assert!(said.starts_with("Go: no<U+202E> xxx"), "{said}");
+        assert_eq!(said.chars().count(), 300);
+    }
+
+    #[test]
+    fn rows_go_with_the_host() {
+        let mut f = Fixture::new(&[]);
+        let count = |ide: &mut Ide| {
+            let all = rows(ide, "");
+            all.iter().filter(|r| r.id.starts_with(ROW)).count()
+        };
+        let fake = f.ide.attach_fake_host(vec![first()]);
+        assert_eq!(count(&mut f.ide), 0, "it does not run yet");
+        fake.say.send(FromHost::Ready).unwrap();
+        f.ide.pump_ext();
+        assert_eq!(count(&mut f.ide), 1);
+        fake.say.send(FromHost::Closed("x".into())).unwrap();
+        f.ide.pump_ext();
+        assert_eq!(count(&mut f.ide), 0);
+        // A palette that was open since then.
+        pick(&mut f.ide, "ext:first.go");
+        assert!(f.ide.notice.unwrap().contains("does not run any more"));
+    }
+
+    #[test]
+    fn a_hidden_command_has_no_row() {
+        let mut f = Fixture::new(&[]);
+        let hidden = |id, when| json!({"command": id, "when": when});
+        let all = [hidden("a", "false"), hidden("b", "editorFocus")];
+        let manifest = json!({"contributes": {"menus": {"commandPalette": all}}});
+        let commands = &[("a", "A"), ("b", "B"), ("c", "C")];
+        let host = running(
+            &mut f.ide,
+            vec![extension("me.first", "First", commands, manifest)],
+        );
+        let shown: Vec<_> = f.ide.extension_rows().map(|c| &*c.id).collect();
+        assert_eq!(shown, ["b", "c"]);
+        // Others may still run it.
+        host.call(
+            &mut f.ide,
+            COMMANDS,
+            "$executeCommand",
+            json!(["a", [], false]),
+        );
+        let (method, _) = host.called(&mut f.ide, Ok(Value::Null));
+        assert_eq!(method, "$activateByEvent");
+    }
+
+    #[test]
+    fn limits_of_commands() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        let mut add = |id: String| host.ask(&mut f.ide, "$registerCommand", json!([id]));
+        assert!(add(String::new()).is_err() && add("x".repeat(257)).is_err());
+        assert!(add("x".repeat(256)).is_ok());
+        for i in 1..MAX_REGISTERED {
+            assert!(add(format!("c{i}")).is_ok());
+        }
+        assert!(add("one more".into()).is_err());
+        assert!(add("c1".into()).is_ok());
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn hello_end_to_end() {
+        if crate::testing::exthost().is_none() {
+            return;
+        }
+        let mut f = Fixture::new(&[]);
+        f.ide.close_folder();
+        f.ide.ext.find = || Ok(crate::testing::exthost().unwrap());
+        let installed = crate::testing::install_hello(&f.ide.cfg_path.with_file_name("extensions"));
+        f.ide.ext.installed = installed;
+        f.ide.check_extensions();
+        let until = |ide: &mut Ide, done: &dyn Fn(&mut Ide) -> bool| {
+            let start = Instant::now();
+            while !done(ide) {
+                assert!(start.elapsed().as_secs() < 30, "{:?}", ide.notice);
+                ide.pump_ext();
+                ide.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut f.ide, &|s| s.ext.state == State::Running);
+        let found = rows(&mut f.ide, "hello: ping");
+        assert_eq!(found[0].label, "Hello: Ping");
+        pick(&mut f.ide, &found[0].id);
+        until(&mut f.ide, &|s| !s.ext.messages.is_empty());
+        let m = s_first(&f.ide);
+        assert_eq!(
+            m,
+            ("hello from extension".into(), "Extension: Hello".into(), 1)
+        );
+        f.ide.answer_message(m.2, Some(0));
+        until(&mut f.ide, &|s| {
+            let log = s.output.log(crate::output::EXTENSIONS).text();
+            log.contains("[Hello] picked=Yes")
+        });
+        assert_eq!(f.ide.notice, None);
+        f.ide.end_extensions();
+        for thread in std::mem::take(&mut f.ide.ext.ending) {
+            thread.join().unwrap();
+        }
+    }
+
+    #[cfg(feature = "extensions")]
+    fn s_first(ide: &Ide) -> (String, String, u64) {
+        let m = ide.ext.messages.first();
+        (m.text.clone(), m.from.clone(), m.n)
+    }
+}

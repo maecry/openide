@@ -1207,6 +1207,7 @@ mod tests {
             ping,
         );
         wait(&mut f.ide, "its text", &|s| {
+            s.dismiss_messages();
             s.output.log(&id).text() == "picked=undefined"
         });
         let said = host_log(&mut f.ide);
@@ -1223,6 +1224,7 @@ mod tests {
             ping,
         );
         wait(&mut f.ide, "more", &|s| {
+            s.dismiss_messages();
             s.output.log(&id).text() == "picked=undefined"
         });
         f.ide.end_extensions();

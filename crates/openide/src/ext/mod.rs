@@ -1,8 +1,10 @@
 //! VS Code's extensions: which are installed, whether they may run in the open folder, and when their host
 //! starts, starts again and ends.
 
+pub mod commands;
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod host;
+pub mod messages;
 #[cfg(feature = "extensions")]
 mod native;
 #[cfg(not(feature = "extensions"))]
@@ -30,7 +32,9 @@ use serde_json::Value;
 use crate::app::{Confirm, Effect, Ide, Overlay, Wake, is_on_network};
 use crate::bulk::count;
 use crate::lsp::transport::short;
+use commands::ExtCommands;
 use host::{FromHost, Host, Launch, ToHost};
+use messages::Messages;
 use output::Channels;
 pub use runtime::RuntimeDir;
 pub use store::Installed;
@@ -102,6 +106,10 @@ pub struct Ext {
     last_id: u64,
     waiting: HashMap<u64, Then>,
     channels: Channels,
+    commands: ExtCommands,
+    messages: Messages,
+    /// The last press of the user on something of this host: a row, a button, an item.
+    pub pressed: Option<Instant>,
     /// Whether the user knows that there is no runtime.
     told: bool,
     /// Others in a test, so that nothing runs, and nothing depends on what this machine has.
@@ -121,7 +129,7 @@ pub enum State {
     Stopped(String),
 }
 
-/// What tells an answer to our question from a key or a click that was meant for something else.
+/// What tells an answer to our question, or to a dialog of an extension, from a key or a click that was meant for something else.
 #[derive(Default)]
 pub struct Care {
     /// When the question was first drawn.
@@ -135,6 +143,12 @@ pub struct Care {
 }
 
 impl Care {
+    /// Another question opens.
+    fn begin(&mut self) {
+        self.shown.set(None);
+        self.escape = false;
+    }
+
     /// Each key, before anything else sees it. One that is held down gives no answer.
     pub fn note_key(&mut self, escape: bool, repeat: bool, now: Instant) {
         self.counts = !repeat && self.is_calm(now);
@@ -198,6 +212,9 @@ impl Ext {
             last_id: 0,
             waiting: HashMap::new(),
             channels: Channels::default(),
+            commands: ExtCommands::default(),
+            messages: Messages::default(),
+            pressed: None,
             told: false,
             start,
             find: match cfg!(test) {
@@ -393,8 +410,7 @@ impl Ide {
     fn ask_extensions(&mut self) {
         self.ext.ask_due = false;
         self.ext.asked.clone_from(&self.folder);
-        self.ext.care.shown.set(None);
-        self.ext.care.escape = false;
+        self.ext.care.begin();
         self.overlay = Overlay::Confirm(Confirm {
             message: "Run extensions in this folder? They can read and change your files and start programs.".into(),
             buttons: vec![
@@ -487,6 +503,17 @@ impl Ide {
         self.say_why_off();
     }
 
+    /// The user has enough of their messages. As after a host that stopped too often, nothing but a change or the
+    /// command starts one again.
+    pub fn stop_extensions(&mut self) {
+        self.end_host();
+        self.ext.next_start = None;
+        self.ext.state = State::Stopped("you stopped them".into());
+        self.add_notice(
+            "Extensions stopped. Run \"Restart Extension Host\" to start them again.".into(),
+        );
+    }
+
     /// After `extension_folders` changed: the user may have taken the folder out. Starts nothing.
     pub fn check_extension_folder(&mut self) {
         let folder = self.folder.as_deref();
@@ -530,6 +557,9 @@ impl Ide {
     /// What belongs to the host that went. Everything that keeps something of a host drops it here.
     fn forget_host(&mut self) {
         self.ext.waiting.clear();
+        self.ext.commands = ExtCommands::default();
+        self.ext.pressed = None;
+        self.forget_messages();
         self.forget_channels();
     }
 
@@ -582,6 +612,7 @@ impl Ide {
             match m {
                 FromHost::Ready => {
                     self.ext.state = State::Running;
+                    self.offer_commands();
                     hit = true;
                 }
                 FromHost::Call {
@@ -630,6 +661,8 @@ impl Ide {
     fn take_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) {
         let arg = args.first().unwrap_or(&Value::Null);
         let result = match service {
+            "MainThreadCommands" => return self.take_command_call(req, method, args),
+            "MainThreadMessageService" => return self.take_message(req, args),
             "MainThreadOutputService" => self.take_output_call(method, args),
             "MainThreadLogger" => self.take_logger_call(method, args),
             "MainThreadConsole" => {
@@ -706,9 +739,11 @@ impl Ide {
             hit = true;
         }
         let late = (self.ext.state == State::Starting).then_some(late);
+        let (changed, message) = self.tick_messages(now);
+        hit |= changed;
         let read = self.tick_channels(now);
         let next = self.ext.next_start.or(late);
-        (hit, [next, read].into_iter().flatten().min())
+        (hit, [next, message, read].into_iter().flatten().min())
     }
 
     /// For the status bar.

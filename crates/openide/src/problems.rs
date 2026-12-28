@@ -277,7 +277,7 @@ fn widened(text: &str, at: Range<usize>) -> Range<usize> {
     }
 }
 
-fn color(severity: Severity, k: &Kit) -> Color {
+pub fn color(severity: Severity, k: &Kit) -> Color {
     match severity {
         Severity::Error => k.c.danger.icon,
         Severity::Warning => k.c.warning.icon,
@@ -286,7 +286,7 @@ fn color(severity: Severity, k: &Kit) -> Color {
     }
 }
 
-fn sign(severity: Severity) -> &'static Icon {
+pub fn sign(severity: Severity) -> &'static Icon {
     match severity {
         Severity::Error => &icons::CIRCLE_X,
         Severity::Warning => &icons::WARNING,

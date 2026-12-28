@@ -237,6 +237,11 @@ pub enum Overlay {
     InlineEdit(InlineEdit),
     /// What the agents changed. Its state is in `Ide::follow`.
     Changes,
+    /// The message of an extension with this number, and what has the keyboard afterwards.
+    ExtensionMessage {
+        n: u64,
+        focus: &'static str,
+    },
 }
 
 /// A question. Each button runs a command; Escape runs `openide.confirm.cancel`.
@@ -1494,6 +1499,13 @@ impl Ide {
         }
     }
 
+    /// Before a command that no question asked for, with `back` as it is now.
+    pub fn begin_command(&mut self) {
+        self.chord.end();
+        let kept = KEEPS.into_iter().find(|k| *k == self.back);
+        self.keyboard = kept.unwrap_or(EDITOR);
+    }
+
     pub fn run_effects(&mut self, tx: &mut Tx) {
         for effect in std::mem::take(&mut self.effects) {
             match effect {
@@ -1800,7 +1812,7 @@ pub fn run_command(s: &mut Ide, id: &str, tx: &mut Tx) {
     if matches!(s.overlay, Overlay::None | Overlay::Menu(_)) {
         // A menu goes with its row, and Rune gives the keyboard back unless the command moves it.
         s.overlay = Overlay::None;
-        s.keyboard = KEEPS.into_iter().find(|k| *k == s.back).unwrap_or(EDITOR);
+        s.begin_command();
     }
     run_answer(s, id, tx);
 }
@@ -2079,6 +2091,19 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         let grip = edge_grip("agent/pull", |s| &mut s.right, -1.0);
         grip.pin(None, Some(0.0), Some(0.0), Some(0.0))
     });
+    // Beside the agent panel and above the bottom one: what those ask must not be covered.
+    let from_right = match s.right.is_open() {
+        true => s.right.width(),
+        false => GAP,
+    };
+    let from_bottom = GAP + (1.0 - share) * room;
+    let wide = cx.layout_size("window/top").map_or(1200.0, |z| z[0]);
+    let space = [
+        (wide - from_right - 2.0 * GAP).clamp(200.0, 380.0),
+        (share * room - 2.0 * GAP).max(120.0),
+    ];
+    let messages = ext::messages::view(s, space, k, &mut layer)
+        .map(|el| el.pin(None, None, Some(from_right + GAP), Some(from_bottom + GAP)));
     let middle = row()
         .w_full()
         .grow(1.0)
@@ -2086,7 +2111,8 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
         .child(activity_bar(s, k))
         .child(col().grow(1.0).min_w(0.0).h_full().child(panes))
         .children(left)
-        .children(right);
+        .children(right)
+        .children(messages);
     typing::view(s, cx, k, &mut layer);
     jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
