@@ -90,6 +90,27 @@ def download(name):
     return path
 
 
+def is_plain(part):
+    """Whether a part of a name in an archive is only a name to Windows, too: not a way out of the
+    folder, a drive, a stream or a device. Windows drops dots and spaces at the end."""
+    return (
+        part != ""
+        and part == part.rstrip(". ")
+        and not re.search(r'[\\:*?"<>|\x00-\x1f]', part)
+        and not re.match(r"(?i)(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\.|$)", part)
+    )
+
+
+def self_check():
+    """Run it after a change to `is_plain`: python -I tools/exthost.py --self-check"""
+    bad = ["a/../../x", "a/..\\x", "C:/x", "a/.. /x", "a/NUL", "a/nul.txt", "a/x.", "/x", "a//x", "a/./x"]
+    good = ["a/.b/x.js", "@a/b-c/null.js", "a/..x", "console.js", "a/ü x"]
+    for name in bad + good:
+        if all(map(is_plain, name.split("/"))) != (name in good):
+            sys.exit(f"self-check: wrong about {name!r}")
+    print("self-check: ok")
+
+
 def unpack(archive, prefix, to):
     """The one file `prefix`, or all below it if it ends in a slash."""
     names = [
@@ -102,8 +123,8 @@ def unpack(archive, prefix, to):
     for name in names:
         below = name.removeprefix(prefix)
         parts = below.split("/") if below else []
-        if any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts):
-            sys.exit(f"{archive.filename}: the name {name!r} leaves the folder")
+        if not all(map(is_plain, parts)):
+            sys.exit(f"{archive.filename}: the name {name!r} is not one for a file in the folder")
         path = to.joinpath(*parts)
         path.parent.mkdir(parents=True, exist_ok=True)
         with archive.open(name) as source, open(path, "wb") as target:
@@ -139,6 +160,12 @@ def rename(folder, to):
             if not left:
                 sys.exit(f"cannot rename {folder}, does a program still use it? {e}")
             time.sleep(0.5)
+
+
+def discard(folder):
+    shutil.rmtree(folder, ignore_errors=True)
+    if folder.exists():
+        print(f"left behind, delete it yourself: {folder}")
 
 
 def from_release(to):
@@ -240,7 +267,10 @@ def main():
     parser.add_argument(
         "--keep-build", action="store_true", help="keep the sources and the work folder of --build"
     )
+    parser.add_argument("--self-check", action="store_true", help="test the check of names")
     args = parser.parse_args()
+    if args.self_check:
+        return self_check()
     if sys.platform != "win32":
         sys.exit("only for Windows on x64")
     out = args.out.absolute()
@@ -271,10 +301,15 @@ def main():
         (fresh / "exthost.json").write_text(json.dumps(about, indent=2) + "\n", "utf-8", newline="\n")
         if out.exists():
             rename(out, old)
-        rename(fresh, out)
+        try:
+            rename(fresh, out)
+        except SystemExit:
+            if old.exists():
+                rename(old, out)
+            raise
     finally:
-        shutil.rmtree(fresh, ignore_errors=True)
-    shutil.rmtree(old, ignore_errors=True)
+        discard(fresh)
+    discard(old)
     if args.build and not args.keep_build:
         remove(WORK / "vscode")
         remove(WORK / "build")

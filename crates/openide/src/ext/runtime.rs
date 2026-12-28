@@ -30,9 +30,9 @@ impl RuntimeDir {
     }
 }
 
-/// `set` is OPENIDE_EXTHOST_DIR. The error is one line for the user, with the folder that was looked in.
+/// `set` is OPENIDE_EXTHOST_DIR; empty is as if not set. The error is one line for the user, with the folder that was looked in.
 pub fn find(set: Option<OsString>, exe: &Path) -> Result<RuntimeDir, String> {
-    let places = match set {
+    let places = match set.filter(|set| !set.is_empty()) {
         Some(set) => vec![PathBuf::from(set)],
         None => {
             let beside = exe.with_file_name("exthost");
@@ -66,10 +66,11 @@ fn check(root: &Path) -> Result<(), String> {
     let mut text = String::new();
     let read = File::open(root.join("exthost.json"))
         .and_then(|file| file.take(MAX_ABOUT + 1).read_to_string(&mut text));
-    if read.is_err() || text.len() as u64 > MAX_ABOUT {
+    let whole = read.is_ok() && text.len() as u64 <= MAX_ABOUT;
+    let about = whole.then(|| serde_json::from_str::<Value>(&text).ok());
+    let Some(about) = about.flatten() else {
         return Err("has no exthost.json that can be read".into());
-    }
-    let about: Value = serde_json::from_str(&text).unwrap_or_default();
+    };
     let ours = [("vscode", VSCODE), ("rscode", RSCODE), ("bun", BUN)];
     if ours.iter().any(|(name, version)| about[*name] != *version) {
         return Err("is of another version".into());
@@ -109,6 +110,25 @@ mod tests {
             find(Some(set.clone().into()), &exe),
             Ok(RuntimeDir { root: set })
         );
+    }
+
+    #[test]
+    fn an_empty_variable_is_not_set() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("exthost");
+        make(&root, RSCODE);
+        let found = find(Some(OsString::new()), &dir.path().join("openide.exe"));
+        assert_eq!(found, Ok(RuntimeDir { root }));
+    }
+
+    #[test]
+    fn a_broken_exthost_json_is_named() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("exthost");
+        make(&root, RSCODE);
+        fs::write(root.join("exthost.json"), "{\"vscode\": ").unwrap();
+        let error = find(None, &dir.path().join("openide.exe")).unwrap_err();
+        assert!(error.contains("exthost.json that can be read"), "{error}");
     }
 
     #[test]
