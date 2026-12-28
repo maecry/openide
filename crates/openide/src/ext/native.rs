@@ -15,6 +15,8 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 
 use config::workspace::Workspace;
+/// What an extension wrote to its console, as text.
+pub use exthost::console::format_console_entry as console_text;
 use exthost::main_thread::{MainThread, Path};
 use exthost::main_thread_storage::MainThreadStorage;
 use exthost::rpc::{Arg, Reply};
@@ -29,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::host::{Ends, FromHost, Host, Launch, ToHost};
 use super::runtime::VSCODE;
-use super::services::{By, by};
+use super::services::{By, Missing, by};
 use super::store_native::hold_logs;
 use crate::app::Wake;
 use crate::lsp::transport::filter_stderr;
@@ -240,7 +242,8 @@ fn begin(
     let extensions: Vec<_> = extensions.collect();
     let mut init = init_data(&paths, &extensions, VSCODE);
     init.fields["quality"] = json!("stable");
-    init.fields["consoleForward"]["includeStack"] = json!(false);
+    // Else nobody knows which extension wrote a line of the log.
+    init.fields["consoleForward"]["includeStack"] = json!(true);
 
     let options = HostOptions {
         program: Some(program),
@@ -255,7 +258,9 @@ fn begin(
     session.storage = Some(storage);
     let (reply, replies) = channel();
     let to_app = ui.clone();
-    session.forward(path, move |call| forward(call, &to_app, &reply), replies);
+    let mut missing = Missing::default();
+    let send = move |call| forward(call, &to_app, &reply, &mut missing);
+    session.forward(path, send, replies);
     session.main_thread = Some(Box::new(Link {
         sent,
         ui: ui.clone(),
@@ -332,12 +337,18 @@ fn read_stderr(mut from: impl Read, lines: Sender<String>, waker: &Waker) {
 fn path(service: &str, method: &str) -> Option<Path> {
     match by(service, method) {
         Some(By::Session) => None,
-        None => Some(Path::Forwarded),
+        Some(By::Seen) => Some(Path::Observed),
+        Some(By::App | By::Nothing) | None => Some(Path::Forwarded),
     }
 }
 
-/// Hands a call of the host to the app.
-fn forward(call: ForwardedRequest, ui: &Ui, reply: &Sender<(u32, Result<Value, Value>)>) {
+/// Hands a call of the host to the app, or answers it if that would not know it.
+fn forward(
+    call: ForwardedRequest,
+    ui: &Ui,
+    reply: &Sender<(u32, Result<Value, Value>)>,
+    missing: &mut Missing,
+) {
     let ForwardedRequest {
         req,
         proxy: service,
@@ -346,6 +357,16 @@ fn forward(call: ForwardedRequest, ui: &Ui, reply: &Sender<(u32, Result<Value, V
     } = call;
     if service.is_empty() {
         return ui.say(FromHost::Cancel(req));
+    }
+    let who = by(service, &method);
+    if matches!(who, None | Some(By::Nothing)) {
+        // `undefined`, as RSCode does: an error would end code that does not expect one.
+        reply.send((req, Ok(Value::Null))).ok();
+        let line = who.is_none().then(|| missing.note(service, &method));
+        return line
+            .flatten()
+            .into_iter()
+            .for_each(|line| ui.say(FromHost::Log(line)));
     }
     if !fits(&args) {
         let why = format!("{service}.{method} was refused: its arguments are too large");
@@ -690,7 +711,7 @@ mod tests {
             &init["environment"]["appName"],
         ];
         assert_eq!(about, [VSCODE, "stable", "OpenIDE"]);
-        assert_eq!(init["consoleForward"]["includeStack"], false);
+        assert_eq!(init["consoleForward"]["includeStack"], true);
         assert_eq!(init["extensions"]["allExtensions"][0]["name"], "hello");
 
         let (first, service, method, args) = t.call();
@@ -883,11 +904,55 @@ mod tests {
             let why = t.closed();
             assert!(why.contains("cannot read"), "{why}");
         }
-        // Neither is a service. Answers that nobody waits for are dropped.
+        // Neither is a service: nobody but the log hears of them. Answers that nobody waits for are dropped.
         let no = vec![9, 0, 0, 0, 200, 0, 0, 0, 1, b'1'];
         let t = Try::new(json!({ "messages": [request(0, "[]"), no, request(255, "[7]")] }));
         t.ready();
-        assert_eq!((t.call().3, t.call().3), (vec![], vec![json!(7)]));
+        t.until("a line", |m| match m {
+            FromHost::Log(line) => {
+                assert_eq!(line, "Not implemented in OpenIDE: <unknown proxy>.$m");
+                Some(())
+            }
+            _ => None,
+        });
+        t.logged("reply", |r| *r == json!([1, null]));
+        t.host().send(ping(1));
+        assert!(reply(&t, 1).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_call_is_answered_and_counted() {
+        let call = json!(["MainThreadClipboard", "$readText"]);
+        let quiet = json!(["MainThreadTelemetry", "$publicLog2", "x"]);
+        let last = json!(["MainThreadCommands", "$last"]);
+        let seen = json!(["MainThreadExtensionService", "$onDidActivateExtension", { "value": "a" }, 1, 2, 3]);
+        let mut calls = vec![call; 1000];
+        calls.extend([quiet, seen, last]);
+        let t = Try::new(json!({ "calls": calls }));
+        let (mut lines, mut saw) = (Vec::new(), 0);
+        t.until("the last call", |m| {
+            match m {
+                FromHost::Log(line) => lines.push(line),
+                FromHost::Saw { args, .. } => {
+                    assert_eq!(args.len(), 4);
+                    saw += 1;
+                }
+                FromHost::Call { method, .. } => {
+                    assert_eq!(method, "$last");
+                    return Some(());
+                }
+                _ => {}
+            }
+            None
+        });
+        let said = "Not implemented in OpenIDE: MainThreadClipboard.$readText";
+        let more = [10, 100, 1000].map(|n| format!("{said} ({n} times)"));
+        assert_eq!((&lines[0][..], &lines[1..]), (said, &more[..]));
+        assert_eq!(saw, 1);
+        // Each got its answer, also the two after them.
+        t.logged("reply", |r| *r == json!([1002, null]));
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert_eq!(log.matches("{\"reply\":").count(), 1002);
     }
 
     #[test]

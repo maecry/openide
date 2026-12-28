@@ -21,6 +21,7 @@ pub struct Launch {
     pub data: PathBuf,
     pub folder: Option<PathBuf>,
     pub extensions: Vec<Installed>,
+    #[allow(dead_code, reason = "there are no settings to read yet")]
     pub editor: EditorConfig,
     /// Variables that hold API keys.
     pub scrub_env: Vec<String>,
@@ -37,7 +38,7 @@ pub enum FromHost {
         method: String,
         args: Vec<Value>,
     },
-    Cancel(u32),
+    Cancel(#[allow(dead_code, reason = "no answer takes long yet")] u32),
     /// The session answered.
     Saw {
         service: &'static str,
@@ -65,6 +66,7 @@ pub enum ToHost {
         method: &'static str,
         args: Vec<Value>,
     },
+    #[allow(dead_code, reason = "there are no settings to read yet")]
     ReadSettings(EditorConfig),
 }
 

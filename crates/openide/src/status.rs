@@ -91,8 +91,22 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .children(s.server_status().map(|said| item("lsp", said, k)))
             .child(item("language", language(doc.language()), k));
     }
-    bar.children((s.extension_status()).map(|said| item("extensions", said, k)))
-        .children(right)
+    bar.children(extensions(s, k)).children(right)
+}
+
+/// Opens the log of the extension host.
+fn extensions(s: &Ide, k: &Kit) -> Option<El> {
+    let button = Button::new(s.extension_status()?)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Show the log of the extension host")
+        .on_press(|s: &mut Ide, tx: &mut Tx| run_command(s, "openide.extensions.showLog", tx))
+        .build(k)
+        .key("status/extensions")
+        // As for `status/changes`.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true);
+    Some(button)
 }
 
 /// The wait for the second step of a chord. A press anywhere ends it.
