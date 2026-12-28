@@ -313,6 +313,13 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - Text for an editor the app draws itself: typing comes as `Key::Text` in `on_key`, composed text only through `App::on_ime` and `.ime_cursor()`.
 - `SplitPane::vertical(share, first, second).on_change(..)` for a pane below another. Keep it in the tree while the pane is closed, or the first pane loses its scroll position.
 
+## Output
+- A channel is a name in `output.rs`: `ide.output.log("Name").push(text, error)` writes to it and makes it if there is none; one that is always there goes into `Output::default`. On the UI thread only: a worker sends its
+  lines with its answer, as `git::noted` does for `scm.rs`. In a pump, `Ide::shows_output` says whether that changed what is on screen. `Ide::show_output(Some("Name"))` opens one.
+- `Log::push` is the one way in: it bounds, spells out escape codes with `visible` (so do not call that before) and takes the login out of addresses. What of a server may name the home folder goes through `transport::without_home` first.
+- The view is Rune's `LogView`, which builds only the lines on screen. `AnsiLogView` lays out the whole text each time: only for short ones.
+- `git::ask` notes each command inside `git::noted`. A secret must not get into git's arguments: they are shown.
+
 ## Side bar and search
 - `search.rs` is the engine, `search_view.rs` the view and `Ide::search`. `Ide::select_spots` selects a range of the document in front and scrolls to it:
   `Ide::reveal` puts an unseen highlight keyed `find::CURRENT` at the selection (`TextHighlight::caret` if it is empty: an empty range is skipped).

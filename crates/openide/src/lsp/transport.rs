@@ -548,7 +548,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// The first `seen` bytes of a text without the home folder.
-fn without_home(text: &str, seen: usize) -> String {
+pub fn without_home(text: &str, seen: usize) -> String {
     static HOME: LazyLock<Option<Regex>> =
         LazyLock::new(|| std::env::home_dir().and_then(|home| home_pattern(&home)));
     // It may be as long as a message.

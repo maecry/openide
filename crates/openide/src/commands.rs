@@ -11,7 +11,7 @@ use crate::chord::{Keys, Step};
 use crate::save::Then;
 use crate::settings::Page;
 use crate::terminal_view::KILL;
-use crate::{lines, problems};
+use crate::{lines, output, problems};
 
 const TOGGLE_TERMINAL: &str = "workbench.action.terminal.toggleTerminal";
 const FOCUS_EDITOR: &str = "workbench.action.focusActiveEditorGroup";
@@ -718,8 +718,11 @@ impl Commands {
             Ide::close_panel,
         );
         add(problems::SHOW, "Show Problems", Ide::toggle_problems);
+        add(output::SHOW, "Toggle Output", Ide::toggle_output);
+        add(output::CLEAR, "", Ide::clear_output);
         // The panel's tabs.
         add("openide.panel.problems", "", Ide::show_problems);
+        add("openide.panel.output", "", |s| s.show_output(None));
         add("openide.panel.terminal", "", Ide::show_terminals);
         add(
             "editor.action.marker.nextInFiles",
@@ -825,6 +828,7 @@ impl Commands {
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
             ("mod+shift+m", problems::SHOW),
+            ("mod+shift+u", output::SHOW),
             ("mod+0", "workbench.action.focusSideBar"),
             ("mod+1", FIRST_GROUP),
             ("mod+2", SECOND_GROUP),
@@ -1152,6 +1156,7 @@ mod tests {
             ("mod+shift+h", "workbench.action.replaceInFiles"),
             ("mod+shift+g", "workbench.view.scm"),
             ("mod+shift+m", "workbench.actions.view.problems"),
+            ("mod+shift+u", "workbench.action.output.toggleOutput"),
             ("mod+alt+i", "workbench.action.chat.open"),
             ("alt+z", "editor.action.toggleWordWrap"),
             ("mod+=", "editor.action.fontZoomIn"),

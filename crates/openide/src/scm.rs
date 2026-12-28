@@ -26,7 +26,8 @@ use crate::bulk::{count, list, stamp_in};
 use crate::doc::{Doc, normalise};
 use crate::explorer::{self, deletable, entry};
 use crate::follow::{self, Kind};
-use crate::git::{self, Entry, GitError, Repo, State, Status, Switched, leads_out};
+use crate::git::{self, Entry, GitError, Ran, Repo, State, Status, Switched, leads_out};
+use crate::output;
 use crate::save::same_file;
 use crate::search::Stamp;
 use crate::watch::Changes;
@@ -157,7 +158,8 @@ impl Waits {
     }
 }
 
-type Worker = (Sender<(Job, Repo)>, Receiver<Done>);
+/// With each answer come the gits that ran for it.
+type Worker = (Sender<(Job, Repo)>, Receiver<(Vec<Ran>, Done)>);
 
 /// A row of the tree.
 pub struct Row {
@@ -244,7 +246,7 @@ impl Scm {
         if self.busy.take().is_some()
             && let Some((_, done)) = self.worker.take()
         {
-            done.iter().find(|d| matches!(d, Done::Changed { .. }));
+            done.iter().find(|(_, d)| matches!(d, Done::Changed { .. }));
         }
     }
 
@@ -308,14 +310,21 @@ impl Scm {
     }
 }
 
-fn work(jobs: Receiver<(Job, Repo)>, done: Sender<Done>, waits: Arc<Waits>, wake: Wake) {
+fn work(
+    jobs: Receiver<(Job, Repo)>,
+    done: Sender<(Vec<Ran>, Done)>,
+    waits: Arc<Waits>,
+    wake: Wake,
+) {
     // What the last status said, for the diffs.
     let mut entries: Vec<Entry> = Vec::new();
     while let Ok((job, repo)) = jobs.recv() {
         if let Some(waits) = waits.of(&job) {
             waits.store(false, Ordering::Relaxed);
         }
-        let result = match job {
+        // The user asks for nothing by typing, and there would be one after another.
+        let quiet = matches!(job, Job::Lines { .. });
+        let (result, mut ran) = git::noted(|| match job {
             Job::Head => Done::Head(git::head(&repo)),
             Job::Status => {
                 let got = git::status(&repo);
@@ -335,8 +344,11 @@ fn work(jobs: Receiver<(Job, Repo)>, done: Sender<Done>, waits: Arc<Waits>, wake
                 let got = change(&repo, &job);
                 Done::Changed { job, got }
             }
-        };
-        if done.send(result).is_err() {
+        });
+        if quiet {
+            ran.clear();
+        }
+        if done.send((ran, result)).is_err() {
             return;
         }
         wake();
@@ -480,7 +492,7 @@ fn rows(status: &Status, old: Option<&TreeModel<Row>>) -> TreeModel<Row> {
     tree
 }
 
-fn said(e: GitError) -> String {
+pub fn said(e: GitError) -> String {
     match e {
         GitError::Missing => "Git is not installed.".into(),
         GitError::NoRepository => "This folder is not in a git repository.".into(),
@@ -636,7 +648,7 @@ impl Ide {
     pub fn pump_scm(&mut self) -> bool {
         let mut hit = false;
         while let Some((_, rx)) = &self.scm.worker {
-            let done = match rx.try_recv() {
+            let (ran, done) = match rx.try_recv() {
                 Ok(done) => done,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -646,6 +658,13 @@ impl Ide {
                 }
             };
             hit = true;
+            let log = self.output.log(output::GIT);
+            for Ran { command, error } in ran {
+                log.push(&command, false);
+                if let Some(error) = error {
+                    log.push(&error, true);
+                }
+            }
             let scm = &mut self.scm;
             match done {
                 Done::Head(head) => {

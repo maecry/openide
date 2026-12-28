@@ -13,6 +13,7 @@
 //! `stage`, `unstage`, `discard`, `commit` and `switch` run filters and hooks too, as the user's own
 //! git does: only for a button that the user pressed.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -126,7 +127,7 @@ const PATHS: &[&[u8]] = &[
 /// May stand before any setting that is a path.
 const OPTIONAL: &[u8] = b":(optional)";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum GitError {
     Missing,
     NoRepository,
@@ -586,6 +587,55 @@ impl Ended {
     }
 }
 
+/// A git that ran, for the user to read. Neither is fit to be shown yet.
+pub struct Ran {
+    /// The command, and how it ended.
+    pub command: String,
+    /// What it said, if it failed and said something.
+    pub error: Option<String>,
+}
+
+thread_local! {
+    /// `None` unless in `noted`.
+    static RAN: RefCell<Option<Vec<Ran>>> = const { RefCell::new(None) };
+}
+
+/// Notes each git that `f` runs, but not those that only look whether the repository is safe.
+pub fn noted<T>(f: impl FnOnce() -> T) -> (T, Vec<Ran>) {
+    RAN.set(Some(Vec::new()));
+    let got = f();
+    (got, RAN.take().unwrap_or_default())
+}
+
+fn note(args: &[&str], took: Duration, got: &Result<Ended, GitError>) {
+    RAN.with_borrow_mut(|ran| {
+        let Some(ran) = ran else { return };
+        let (code, error) = match got {
+            Ok(ended) if ended.code == Some(0) => (None, None),
+            Ok(ended) => {
+                // `commit` says there that there is nothing to commit.
+                let quiet = ended.last.trim_ascii().is_empty();
+                let said = if quiet { &ended.out } else { &ended.last };
+                let from = said.len().saturating_sub(MAX_LAST);
+                let mut said = &said[from..];
+                if from > 0 {
+                    // The rest of a line could be the end of a password.
+                    let end = said.iter().position(|b| *b == b'\n');
+                    said = &said[end.map_or(said.len(), |end| end + 1)..];
+                }
+                let said = String::from_utf8_lossy(said).into_owned();
+                let said = Some(said).filter(|said| !said.trim().is_empty());
+                (ended.code, said)
+            }
+            Err(e) => (None, Some(crate::scm::said(e.clone()))),
+        };
+        let code = code.map_or(String::new(), |code| format!(", exit code {code}"));
+        let (args, ms) = (args.join(" "), took.as_millis());
+        let command = format!("> git {args} [{ms} ms{code}]");
+        ran.push(Ran { command, error });
+    });
+}
+
 /// What git prints for `args`, if it succeeds. Blocks: not for the UI thread.
 pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec<u8>, GitError> {
     ask(repo, args, input, limit)?.answer()
@@ -593,7 +643,10 @@ pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec
 
 fn ask(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended, GitError> {
     local_only(repo)?;
-    start(repo, args, input, limit)
+    let began = Instant::now();
+    let got = start(repo, args, input, limit);
+    note(args, began.elapsed(), &got);
+    got
 }
 
 /// Only for `ask` and `settings`: this does not look at what the repository names.

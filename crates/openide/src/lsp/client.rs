@@ -219,7 +219,8 @@ impl Client {
                     self.answer(id, method, &params);
                 }
                 Some(_) => {}
-                None if matches!(method, "window/logMessage" | "window/showMessage") => {}
+                None if matches!(method, "window/logMessage" | "window/showMessage")
+                    && !params["message"].is_string() => {}
                 None => events.push(Event::Notification(method.to_owned(), params)),
             }
             return;

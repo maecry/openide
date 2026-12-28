@@ -7,7 +7,7 @@ use crate::agent_panel::visible;
 use crate::app::{EDITOR, Ide, Overlay, name, run_command};
 use crate::commands::{BACK, DEFINITION, REFERENCES, SPLIT, chord_label, edits, is_field};
 use crate::terminal_view::KILL;
-use crate::{problems, scm_view};
+use crate::{output, problems, scm_view};
 
 pub const BAR: &str = "menu/bar";
 /// Between two groups of rows.
@@ -111,6 +111,7 @@ const MENUS: [Entry; 7] = [
             "workbench.action.chat.open",
             LINE,
             problems::SHOW,
+            output::SHOW,
             "workbench.action.terminal.toggleTerminal",
             LINE,
             "editor.action.toggleWordWrap",

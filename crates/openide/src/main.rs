@@ -26,6 +26,7 @@ mod lines;
 mod lsp;
 mod markdown;
 mod menu_bar;
+mod output;
 mod problems;
 mod procs;
 mod quick_open;

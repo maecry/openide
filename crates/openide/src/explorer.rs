@@ -860,6 +860,7 @@ mod tests {
             ("terminal/kill", true),
             ("panel/close", true),
             ("panel/tab-problems", true),
+            ("panel/tab-output", true),
             ("status/problems", true),
         ] {
             let mut f = Fixture::new(&["src/a.rs", "b.txt"]);
