@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -217,7 +218,7 @@ impl Config {
 
     /// The settings and all that the file says, or `None` if there is no file.
     fn read(path: &Path) -> io::Result<Option<(Config, Map<String, Value>)>> {
-        let bytes = match fs::read(path) {
+        let bytes = match patiently(|| fs::read(path)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             read => read?,
         };
@@ -359,7 +360,21 @@ fn write(json: &Map<String, Value>, path: &Path) -> io::Result<()> {
     file.write_all(&serde_json::to_vec_pretty(json)?)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(tmp, path)
+    patiently(|| fs::rename(&tmp, path))
+}
+
+/// Tries again for a tenth of a second if Windows refuses it: a virus scanner or a backup has a file to itself for a
+/// moment, often one that was just written. Without the settings no extension and no language server would run.
+fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    // Of Windows: access denied, a sharing violation, a locked part.
+    let is_refused = |e: &io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+    for _ in 0..5 {
+        match act() {
+            Err(e) if is_refused(&e) => std::thread::sleep(Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    act()
 }
 
 /// `$OPENIDE_CONFIG_DIR/config.json` if set, else `<config dir>/openide/config.json`.
@@ -393,6 +408,33 @@ pub const PRESETS: &[(&str, &str)] = &[
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A file that another program has to itself for a moment, as a virus scanner does.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_busy_for_a_moment_is_read_and_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        sample().save(&path).unwrap();
+        let hold = || {
+            let file = fs::File::options().read(true).share_mode(0).open(&path);
+            let file = file.unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(file);
+            })
+        };
+        let held = hold();
+        assert!(Config::load(&path).unwrap() == sample());
+        held.join().unwrap();
+        let held = hold();
+        sample().save(&path).unwrap();
+        held.join().unwrap();
+        // Not for ever.
+        let _held = fs::File::options().read(true).share_mode(0).open(&path);
+        assert!(Config::load(&path).is_err());
+    }
 
     fn sample() -> Config {
         Config {
