@@ -1580,9 +1580,12 @@ mod tests {
         f.run("search.action.replaceAll");
         f.answer("openide.bulk.confirm");
         f.ide.effects.clear();
+        // A window that waits to close hears of the wish all the same.
+        f.ide.settings.closing = Some((Instant::now(), true));
         f.run("workbench.action.files.save");
         assert!(f.ide.effects.is_empty());
         assert_eq!(notice(&f), BUSY);
+        assert!(matches!(f.ide.settings.closing.take(), Some((_, false))));
         f.ide.notice = None;
         f.ide.save_as(&doc, &f.path("a.txt"), Then::CloseTab);
         assert_eq!(notice(&f), BUSY);

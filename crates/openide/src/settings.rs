@@ -559,7 +559,17 @@ impl Ide {
         };
         // What the user has begun since is a reason to stay. In Settings only what is typed is.
         let free = matches!(self.overlay, Overlay::None | Overlay::Settings);
-        if !free || self.typed_in_settings() || self.refuse_unfinished() {
+        if !free || self.typed_in_settings() {
+            // Nobody would know why the window is still there.
+            let said = self.notice.take().unwrap_or_default();
+            self.notice = Some(
+                format!("{said} Close the window again.")
+                    .trim_start()
+                    .into(),
+            );
+            return;
+        }
+        if self.refuse_unfinished() {
             return;
         }
         if said_no && self.docs.iter().all(|d| d.edited.is_none()) {
@@ -1713,6 +1723,8 @@ mod tests {
         // A question or a menu stays.
         let ide = after(&|s| s.overlay = Overlay::Menu("menu/file"));
         assert!(!closed(&ide) && matches!(ide.overlay, Overlay::Menu(_)));
+        let said = format!("{KEY_DONE} Close the window again.");
+        assert_eq!(ide.notice, Some(said));
         // So does the window while a commit runs.
         let ide = after(&|s| s.scm.busy = Some("commit"));
         assert!(!closed(&ide) && matches!(ide.overlay, Overlay::None));
