@@ -793,7 +793,10 @@ mod tests {
             }
         }
         let missing = home.path().join("later/keybindings.json");
-        w.keep_from_agent([missing, config.clone()]);
+        // A kept folder is looked at like the files.
+        let folder = home.path().join("extensions");
+        fs::create_dir(&folder).unwrap();
+        w.keep_from_agent([missing, folder, config.clone()]);
         let refused = |e: String| assert!(e.contains("own settings"), "{e}");
         refused(read_file(&w, "link.json").unwrap_err());
         refused(plan_write(&w, "link.json", "x").err().unwrap());

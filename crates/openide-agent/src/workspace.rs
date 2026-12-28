@@ -53,6 +53,8 @@ impl Workspace {
     /// Where the system cannot tell, as on some network drives, it is a file like any other: a hard
     /// link is on the drive of the settings. But if it has other names and the settings cannot be
     /// looked at, it counts as one of them.
+    // shortcut: a hard link to a file inside a kept folder is not seen; go through the folder's files
+    // if an agent must not get at those.
     pub(crate) fn is_link_to_kept(&self, file: &File, full: &Path) -> bool {
         let Some((names, id)) = identity(file) else {
             return false;
@@ -161,12 +163,16 @@ fn real(path: &Path) -> PathBuf {
     path.ancestors().find_map(there).unwrap_or(path.clone())
 }
 
-/// Opens a file only to ask what it is, so on Windows also one that another program has locked.
+/// Opens a file or folder only to ask what it is, so on Windows also one that another program has locked.
 fn open_to_ask(path: &Path) -> io::Result<File> {
     let mut how = File::options();
     how.read(true);
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::access_mode(&mut how, 0);
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_FLAG_BACKUP_SEMANTICS`: folders do not open without it.
+        how.access_mode(0).custom_flags(0x0200_0000);
+    }
     how.open(path)
 }
 
