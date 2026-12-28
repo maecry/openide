@@ -70,17 +70,22 @@ pub fn specs() -> Value {
     ])
 }
 
-/// The bytes of a regular, non-binary file no larger than `MAX_READ_BYTES`.
-fn load(file: &Path, shown: &str) -> Result<Vec<u8>, String> {
+/// The bytes of a regular, non-binary file no larger than `MAX_READ_BYTES`, unless it is
+/// `Workspace::is_link_to_kept`.
+fn load(ws: &Workspace, file: &Path, shown: &str) -> Result<Vec<u8>, String> {
     let err = |e: std::io::Error| format!("{shown}: {e}");
     // Checked before opening: opening a pipe or device can block forever.
     if !fs::metadata(file).map_err(err)?.is_file() {
         return Err(format!("{shown}: not a file"));
     }
     let mut bytes = Vec::new();
-    fs::File::open(file)
-        .map_err(err)?
-        .take(MAX_READ_BYTES + 1)
+    let open = fs::File::open(file).map_err(err)?;
+    if ws.is_link_to_kept(&open, file) {
+        return Err(format!(
+            "{shown}: another name of the editor's own settings, which only the user may open"
+        ));
+    }
+    open.take(MAX_READ_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(err)?;
     if bytes.len() as u64 > MAX_READ_BYTES {
@@ -95,8 +100,8 @@ fn load(file: &Path, shown: &str) -> Result<Vec<u8>, String> {
 }
 
 /// For editing: lossy decoding here would corrupt the file when it is written back.
-fn load_utf8(file: &Path, shown: &str) -> Result<String, String> {
-    String::from_utf8(load(file, shown)?).map_err(|_| format!("{shown}: not UTF-8 text"))
+fn load_utf8(ws: &Workspace, file: &Path, shown: &str) -> Result<String, String> {
+    String::from_utf8(load(ws, file, shown)?).map_err(|_| format!("{shown}: not UTF-8 text"))
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -119,7 +124,7 @@ pub fn read_file(ws: &Workspace, path: &str) -> Result<String, String> {
 /// What `read_file` gives, and the real path of the file if that is all of it as it is.
 pub(crate) fn read(ws: &Workspace, path: &str) -> Result<(String, Option<PathBuf>), String> {
     let full = in_project(ws, ws.resolve(path)?, path)?;
-    let bytes = load(&full, path)?;
+    let bytes = load(ws, &full, path)?;
     let (text, whole) = match String::from_utf8(bytes) {
         Ok(text) => (text, true),
         Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
@@ -250,7 +255,7 @@ pub fn search(ws: &Workspace, query: &str, cancel: &AtomicBool) -> Result<String
         let rel = rel
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
-        let Ok(bytes) = load(entry.path(), &rel) else {
+        let Ok(bytes) = load(ws, entry.path(), &rel) else {
             continue;
         };
         for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
@@ -312,7 +317,7 @@ pub fn plan_edit(ws: &Workspace, path: &str, old: &str, new: &str) -> Result<Edi
         return Err("old_string must not be empty".into());
     }
     let full = writable(ws, Path::new(path))?;
-    let before = load_utf8(&full, path)?;
+    let before = load_utf8(ws, &full, path)?;
     let (mut old, mut new) = (old.to_string(), new.to_string());
     // Models send LF; files checked out on Windows often have CRLF.
     if !before.contains(&old) && before.contains("\r\n") && !old.contains('\r') {
@@ -337,7 +342,7 @@ pub fn plan_edit(ws: &Workspace, path: &str, old: &str, new: &str) -> Result<Edi
 pub fn plan_write(ws: &Workspace, path: &str, content: &str) -> Result<Edit, String> {
     let full = writable(ws, Path::new(path))?;
     let before = if full.exists() {
-        load_utf8(&full, path)?
+        load_utf8(ws, &full, path)?
     } else {
         String::new()
     };
@@ -359,7 +364,7 @@ pub fn apply(ws: &Workspace, edit: &Edit) -> Result<(), String> {
     let full = writable(ws, inside)?;
     let unchanged = full == edit.path
         && if full.exists() {
-            load_utf8(&full, &shown).is_ok_and(|now| now == edit.before)
+            load_utf8(ws, &full, &shown).is_ok_and(|now| now == edit.before)
         } else {
             edit.before.is_empty()
         };
@@ -770,6 +775,47 @@ mod tests {
         assert_eq!(read_file(&w, "cfg/config.json").unwrap(), "needle");
         apply(&w, &plan_write(&w, "cfg/other.json", "y").unwrap()).unwrap();
         assert!(plan_write(&w, "cfg/config.json5", "x").is_ok());
+    }
+
+    #[test]
+    fn another_name_of_the_apps_settings_is_not_the_agents() {
+        let (_d, mut w) = ws();
+        // Outside the open folder, as they are.
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.json");
+        fs::write(&config, "needle").unwrap();
+        put(&w, "a.txt", "needle");
+        for (from, to) in [(&config, "link.json"), (&w.root().join("a.txt"), "b.txt")] {
+            if fs::hard_link(from, w.root().join(to)).is_err() {
+                // Two drives.
+                println!("no hard links: not tested");
+                return;
+            }
+        }
+        let missing = home.path().join("later/keybindings.json");
+        w.keep_from_agent([missing, config.clone()]);
+        let refused = |e: String| assert!(e.contains("own settings"), "{e}");
+        refused(read_file(&w, "link.json").unwrap_err());
+        refused(plan_write(&w, "link.json", "x").err().unwrap());
+        refused(plan_edit(&w, "link.json", "needle", "x").err().unwrap());
+        // Other files with two names are files like any other.
+        assert_eq!(read_file(&w, "a.txt").unwrap(), "needle");
+        assert!(plan_edit(&w, "b.txt", "needle", "x").is_ok());
+        assert_eq!(
+            search(&w, "needle").unwrap(),
+            "a.txt:1: needle\nb.txt:1: needle"
+        );
+        // Also if it became one while the user was asked.
+        put(&w, "new.txt", "needle");
+        let edit = plan_write(&w, "new.txt", "x").unwrap();
+        fs::remove_file(w.root().join("new.txt")).unwrap();
+        fs::hard_link(&config, w.root().join("new.txt")).unwrap();
+        assert!(apply(&w, &edit).is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "needle");
+        // Without the links the names are free again.
+        fs::remove_file(&config).unwrap();
+        fs::remove_file(w.root().join("new.txt")).unwrap();
+        assert_eq!(read_file(&w, "link.json").unwrap(), "needle");
     }
 
     /// The 8.3 name of a file, if the drive has one that is another.

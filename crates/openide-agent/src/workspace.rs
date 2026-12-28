@@ -1,6 +1,7 @@
 //! The folder the user opened, and the one place that decides whether a path is inside it.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -38,13 +39,29 @@ impl Workspace {
     }
 
     /// Whether `full`, from `confine`, is one of those files or would be below it.
-    // shortcut: goes by the path, so a hard link to one, or the same file through a network share of
-    // this computer, is not seen; compare volume and file index once std has them
-    // (`windows_by_handle`).
+    // shortcut: goes by the path, so the same file through a network share of this computer is not
+    // seen; have `is_link_to_kept` look at files with one name too if that matters.
     pub(crate) fn is_kept(&self, full: &Path) -> bool {
         // Looked up each time: a link or a folder on the way may be new.
         let full = folded(full);
         self.kept.iter().any(|f| full.starts_with(folded(&real(f))))
+    }
+
+    /// Whether `file`, open as `full`, is one of those files under another name: a hard link, which may
+    /// lead out of the open folder. Looks at them only if the file has more than one name.
+    ///
+    /// Where the system cannot tell, as on some network drives, it is a file like any other: a hard
+    /// link is on the drive of the settings. But if it has other names and the settings cannot be
+    /// looked at, it counts as one of them.
+    pub(crate) fn is_link_to_kept(&self, file: &File, full: &Path) -> bool {
+        let Some((names, id)) = identity(file) else {
+            return false;
+        };
+        let is = |kept: &PathBuf| match open_to_ask(kept) {
+            Ok(kept) => identity(&kept).is_none_or(|kept| kept.1 == id),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        };
+        names > 1 && !self.is_kept(full) && self.kept.iter().any(is)
     }
 
     pub fn root(&self) -> &Path {
@@ -142,6 +159,38 @@ fn real(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let there = |above: &Path| Some(canonical(above).ok()?.join(path.strip_prefix(above).ok()?));
     path.ancestors().find_map(there).unwrap_or(path.clone())
+}
+
+/// Opens a file only to ask what it is, so on Windows also one that another program has locked.
+fn open_to_ask(path: &Path) -> io::Result<File> {
+    let mut how = File::options();
+    how.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut how, 0);
+    how.open(path)
+}
+
+/// How many names an open file has, and its drive and number there, which are the same for all of
+/// them. `None` if the system does not tell.
+#[cfg(windows)]
+fn identity(file: &File) -> Option<(u64, (u64, u64))> {
+    use std::os::windows::io::AsRawHandle;
+    // shortcut: std has these only as unstable (`windows_by_handle`); use that once it is stable.
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut [u32; 13]) -> i32;
+    }
+    let mut info = [0; 13];
+    // SAFETY: the handle is open during the call, and `BY_HANDLE_FILE_INFORMATION` is 13 `u32`.
+    let known = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    let [.., drive, _, _, names, high, low] = info.map(u64::from);
+    known.then_some((names, (drive, high << 32 | low)))
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> Option<(u64, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some((meta.nlink(), (meta.dev(), meta.ino())))
 }
 
 /// The same for all names of one file.
