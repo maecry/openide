@@ -826,7 +826,8 @@ impl Ide {
         }
     }
 
-    /// Moves a tab of the group with the focus. Both numbers count the tabs of that group.
+    /// Moves a tab of the group with the focus, and takes the user there. Both numbers count the tabs
+    /// of that group.
     pub fn move_tab(&mut self, from: usize, to: usize) {
         let group = self.groups.focused;
         let Some(from) = self.in_group(group).nth(from) else {
@@ -835,8 +836,18 @@ impl Ide {
         let active = self.active_doc().map(|d| d.path.clone());
         let mut doc = self.docs.remove(from);
         doc.preview = false;
-        self.docs.insert(self.place_in(group, to), doc);
+        let at = self.place_in(group, to);
+        self.docs.insert(at, doc);
         self.active = active.and_then(|p| self.docs.iter().position(|d| d.path == p));
+        // What came up during the drag may be about the document in front.
+        if self.scm.shown.is_some() || !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        if self.active != Some(at) {
+            self.unfocus_docs();
+        }
+        self.show_tab(at);
+        self.brought_up(at);
     }
 
     /// Tab `i`, for the user, with the keyboard. Nothing if there is none.
@@ -2876,14 +2887,14 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_tab_keeps_the_active_document() {
+    fn a_moved_tab_comes_to_the_front() {
         let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
         for n in ["a.txt", "b.txt", "c.txt"] {
             f.open(n);
         }
         f.ide.move_tab(0, 2);
         assert_eq!(f.names(), ["b.txt", "c.txt", "a.txt"]);
-        assert_eq!(name(&f.ide.active_doc().unwrap().path), "c.txt");
+        assert_eq!(name(&f.ide.active_doc().unwrap().path), "a.txt");
     }
 
     #[test]

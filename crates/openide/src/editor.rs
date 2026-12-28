@@ -443,7 +443,7 @@ fn tabs(
         })
         .on_reorder(move |s: &mut Ide, r: TabReorder, tx| {
             keeping_keyboard(s, tx, |s| {
-                enter(s, group);
+                s.focus_group(group);
                 s.move_tab(r.from, r.to);
             });
         })

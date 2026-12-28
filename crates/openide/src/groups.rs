@@ -423,8 +423,8 @@ mod tests {
         f.ide.groups.other_front = Some(f.ide.docs[1].path.clone());
         assert_eq!(shown(&f.ide), "[a *c] | *b");
         f.ide.move_tab(0, 1);
-        assert_eq!(shown(&f.ide), "[*c a] | *b");
-        f.ide.move_tab(1, 0);
+        assert_eq!(shown(&f.ide), "[c *a] | *b");
+        f.ide.move_tab(0, 1);
         assert_eq!(shown(&f.ide), "[a *c] | *b");
         // A tab goes in at a place of the group too.
         f.ide.move_to_group(f.ide.active.unwrap(), 1, Some(0));
@@ -735,7 +735,7 @@ mod tests {
 
         // Within the strip: a tab that is not in front, and the one in front of the other group.
         for (tab, by, after) in [
-            ("t-c.txt", 90.0, "a *b | [*d c]"),
+            ("t-c.txt", 90.0, "a *b | [d *c]"),
             ("t-d.txt", -90.0, "a *b | [*d c]"),
         ] {
             let mut rt = start();
@@ -748,7 +748,41 @@ mod tests {
             rt.pointer_up(x + by, y);
             assert!(there(&mut rt), "{tab}");
             assert_eq!(shown(&rt.state), after);
+            typed(&mut rt, "x");
+            assert_eq!(texts(&rt).concat(), "", "{tab}");
         }
+    }
+
+    #[test]
+    fn a_tab_dragged_within_its_strip_comes_to_the_front() {
+        let drag = |rt: &mut Runtime<Ide>, tab: &str, by: f32| {
+            let (x, y) = rt.find(tab).unwrap();
+            rt.pointer_down(x, y);
+            for part in [0.5, 1.0] {
+                rt.pointer_move(x + by * part, y);
+                rt.frame(0.05);
+            }
+            rt.pointer_up(x + by, y);
+            rt.frame(0.4);
+        };
+        // The keyboard is in an editor, and goes along: in its group, and to the other.
+        let mut rt = live_window(two().ide);
+        drag(&mut rt, "t-a.txt", 90.0);
+        assert_eq!(shown(&rt.state), "[b *a] | c *d");
+        assert!(in_group(&mut rt, 0));
+        drag(&mut rt, "t-c.txt", 90.0);
+        assert_eq!(shown(&rt.state), "b *a | [d *c]");
+        assert!(in_group(&mut rt, 1));
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt), ["", "", "", "x"]);
+        // Under a question only the order changes: that may be about the document in front.
+        rt.update(|s, _| {
+            s.overlay = Overlay::Menu("menu/file");
+            s.move_tab(1, 0);
+        });
+        assert_eq!(shown(&rt.state), "b *a | [*c d]");
+        rt.update(|s, _| s.move_tab(1, 0));
+        assert_eq!(shown(&rt.state), "b *a | [d *c]");
     }
 
     #[test]
