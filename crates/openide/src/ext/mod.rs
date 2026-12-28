@@ -12,6 +12,8 @@ mod off;
 mod output;
 mod runtime;
 mod services;
+#[cfg(feature = "extensions")]
+mod settings_native;
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod store;
 #[cfg(feature = "extensions")]
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use openide_agent::config::Config;
+use openide_agent::config::{Config, EditorConfig};
 use rune::Tx;
 use serde_json::Value;
 
@@ -118,6 +120,8 @@ pub struct Ext {
     restarts: Vec<Instant>,
     /// With `State::Waiting`. `None` while the store lists what is installed.
     next_start: Option<Instant>,
+    /// What the host knows of our own settings.
+    editor: EditorConfig,
     /// How many hosts there were.
     number: u64,
     /// When the host was started.
@@ -266,6 +270,7 @@ impl Ext {
             restarting: false,
             restarts: Vec::new(),
             next_start: None,
+            editor: EditorConfig::default(),
             number: 0,
             since: Instant::now(),
             ending: Vec::new(),
@@ -382,6 +387,7 @@ impl Ide {
             editor: self.cfg.editor,
             scrub_env: self.key_envs(),
         };
+        self.ext.editor = launch.editor;
         self.ext.host = Some((self.ext.start)(launch, self.wake_handle()));
         self.ext.number += 1;
         self.ext.runs = runs;
@@ -393,6 +399,21 @@ impl Ide {
         let data = self.cfg_path.with_file_name(DATA);
         // The host gets another working directory than ours.
         std::path::absolute(&data).unwrap_or(data)
+    }
+
+    /// What the user, and extensions themselves, set for extensions.
+    pub fn extension_settings_path(&self) -> PathBuf {
+        self.extension_data().join("User").join("settings.json")
+    }
+
+    pub fn open_extension_settings(&mut self) {
+        self.open_own_file(&self.extension_settings_path(), "{}\n");
+    }
+
+    /// Has the host read that file again, and tells it our own settings.
+    pub fn tell_extension_settings(&mut self) {
+        self.ext.editor = self.cfg.editor;
+        self.send_host(ToHost::ReadSettings(self.cfg.editor));
     }
 
     /// The files of output channels are below it.
@@ -698,6 +719,10 @@ impl Ide {
             hit = true;
             self.store_did(done);
         }
+        // This runs after each handler, so whatever changes them has not to say so.
+        if self.ext.host.is_some() && self.ext.editor != self.cfg.editor {
+            self.tell_extension_settings();
+        }
         let Some(host) = &self.ext.host else {
             return hit;
         };
@@ -732,6 +757,10 @@ impl Ide {
                     self.take_seen(service, &method, &args);
                     // That one makes a notice.
                     hit |= method == "$onExtensionActivationError" || self.shows_output();
+                }
+                FromHost::Kept(said) => {
+                    self.kept.push(said);
+                    hit = true;
                 }
                 FromHost::Log(line) => {
                     self.log_host("", &line, false);
@@ -883,6 +912,7 @@ impl Ide {
         self.ext.installed = extensions;
         let (host, fake) = Host::fake();
         self.ext.host = Some(host);
+        self.ext.editor = self.cfg.editor;
         self.ext.number += 1;
         self.ext.runs = self.may_run();
         assert!(self.ext.runs.is_some(), "nothing in them to run");
@@ -1089,6 +1119,51 @@ mod tests {
             assert_eq!(f.ide.extension_status(), None);
             assert_eq!(f.ide.tick_ext(Instant::now()), (false, None));
         }
+    }
+
+    #[test]
+    fn saving_the_file_tells_the_host() {
+        let mut f = running();
+        // How often the host was told to read it, and the last tab size it got.
+        let told = |f: &mut Fixture| {
+            f.ide.pump_ext();
+            STARTED.with_borrow(|all| {
+                let sent: Vec<_> = all.last().unwrap().1.sent.try_iter().collect();
+                let read = sent.iter().filter_map(|m| match m {
+                    ToHost::ReadSettings(editor) => Some(editor.tab_size),
+                    _ => None,
+                });
+                let read: Vec<_> = read.collect();
+                (read.len(), read.last().copied())
+            })
+        };
+        assert_eq!(told(&mut f), (0, None));
+        let file = f.dir.path().join("cfg/extensions-data/User/settings.json");
+        f.run("openide.extensions.openSettings");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{}\n");
+        assert!(f.ide.effects.contains(&Effect::Focus("editor/code")));
+        assert_eq!(told(&mut f), (0, None));
+        let i = f.ide.active.unwrap();
+        f.ide.docs[i].text.replace_text("{\"a\": 1}");
+        f.run("workbench.action.files.save");
+        assert_eq!(told(&mut f), (1, Some(4)));
+        // It is opened as it is.
+        f.run("openide.extensions.openSettings");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"a\": 1}");
+        // Our own settings, from the page, and as the user saved the file.
+        f.ide.set_editor(|e| e.tab_size = 2);
+        assert_eq!(told(&mut f), (1, Some(2)));
+        let mut cfg = saved(&f);
+        cfg.change_editor(|e| e.tab_size = 8);
+        cfg.save(&f.ide.cfg_path).unwrap();
+        f.ide.saved(&f.ide.cfg_path.clone());
+        assert_eq!(told(&mut f), (1, Some(8)));
+        assert_eq!(told(&mut f), (0, None));
+        assert_eq!(count_starts(), 1);
+        // Without a host it is only saved.
+        f.ide.end_extensions();
+        f.ide.saved(&file);
+        assert!(f.ide.notice.is_none());
     }
 
     #[test]

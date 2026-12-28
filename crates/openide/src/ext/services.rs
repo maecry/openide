@@ -74,7 +74,7 @@ pub const SERVICES: &[(&str, &str, By)] = &[
 
 /// In the table, but without effect until their part is written. Those of the app are logged as missing until then.
 #[cfg(all(test, feature = "extensions"))]
-const NEXT: &[&str] = &["MainThreadConfiguration", "MainThreadStatusBar"];
+const NEXT: &[&str] = &["MainThreadStatusBar"];
 
 /// `None`: not in the table.
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]

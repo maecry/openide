@@ -462,7 +462,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   Never use `UserExtensions::scan`: it takes every folder for installed if `extensions.json` is missing, and follows an entry anywhere. Before the crate changes that list call `before_change`, and hold the lock it gives.
   Nor its `clean_up`, which can delete what is listed; ours is `clear`. Never walk an extension's folder by a function that calls itself: an overflow of the stack ends the app.
 - `Installed::manifest` is what the host gets; what is shown comes from the other fields, which are cut and went through `visible`.
-- `ext/host.rs` is the host as the app sees it (`Host`, `FromHost`, `ToHost`: plain values), `ext/native.rs` its thread, `ext/off.rs` both without the feature `extensions`. Only `native.rs` and
+- `ext/host.rs` is the host as the app sees it (`Host`, `FromHost`, `ToHost`: plain values), `ext/native.rs` its thread, `ext/off.rs` both without the feature `extensions`. Only `native.rs`, `settings_native.rs` and
   `store_native.rs` name a type of the vendored crates. `Host::fake()` gives a test the other ends, without a process.
 - `Host::stop`, `send` and `take` never wait. Dropping a `Host` ends the host too. The thread of `stop` ends once the process is gone: up to about 9 s if it has to be killed. What the app does not take holds up the
   session (256), then the crate's reader (256 messages or 64 MB), then the host.
@@ -481,6 +481,13 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `ext/messages.rs`: messages at the lower right, beside the agent panel and above the bottom one, so that they cover no question. Their buttons count 500 ms after the last change below them (`Messages::note_seen`): in a script
   wait that long. `modal: true` is `Overlay::ExtensionMessage`, opened by `tick_messages` 100 ms after the last overlay closed (before that `Ide::back` is not right yet), and goes by `Ext::care` as the folder's question does.
 - `$reveal` never takes the keyboard, does nothing over a question or a menu, and leaves a view of the panel that has the keyboard.
+- `ext/settings_native.rs` has the settings of extensions: their defaults and VS Code's, over them `editor_defaults` (eight values of `EditorConfig`, and nothing else of `config.json`), over all `extensions-data/User/settings.json`.
+  That file is read and written there, never by the crate, which has no limit. So `Settings` is loaded without any file. Every text goes through `check`, also the one to be written, and `edit` looks first whether
+  a language's block is an object: the crate's `set_property` panics if not. It is written with `bulk::write_doc`, once more if another window was faster.
+- The crate compares names of settings each with each (`compare`, `set_registry`, `push_distinct`): with many extensions that took minutes. Use `changed`, make a registry only at the start, and count names in `Room`, which also bounds
+  dots: each is an object in another. What an extension has beyond that is left out, and the log says how much.
+- `Session::configuration` is set only while `Session::begin` runs. With it the session would take each `update()` itself, wait for an answer to `("workbench", "updateConfiguration")`, and serve the next one inside of that. `Link::handle` answers them.
+- `pump_ext` compares `Ext::editor` with `cfg.editor`: whatever changes the editor's settings has not to tell the host. An own file of the app, as this one, goes into `Ide::is_settings_file`, `Ide::saved` and the list in `lsp/edits.rs`.
 - What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
 - A message, and what goes into one, is also bounded by what it takes in memory: `rpc::MAX_MARKS`, `session::MAX_RESTORED`, and `fits` in `native.rs`. A `serde_json::Value` is 72 bytes, so 1 MB of `[0],[0]` was 90 MB.
 - The end of the process is seen also while another program holds the host's pipe, but only on Windows (`watch` in the crate). Elsewhere such a crash shows once that program ends.

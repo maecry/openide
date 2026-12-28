@@ -21,7 +21,6 @@ pub struct Launch {
     pub data: PathBuf,
     pub folder: Option<PathBuf>,
     pub extensions: Vec<Installed>,
-    #[allow(dead_code, reason = "there are no settings to read yet")]
     pub editor: EditorConfig,
     /// Variables that hold API keys.
     pub scrub_env: Vec<String>,
@@ -50,6 +49,8 @@ pub enum FromHost {
         result: Result<Value, String>,
     },
     Log(String),
+    /// From the session itself: a file that a write left beside the settings, for the user.
+    Kept(String),
     /// The last one. Why, for the user: what follows "Extensions stopped: ", without a full stop.
     Closed(String),
 }
@@ -66,7 +67,7 @@ pub enum ToHost {
         method: &'static str,
         args: Vec<Value>,
     },
-    #[allow(dead_code, reason = "there are no settings to read yet")]
+    /// The settings file of the extensions again, and these of ours.
     ReadSettings(EditorConfig),
 }
 
