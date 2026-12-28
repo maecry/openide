@@ -123,6 +123,15 @@ pub(crate) fn click(rt: &mut rune::Runtime<Ide>, key: &str) {
     rt.frame(0.05);
 }
 
+/// In a test no window says that the frame was shown.
+pub(crate) fn presented(rt: &mut rune::Runtime<Ide>) {
+    for id in rt.core_mut().take_after_presented() {
+        let shown = rune::PresentedOutcome::Presented(None);
+        rt.core_mut().answer_after_presented(id, shown);
+    }
+    rt.frame(0.3);
+}
+
 /// Where the keyboard is.
 pub(crate) fn place(rt: &mut rune::Runtime<Ide>) -> Place {
     rt.frame(0.3);

@@ -212,7 +212,7 @@ impl Ide {
             }
             None => m.close,
         };
-        self.effects.push(Effect::LeaveMessages);
+        self.effects.push(Effect::LeaveGone);
         let (req, result) = (m.req, Ok(result));
         self.send_host(ToHost::Answer { req, result });
     }
@@ -229,7 +229,7 @@ impl Ide {
     pub fn forget_messages(&mut self) {
         if !self.ext.messages.all.is_empty() {
             self.ext.messages.all.clear();
-            self.effects.push(Effect::LeaveMessages);
+            self.effects.push(Effect::LeaveGone);
         }
         self.close_message();
     }
@@ -553,7 +553,7 @@ mod tests {
     use crate::ext::State;
     use crate::ext::commands::tests::{Talk, extension, running};
     use crate::ext::host::FromHost;
-    use crate::testing::{Fixture, click, live_window};
+    use crate::testing::{Fixture, click, live_window, presented};
 
     impl Messages {
         #[cfg(feature = "extensions")]
@@ -620,15 +620,6 @@ mod tests {
 
     fn long_ago() -> Instant {
         Instant::now().checked_sub(CALM).unwrap()
-    }
-
-    /// Here no window says that the frame was shown.
-    fn presented(rt: &mut Runtime<Ide>) {
-        for id in rt.core_mut().take_after_presented() {
-            let shown = rune::PresentedOutcome::Presented(None);
-            rt.core_mut().answer_after_presented(id, shown);
-        }
-        rt.frame(0.3);
     }
 
     /// As if the user had looked at it for a while.

@@ -105,6 +105,9 @@ fn of_extensions(s: &Ide, k: &Kit) -> El {
         .gap(2.0)
         .center_y()
         .clip_x()
+        .on_layout_tx(|s: &mut Ide, [x, _, w, _], tx| {
+            s.place_items(tx, |items| items.room = [x, x + w]);
+        })
         .children(s.extension_items(true, k))
         .child(row().grow(1.0))
         .children(s.extension_items(false, k))

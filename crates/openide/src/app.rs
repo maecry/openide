@@ -276,8 +276,8 @@ pub enum Effect {
     Blur,
     /// Give the keyboard to the editor if it is in the side bar, which closes.
     LeaveSide,
-    /// Give the keyboard back if the message of an extension that had it is gone.
-    LeaveMessages,
+    /// Give the keyboard back if the message or the item of an extension that had it is gone.
+    LeaveGone,
     /// Scroll the explorer to the row with this id.
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
@@ -1502,11 +1502,14 @@ impl Ide {
         !matches!(self.overlay, Overlay::None) || self.menu.is_some()
     }
 
-    /// Remembers where the keyboard is, for a menu or a message of an extension to give it back.
+    /// Remembers where the keyboard is, for a menu, a message or an item of an extension to give it back.
     pub fn note_back(&mut self, tx: &Tx) {
         let in_messages = tx.focus_within(ext::messages::COLUMN);
         self.ext.note_keyboard(in_messages);
-        let passing = in_messages || tx.focus_within(menu_bar::BAR);
+        let in_item = tx
+            .focused()
+            .is_some_and(|key| key.starts_with(ext::status_bar::ITEM));
+        let passing = in_messages || in_item || tx.focus_within(menu_bar::BAR);
         if matches!(self.overlay, Overlay::None) && !passing {
             self.back_nowhere = tx.focused().is_none();
             let mut all = KEEPS.into_iter().chain(FIELDS);
@@ -1619,10 +1622,13 @@ impl Ide {
                         self.run_effects(tx);
                     }
                 }
-                Effect::LeaveMessages => {
-                    let gone = tx.focus_within(ext::messages::COLUMN)
-                        && tx.focused().is_some_and(|key| !self.ext.has_message(key));
-                    if gone {
+                Effect::LeaveGone => {
+                    let in_messages = tx.focus_within(ext::messages::COLUMN);
+                    let gone = |key: &str| match key.strip_prefix(ext::status_bar::ITEM) {
+                        Some(n) => !self.ext.has_item(n),
+                        None => in_messages && !self.ext.has_message(key),
+                    };
+                    if tx.focused().is_some_and(gone) {
                         // Rune would give it to whatever is near, such as the agent's Stop. If its old place is gone
                         // too, nothing has it.
                         tx.blur();

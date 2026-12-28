@@ -14,7 +14,7 @@ mod runtime;
 mod services;
 #[cfg(feature = "extensions")]
 mod settings_native;
-mod status_bar;
+pub mod status_bar;
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod store;
 #[cfg(feature = "extensions")]
@@ -345,6 +345,11 @@ impl Ext {
     /// Whether the column still has the element with this key.
     pub fn has_message(&self, key: &str) -> bool {
         self.messages.has(key)
+    }
+
+    /// Whether the status bar shows the item with this number.
+    pub fn has_item(&self, n: &str) -> bool {
+        n.parse().is_ok_and(|n| self.items.shows(n))
     }
 
     /// Another question took the place of ours.
@@ -715,6 +720,7 @@ impl Ide {
         self.ext.commands = ExtCommands::default();
         self.ext.pressed = None;
         self.ext.items.clear();
+        self.leave_item();
         self.forget_messages();
         self.forget_channels();
     }

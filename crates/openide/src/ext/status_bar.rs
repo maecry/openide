@@ -4,23 +4,25 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use rune::{El, Tx, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune::{El, Tx, text};
+use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit};
 use serde_json::Value;
 
 use super::CALM;
 use super::messages::one_line;
 use super::services::ALLOWED;
+use super::weight;
 use crate::agent_panel::visible;
-use crate::app::Ide;
+use crate::app::{Effect, Ide};
 use crate::problems::{Severity, color};
 
 /// Of all extensions together.
 const MAX_ITEMS: usize = 50;
 /// Of the id that the host has for an item, in bytes.
 const MAX_ID: usize = 1000;
-/// Of the arguments of a command as JSON, in bytes. The host keeps larger ones itself and sends a number.
-const MAX_ARGS: usize = 10_000;
+/// Of the arguments of a command, about what they take in memory. The host keeps those of more than 10,000 bytes of JSON
+/// itself, and sends a number.
+const MAX_ARGS: usize = 100_000;
 /// Characters.
 const MAX_TEXT: usize = 100;
 const MAX_TOOLTIP: usize = 500;
@@ -28,6 +30,8 @@ const MAX_TOOLTIP_LINES: usize = 10;
 const MAX_FAILURE: usize = 300;
 /// How much of a text is looked at, in bytes: icons are taken out before it is cut.
 const MAX_SEEN: usize = 5000;
+/// Begins the key of each, before its number.
+pub const ITEM: &str = "status/ext-";
 /// However often an extension changes its items, the window is drawn again for them only so often.
 const REDRAW: Duration = Duration::from_millis(100);
 
@@ -36,6 +40,7 @@ const REDRAW: Duration = Duration::from_millis(100);
 pub struct Item {
     /// The host's.
     id: String,
+    /// Empty: it is not shown.
     pub text: String,
     /// Below the name of the extension.
     tooltip: String,
@@ -55,8 +60,11 @@ struct Shown {
     n: u64,
     item: Item,
     /// From where to where it went across the window, and since when. Those of the last `CALM`, and the one before.
+    /// `NOWHERE` while it had no text.
     places: Vec<([f32; 2], Instant)>,
 }
+
+const NOWHERE: [f32; 2] = [0.0, 0.0];
 
 #[derive(Default)]
 pub struct StatusItems {
@@ -67,6 +75,10 @@ pub struct StatusItems {
     is_full: bool,
     changed: bool,
     drawn: Option<Instant>,
+    /// From where to where they have room across the window. What goes beyond that is not shown.
+    pub room: [f32; 2],
+    /// The one with the keyboard, and since when.
+    focus: Option<(u64, Instant)>,
 }
 
 impl StatusItems {
@@ -113,6 +125,12 @@ impl StatusItems {
         }
         self.changed = false;
         self.drawn = Some(now);
+        for shown in self.all.iter_mut().filter(|s| s.item.text.is_empty()) {
+            // Else it would count as there all the time if it comes back to the same place.
+            if shown.places.last().is_some_and(|(at, _)| *at != NOWHERE) {
+                shown.places.push((NOWHERE, now));
+            }
+        }
         (true, None)
     }
 
@@ -127,16 +145,44 @@ impl StatusItems {
         places.push((place, now));
     }
 
+    fn is_seen(&self, shown: &Shown) -> bool {
+        let last = shown.places.last().map_or(NOWHERE, |(place, _)| *place);
+        // Half a point: the layout rounds.
+        let inside = last[0] >= self.room[0] - 0.5 && last[1] <= self.room[1] + 0.5;
+        !shown.item.text.is_empty() && last[0] < last[1] && inside
+    }
+
+    /// Whether all of it can be seen.
+    pub fn shows(&self, n: u64) -> bool {
+        self.all.iter().any(|s| s.n == n && self.is_seen(s))
+    }
+
+    fn focused(&mut self, n: u64, focused: bool, now: Instant) {
+        if focused {
+            self.focus = Some((n, now));
+        } else {
+            self.focus.take_if(|(at, _)| *at == n);
+        }
+    }
+
     /// What a press there runs, and for whom, if it was meant for this item: extensions move items under the pointer.
-    /// So it has to have been under `x` for all of `CALM`. `None` for a key.
+    /// So it has to have been under `x` for all of `CALM`. `None` for a key: then it has to have had the keyboard as
+    /// long, as Rune gives that to another when an item goes.
     fn pressed(&self, n: u64, x: Option<f32>, now: Instant) -> Option<(&Item, bool)> {
         let shown = self.all.iter().find(|s| s.n == n)?;
         let places = &shown.places;
         let is_old = |at: Instant| now.saturating_duration_since(at) >= CALM;
         let first = places.iter().rposition(|(_, at)| is_old(*at));
-        let is_under = |[from, to]: [f32; 2]| x.is_none_or(|x| from <= x && x < to);
-        let meant = first.is_some_and(|i| places[i..].iter().all(|(place, _)| is_under(*place)));
-        Some((&shown.item, meant))
+        let meant = match x {
+            Some(x) => first.is_some_and(|i| {
+                let mut places = places[i..].iter();
+                places.all(|([from, to], _)| *from <= x && x < *to)
+            }),
+            None => self
+                .focus
+                .is_some_and(|(at, since)| at == n && is_old(since)),
+        };
+        Some((&shown.item, meant && self.is_seen(shown)))
     }
 }
 
@@ -184,7 +230,36 @@ impl Ide {
             "$disposeEntry" => self.ext.items.remove(id),
             _ => self.log_missing("MainThreadStatusBar", method),
         }
+        self.leave_item();
         Ok(Value::Null)
+    }
+
+    /// If the one with the keyboard shows no longer.
+    pub fn leave_item(&mut self) {
+        let items = &mut self.ext.items;
+        if let Some((n, _)) = items.focus
+            && !items.shows(n)
+        {
+            items.focus = None;
+            self.effects.push(Effect::LeaveGone);
+        }
+    }
+
+    /// Takes in where they are. The view runs again only if others can be seen now.
+    pub fn place_items(&mut self, tx: &mut Tx, change: impl FnOnce(&mut StatusItems)) {
+        let items = &mut self.ext.items;
+        let seen = |items: &StatusItems| {
+            let all = items.all.iter();
+            all.map(|s| items.is_seen(s)).collect::<Vec<_>>()
+        };
+        let was = seen(items);
+        change(items);
+        if was == seen(items) {
+            tx.live_only();
+        } else {
+            self.leave_item();
+            self.run_effects(tx);
+        }
     }
 
     /// `$setEntry(id, statusId, extensionId, name, text, tooltip, hasTooltipProvider, command, color, backgroundColor,
@@ -195,12 +270,23 @@ impl Ide {
         let known = self.ext.installed.iter().find(|e| e.id == extension);
         let from = known.map_or("unknown", |e| &e.name).to_owned();
         let texts = [line(arg(4)), line(arg(3)), "Extension".into()];
-        let text = texts.into_iter().find(|text| !text.is_empty());
+        // Without a text it is hidden, as in VS Code. One of which nothing is left, such as an icon, has its name.
+        let is_hidden = arg(4).as_str().unwrap_or_default().is_empty();
+        let mut texts = texts.into_iter().filter(|_| !is_hidden);
+        let text = texts.find(|text| !text.is_empty());
 
         let command = arg(7);
-        let own = command["arguments"].as_array().cloned().unwrap_or_default();
-        let size = serde_json::to_string(&own).map_or(0, |all| all.len());
-        let command = command["id"].as_str().filter(|_| size <= MAX_ARGS);
+        let own = command["arguments"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let fits = weight(own, MAX_ARGS) <= MAX_ARGS;
+        let command = command["id"].as_str().filter(|_| fits);
+        if !fits {
+            let said = format!(
+                "An item of {from} in the status bar has no command: its arguments are too large"
+            );
+            self.log_host("", &said, false);
+        }
         let item = Item {
             id: id.to_owned(),
             text: text.unwrap_or_default(),
@@ -214,7 +300,7 @@ impl Ide {
             },
             left: arg(10) == true,
             priority: (arg(11).as_f64().filter(|p| p.is_finite())).unwrap_or(0.0),
-            command: command.map(|id| (id.to_owned(), own)),
+            command: command.map(|id| (id.to_owned(), own.to_vec())),
         };
         if self.ext.items.put(item).is_none() && !self.ext.items.is_full {
             self.ext.items.is_full = true;
@@ -254,12 +340,15 @@ impl Ide {
     }
 
     pub fn extension_items(&self, left: bool, k: &Kit) -> Vec<El> {
-        let all = self.ext.items.all.iter().filter(|s| s.item.left == left);
-        all.map(|shown| view(shown, k)).collect()
+        let items = &self.ext.items;
+        let all = items.all.iter().filter(|s| s.item.left == left);
+        let all = all.filter(|s| !s.item.text.is_empty());
+        all.map(|shown| view(shown, items.is_seen(shown), k))
+            .collect()
     }
 }
 
-fn view(shown: &Shown, k: &Kit) -> El {
+fn view(shown: &Shown, is_seen: bool, k: &Kit) -> El {
     let (n, item) = (shown.n, &shown.item);
     let from = format!("Extension: {}", item.from);
     let spoken = match item.spoken.is_empty() {
@@ -273,39 +362,42 @@ fn view(shown: &Shown, k: &Kit) -> El {
     };
     let danger = item.danger.map(|severity| color(severity, k));
     let label = text(item.text.clone()).truncate().shrink();
-    let el = match item.command {
-        Some(_) => Button::new(name)
-            .label_with(move |font, color| label.font(font).color(danger.unwrap_or(color)))
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help(help)
-            .on_press(move |s: &mut Ide, tx: &mut Tx| {
-                let x = tx.press_point().map(|p| p.window_x);
-                s.press_item(n, x, Instant::now());
-                s.run_effects(tx);
-            })
-            .build(k)
-            // As for `status/changes`.
-            .keyboard_focus_only()
-            .preserve_focus_on_press(true),
-        None => row()
-            .px(8.0)
-            .child(
-                label
-                    .font(k.ty.small)
-                    .color(danger.unwrap_or(k.c.text_muted)),
-            )
-            .label(name)
-            .help(help),
-    };
-    el.key(format!("status/ext-{n}"))
+    let el = Button::new(name)
+        .label_with(move |font, color| label.font(font).color(danger.unwrap_or(color)))
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        // It can lose its command and get it back while it has the keyboard.
+        .aria_disabled(item.command.is_none())
+        .skin_with(|skin| ButtonSkin {
+            disabled_opacity: 1.0,
+            ..skin
+        })
+        .help(help)
+        .on_press(move |s: &mut Ide, tx: &mut Tx| {
+            let x = tx.press_point().map(|p| p.window_x);
+            s.press_item(n, x, Instant::now());
+            s.run_effects(tx);
+        })
+        .build(k)
+        // As for `status/changes`.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
+        .on_focus_change(move |s: &mut Ide, focused, tx| {
+            s.ext.items.focused(n, focused, Instant::now());
+            tx.live_only();
+        })
+        .key(format!("{ITEM}{n}"))
         .shrink()
         .min_w(24.0)
         .max_w(240.0)
         .on_layout_tx(move |s: &mut Ide, [x, _, w, _], tx| {
-            s.ext.items.moved(n, [x, x + w], Instant::now());
-            tx.live_only();
-        })
+            s.place_items(tx, |items| items.moved(n, [x, x + w], Instant::now()));
+        });
+    match is_seen {
+        true => el,
+        // It has its room, but nothing reaches it.
+        false => el.opacity(0.0).inert().a11y_hidden(),
+    }
 }
 
 #[cfg(test)]
@@ -315,9 +407,10 @@ mod tests {
 
     use super::*;
     use crate::app::{EDITOR, Overlay};
+    use crate::commands::Place;
     use crate::ext::commands::tests::{Talk, extension, running};
     use crate::ext::host::{FromHost, ToHost};
-    use crate::testing::{Fixture, click, live_window};
+    use crate::testing::{Fixture, click, live_window, place, presented};
 
     const SERVICE: &str = "MainThreadStatusBar";
 
@@ -461,7 +554,7 @@ mod tests {
         let host = host(&mut f.ide);
         let mut long = entry("0", &"x".repeat(5000), json!(f64::NAN));
         long[5] = json!({ "value": "y\n".repeat(5000) });
-        long[7] = json!({ "id": "first.go", "arguments": ["z".repeat(20_000)] });
+        long[7] = json!({ "id": "first.go", "arguments": ["z".repeat(200_000)] });
         set(&host, &mut f.ide, long).unwrap();
         for i in 1..=60 {
             set(&host, &mut f.ide, entry(&i.to_string(), "a", json!(0))).unwrap();
@@ -471,6 +564,10 @@ mod tests {
         assert_eq!((first.text.len(), first.priority), (MAX_TEXT, 0.0));
         assert_eq!(first.tooltip.lines().count(), MAX_TOOLTIP_LINES);
         assert!(first.command.is_none());
+        assert_eq!(
+            log(&mut f.ide).matches("arguments are too large").count(),
+            1
+        );
         assert_eq!(log(&mut f.ide).matches("were left out").count(), 1);
         // Those that are there can still change.
         set(&host, &mut f.ide, entry("1", "b", json!(0))).unwrap();
@@ -484,7 +581,7 @@ mod tests {
         for (text, shown) in [
             ("$(sync~spin)", "First (Extension)"),
             ("\u{2800} \u{2800}", "First (Extension)"),
-            ("", "First (Extension)"),
+            ("", ""),
             ("a\u{202e}\n b", "a<U+202E> b"),
             ("\u{26a1}\u{fe0f} fast", "\u{26a1} fast"),
         ] {
@@ -511,7 +608,7 @@ mod tests {
         host.call(&mut f.ide, SERVICE, "$disposeEntry", json!([]));
         assert!(texts(&f.ide).is_empty());
         set(&host, &mut f.ide, json!(["a"])).unwrap();
-        assert_eq!(texts(&f.ide), ["Extension"]);
+        assert_eq!(texts(&f.ide), [""]);
         host.call(&mut f.ide, SERVICE, "$other", json!([]));
         assert!(log(&mut f.ide).contains("Not implemented in OpenIDE: MainThreadStatusBar.$other"));
     }
@@ -574,6 +671,7 @@ mod tests {
             set(&host, &mut f.ide, item).unwrap();
             let last = f.ide.ext.items.all.last_mut().unwrap();
             last.places = vec![([0.0, 9.0], Instant::now())];
+            f.ide.ext.items.room = [0.0, 9.0];
             let n = last.n;
             f.ide.press_item(n, Some(1.0), Instant::now() + CALM);
             assert!(calls(&host).is_empty(), "{id}");
@@ -612,6 +710,200 @@ mod tests {
             draw(&mut rt);
         }
         assert!(rt.state.ext.items.all[0].places.len() > 2);
+        click(&mut rt, &a);
+        assert_eq!(calls(&host).len(), 1);
+    }
+
+    fn item(host: &Talk, ide: &mut Ide, id: &str, text: &str) {
+        let item = with(entry(id, text, json!(0)), 7, json!({ "id": "first.go" }));
+        set(host, ide, item).unwrap();
+    }
+
+    fn focused(rt: &mut Runtime<Ide>) -> Option<String> {
+        let key = std::cell::RefCell::new(None);
+        rt.update(|_, tx| *key.borrow_mut() = tx.focused().map(str::to_owned));
+        key.into_inner()
+    }
+
+    fn focus(rt: &mut Runtime<Ide>, key: &str) {
+        let to = key.to_owned();
+        rt.update(move |_, tx| tx.focus(to, true));
+        rt.frame(0.1);
+    }
+
+    fn space(rt: &mut Runtime<Ide>) {
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::NONE,
+        });
+        rt.frame(0.1);
+    }
+
+    /// As if the one with the keyboard had it for a while.
+    fn calm_focus(rt: &mut Runtime<Ide>) {
+        let (_, since) = rt.state.ext.items.focus.as_mut().unwrap();
+        *since = since.checked_sub(CALM).unwrap();
+    }
+
+    #[test]
+    fn the_keyboard_does_not_go_to_the_next_item() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = host(&mut f.ide);
+        for id in ["a", "b", "c", "d"] {
+            item(&host, &mut f.ide, id, id);
+        }
+        let mut rt = live_window(f.ide);
+        let keys: Vec<_> = (0..4).map(|i| key(&rt.state, i)).collect();
+        calm(&mut rt);
+        focus(&mut rt, &keys[0]);
+        assert_eq!(focused(&mut rt).as_ref(), Some(&keys[0]));
+        // Nobody can have meant it yet.
+        space(&mut rt);
+        assert!(calls(&host).is_empty());
+        calm_focus(&mut rt);
+        space(&mut rt);
+        assert_eq!(calls(&host).len(), 1);
+
+        // It goes, has no text any more, or the host ends: the next one gets nothing.
+        for (i, change) in ["dispose", "hide", "close"].into_iter().enumerate() {
+            focus(&mut rt, &keys[i]);
+            assert_eq!(focused(&mut rt).as_ref(), Some(&keys[i]), "{change}");
+            calm_focus(&mut rt);
+            match change {
+                "dispose" => {
+                    host.call(&mut rt.state, SERVICE, "$disposeEntry", json!(["a"]));
+                }
+                "hide" => item(&host, &mut rt.state, "b", ""),
+                _ => {
+                    let closed = FromHost::Closed("x".into());
+                    host.fake.say.send(closed).unwrap();
+                }
+            }
+            draw(&mut rt);
+            presented(&mut rt);
+            calls(&host);
+            assert_eq!(place(&mut rt), Place::Editor, "{change}");
+            space(&mut rt);
+            assert!(calls(&host).is_empty(), "{change}");
+            assert!(rt.find(&keys[i]).is_none(), "{change}");
+        }
+        assert_eq!(rt.state.docs[0].text.text.matches(' ').count(), 3);
+    }
+
+    #[test]
+    fn an_item_that_loses_its_command_keeps_the_keyboard() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = host(&mut f.ide);
+        item(&host, &mut f.ide, "a", "a");
+        let mut rt = live_window(f.ide);
+        let a = key(&rt.state, 0);
+        calm(&mut rt);
+        focus(&mut rt, &a);
+        calm_focus(&mut rt);
+        set(&host, &mut rt.state, entry("a", "a", json!(0))).unwrap();
+        draw(&mut rt);
+        assert_eq!(focused(&mut rt).as_ref(), Some(&a));
+        space(&mut rt);
+        assert!(calls(&host).is_empty() && rt.state.ext.pressed.is_none());
+        item(&host, &mut rt.state, "a", "a");
+        draw(&mut rt);
+        assert_eq!(focused(&mut rt).as_ref(), Some(&a));
+        space(&mut rt);
+        assert_eq!(calls(&host).len(), 1);
+    }
+
+    #[test]
+    fn an_item_without_room_cannot_be_reached() {
+        const LAST: usize = MAX_ITEMS - 2;
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = host(&mut f.ide);
+        for i in 0..=LAST {
+            item(&host, &mut f.ide, &i.to_string(), "wide text");
+        }
+        let mut rt = live_window(f.ide);
+        rt.frame(0.3);
+        let shown = |rt: &Runtime<Ide>| {
+            let all = rt.state.ext.items.all.iter();
+            let shown = all.map(|s| rt.state.ext.items.shows(s.n));
+            shown.collect::<Vec<_>>()
+        };
+        let (first, last) = (key(&rt.state, 0), key(&rt.state, LAST));
+        let seen = shown(&rt);
+        assert!(seen[0] && !seen[LAST]);
+        calm(&mut rt);
+        focus(&mut rt, &last);
+        assert_ne!(focused(&mut rt).as_ref(), Some(&last));
+        // Around by Tab.
+        focus(&mut rt, &first);
+        let mut keys = Vec::new();
+        loop {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::NONE,
+            });
+            rt.frame(0.02);
+            let at = focused(&mut rt).unwrap_or_default();
+            if !at.starts_with(ITEM) {
+                break;
+            }
+            keys.push(at);
+        }
+        assert_eq!(keys.len() + 1, seen.iter().filter(|seen| **seen).count());
+        let n = rt.state.ext.items.all[LAST].n;
+        rt.state.ext.items.focus = Some((n, Instant::now()));
+        rt.state.press_item(n, None, Instant::now() + CALM + REDRAW);
+        assert!(calls(&host).is_empty());
+
+        // The one with the keyboard loses its room.
+        let at = seen.iter().rposition(|seen| *seen).unwrap();
+        let at = key(&rt.state, at);
+        focus(&mut rt, EDITOR);
+        focus(&mut rt, &at);
+        assert_eq!(focused(&mut rt).as_ref(), Some(&at));
+        set(&host, &mut rt.state, entry("w", "first", json!(9))).unwrap();
+        draw(&mut rt);
+        // The window tells where they are with its next frame.
+        rt.frame(0.1);
+        presented(&mut rt);
+        assert_eq!(place(&mut rt), Place::Editor);
+
+        // With room again it can be reached.
+        for i in 0..LAST {
+            host.call(
+                &mut rt.state,
+                SERVICE,
+                "$disposeEntry",
+                json!([i.to_string()]),
+            );
+        }
+        draw(&mut rt);
+        focus(&mut rt, &last);
+        assert_eq!(focused(&mut rt).as_ref(), Some(&last));
+    }
+
+    #[test]
+    fn a_hidden_item_keeps_its_place() {
+        let mut f = Fixture::new(&[]);
+        let host = host(&mut f.ide);
+        for id in ["a", "b"] {
+            item(&host, &mut f.ide, id, id);
+        }
+        let mut rt = live_window(f.ide);
+        calm(&mut rt);
+        let a = key(&rt.state, 0);
+        item(&host, &mut rt.state, "a", "");
+        draw(&mut rt);
+        assert!(rt.find(&a).is_none());
+        item(&host, &mut rt.state, "a", "a");
+        draw(&mut rt);
+        assert_eq!(key(&rt.state, 0), a);
+        // It counts from now on.
+        click(&mut rt, &a);
+        assert!(calls(&host).is_empty());
+        calm(&mut rt);
         click(&mut rt, &a);
         assert_eq!(calls(&host).len(), 1);
     }
