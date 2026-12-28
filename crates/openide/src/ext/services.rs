@@ -72,10 +72,6 @@ pub const SERVICES: &[(&str, &str, By)] = &[
     ("MainThreadDebugService", "$registerDebugTypes", By::Nothing),
 ];
 
-/// In the table, but without effect until their part is written. Those of the app are logged as missing until then.
-#[cfg(all(test, feature = "extensions"))]
-const NEXT: &[&str] = &["MainThreadStatusBar"];
-
 /// `None`: not in the table.
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 pub fn by(service: &str, method: &str) -> Option<By> {
@@ -144,7 +140,7 @@ pub fn listing(all: &[&str]) -> String {
             own.collect::<Vec<_>>().join(", ")
         };
         let (mut works, ignored) = (methods(false), methods(true));
-        if NEXT.contains(service) || works.is_empty() && ignored.is_empty() {
+        if works.is_empty() && ignored.is_empty() {
             works = "not yet".into();
         }
         out += &format!("| `{service}` | {works} | {ignored} |\n");
@@ -191,10 +187,6 @@ mod tests {
                 .unwrap();
             assert_eq!(first, i, "{service}.{method}");
         }
-        assert!(
-            NEXT.iter()
-                .all(|name| SERVICES.iter().any(|row| row.0 == *name))
-        );
     }
 
     #[test]

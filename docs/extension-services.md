@@ -43,7 +43,7 @@ Where there is nothing to give, such as accounts, the answer is an empty list. T
 | `MainThreadAgentEditorComments` | not yet |  |
 | `MainThreadDocumentDiff` | not yet |  |
 | `MainThreadQuickOpen` | not yet |  |
-| `MainThreadStatusBar` | not yet |  |
+| `MainThreadStatusBar` | all |  |
 | `MainThreadSecretState` | not yet |  |
 | `MainThreadStorage` | all |  |
 | `MainThreadSpeech` | not yet |  |

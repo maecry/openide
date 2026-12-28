@@ -55,7 +55,7 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
         .children(branch(s, k))
         .child(problems::status(s, k))
         .children(chord(s, k))
-        .child(row().grow(1.0));
+        .child(of_extensions(s, k));
     if let Some(job) = &s.copying {
         let items = count(job.to.len(), "item");
         bar = bar.child(item("copying", format!("Copying {items}"), k));
@@ -92,6 +92,22 @@ pub fn status_view(s: &Ide, right: Vec<El>, k: &Kit) -> El {
             .child(item("language", language(doc.language()), k));
     }
     bar.children(extensions(s, k)).children(right)
+}
+
+/// The items of extensions, at both ends of the room between our own. It takes only what those leave, and what does
+/// not fit is cut off.
+fn of_extensions(s: &Ide, k: &Kit) -> El {
+    row()
+        .key("status/items")
+        .grow(1.0)
+        .min_w(0.0)
+        // Each has 8 points or more within it.
+        .gap(2.0)
+        .center_y()
+        .clip_x()
+        .children(s.extension_items(true, k))
+        .child(row().grow(1.0))
+        .children(s.extension_items(false, k))
 }
 
 /// Opens the log of the extension host.

@@ -14,6 +14,7 @@ mod runtime;
 mod services;
 #[cfg(feature = "extensions")]
 mod settings_native;
+mod status_bar;
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod store;
 #[cfg(feature = "extensions")]
@@ -39,6 +40,7 @@ use host::{FromHost, Host, Launch, ToHost};
 use messages::Messages;
 use output::Channels;
 pub use runtime::RuntimeDir;
+use status_bar::StatusItems;
 pub use store::Installed;
 use store::{Job, Package, Store};
 
@@ -139,6 +141,7 @@ pub struct Ext {
     channels: Channels,
     commands: ExtCommands,
     messages: Messages,
+    items: StatusItems,
     /// The last press of the user on something of this host: a row, a button, an item.
     pub pressed: Option<Instant>,
     /// Whether the user knows that there is no runtime.
@@ -285,6 +288,7 @@ impl Ext {
             channels: Channels::default(),
             commands: ExtCommands::default(),
             messages: Messages::default(),
+            items: StatusItems::default(),
             pressed: None,
             told: false,
             start,
@@ -661,6 +665,7 @@ impl Ide {
         self.ext.waiting.clear();
         self.ext.commands = ExtCommands::default();
         self.ext.pressed = None;
+        self.ext.items.clear();
         self.forget_messages();
         self.forget_channels();
     }
@@ -769,8 +774,12 @@ impl Ide {
                     args,
                 } => {
                     self.take_call(req, service, &method, &args);
-                    let only_log = matches!(service, "MainThreadConsole" | "MainThreadErrors");
-                    hit |= !only_log || self.shows_output();
+                    hit |= match service {
+                        // `tick_ext` says when.
+                        "MainThreadStatusBar" => false,
+                        "MainThreadConsole" | "MainThreadErrors" => self.shows_output(),
+                        _ => true,
+                    };
                 }
                 FromHost::Saw {
                     service,
@@ -822,7 +831,8 @@ impl Ide {
                 self.log_error(arg);
                 Ok(Value::Null)
             }
-            // A new service goes above, and out of `services::NEXT`.
+            "MainThreadStatusBar" => self.take_status_call(method, args),
+            // A new service goes above.
             _ => {
                 self.log_missing(service, method);
                 Ok(Value::Null)
@@ -897,9 +907,11 @@ impl Ide {
         let late = (self.ext.state == State::Starting).then_some(late);
         let (changed, message) = self.tick_messages(now);
         hit |= changed;
+        let (changed, items) = self.ext.items.tick(now);
+        hit |= changed;
         let read = self.tick_channels(now);
         let next = self.ext.next_start.or(late);
-        let next = [next, self.start_change(now), message, read];
+        let next = [next, self.start_change(now), message, items, read];
         (hit, next.into_iter().flatten().min())
     }
 

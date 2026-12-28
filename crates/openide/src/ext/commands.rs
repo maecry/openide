@@ -208,8 +208,14 @@ impl Ide {
         Ok(())
     }
 
+    /// Whether an extension has it.
+    pub fn knows_command(&self, id: &str) -> bool {
+        let all = &self.ext.commands;
+        all.registered.contains(id) || all.offered.iter().any(|c| c.id == id)
+    }
+
     /// `None`: the answer comes later.
-    fn execute_for_extension(
+    pub(super) fn execute_for_extension(
         &mut self,
         req: u32,
         id: &str,
