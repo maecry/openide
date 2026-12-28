@@ -1099,6 +1099,18 @@ mod tests {
         fs::read(f.path(name)).is_ok_and(|b| b == b"pin\n")
     }
 
+    /// Waits until the job has written all of them. Each goes to the disk by itself, which takes a
+    /// slow one many seconds.
+    fn until_replaced(f: &Fixture, names: &[String]) {
+        let start = Instant::now();
+        for (n, name) in names.iter().enumerate() {
+            while !replaced(f, name) {
+                assert!(start.elapsed().as_secs() < 60, "only {n} are replaced");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     fn no_temp_file(f: &Fixture) {
         let all = fs::read_dir(f.path("")).unwrap().flatten();
         let mut names = all.map(|e| e.file_name().to_string_lossy().into_owned());
@@ -1444,10 +1456,7 @@ mod tests {
             search(&mut f, "needle", "pin");
             f.run("search.action.replaceAll");
             f.answer("openide.bulk.confirm");
-            let start = Instant::now();
-            while names[..n].iter().any(|n| !replaced(&f, n)) {
-                assert!(start.elapsed().as_secs() < 10);
-            }
+            until_replaced(&f, &names[..n]);
             fs::write(f.path("f000.txt"), "agent\n").unwrap();
             finish(&mut f);
             sync(&mut f.ide, false);
@@ -1473,10 +1482,7 @@ mod tests {
         search(&mut f, "needle", "pin");
         f.run("search.action.replaceAll");
         f.answer("openide.bulk.confirm");
-        let start = Instant::now();
-        while names.iter().any(|n| !replaced(&f, n)) {
-            assert!(start.elapsed().as_secs() < 10);
-        }
+        until_replaced(&f, &names);
         fs::remove_file(f.path("f000.txt")).unwrap();
         finish(&mut f);
         sync(&mut f.ide, false);
@@ -1951,12 +1957,14 @@ mod tests {
         }
         let f = fixture(&[("a.txt", b"old")]);
         let path = f.path("a.txt");
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let set = std::process::Command::new("icacls")
-            .arg(&path)
-            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
-            .output();
-        if !set.is_ok_and(|o| o.status.success()) {
+        let grant = format!("{}:F", std::env::var("USERNAME").unwrap_or_default());
+        let set = |change: &[&str]| {
+            let mut icacls = std::process::Command::new("icacls");
+            let out = icacls.arg(&path).args(change).output();
+            out.is_ok_and(|o| o.status.success())
+        };
+        // First, because what a new file has from its folder does not always count as inherited.
+        if !(set(&["/reset"]) && set(&["/inheritance:r", "/grant:r", &grant])) {
             println!("skipped: icacls does not work here");
             return;
         }
