@@ -425,7 +425,7 @@ fn plain_uri(uri: &Value) -> Option<Value> {
     (!parts[0].1.is_empty() && size <= MAX_URI).then(|| Value::Object(all.into_iter().collect()))
 }
 
-/// Whether the values are at most `MAX_ARGS` bytes of JSON, and take about `MAX_HELD` at most.
+/// Whether the values are at most `MAX_ARGS` bytes of JSON, and take about `MAX_HELD` at most: see `weight`.
 fn fits(values: &[Value]) -> bool {
     if super::weight(values, MAX_HELD) > MAX_HELD {
         return false;
