@@ -207,7 +207,7 @@ pub fn new_temp<T>(
 
 /// What `write_whole` asks of the system. Tests stand in for it.
 pub struct System {
-    /// Gives the empty file `temp` the rights of `path`.
+    /// Gives the empty file `temp` the rights of `path`, and later the new file those of the backup.
     copy_rights: fn(path: &Path, temp: &Path) -> io::Result<()>,
     /// Has `temp` take the place of `path`, which becomes `backup`.
     replace: fn(path: &Path, temp: &Path, backup: &Path) -> io::Result<()>,
@@ -373,7 +373,22 @@ fn after_replace(
 ) -> io::Result<Whole> {
     /// The old file has the name of the backup, and the new one still its own.
     const UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
+    // Windows adds what the folder gives now, which a file that was moved there does not have.
+    // shortcut: until this is done the wider rights hold for an instant; put the new file in place by
+    // another way than `ReplaceFileW` if that ever matters.
+    let restore = |kept: &mut Vec<String>| {
+        if cfg!(windows)
+            && let Err(e) = (system.copy_rights)(backup, path)
+        {
+            let (name, path) = (visible(&name(path)), visible(&path.display().to_string()));
+            kept.push(format!(
+                "The rights of {name} could not be kept ({e}): \
+                 those of its folder may hold too for {path}."
+            ));
+        }
+    };
     let Err(why) = done else {
+        restore(kept);
         // The save is done, and is not to be reported for this.
         system.remove(backup).ok();
         return Ok(Whole::Done);
@@ -385,6 +400,7 @@ fn after_replace(
         return Ok(Whole::Refused);
     }
     if moved && fs::read(path).is_ok_and(|now| now == bytes) {
+        restore(kept);
         system.remove(backup).ok();
         system.discard(temp, ALL, path, kept);
         return Ok(Whole::Done);
@@ -421,21 +437,16 @@ fn replace(path: &Path, temp: &Path, backup: &Path) -> io::Result<()> {
             reserved: *mut c_void,
         ) -> i32;
     }
-    let (to, from, old) = (wide(path), wide(temp), wide(backup));
+    let (path, temp, backup) = (wide(path), wide(temp), wide(backup));
     // With a backup, or Windows gives the old file a name of its own meanwhile. No flags: those that
     // there are let it go on without keeping the rights.
     // SAFETY: the names end with a zero and outlive the call, and the rest may be null.
     match unsafe {
-        let (to, from, old) = (to.as_ptr(), from.as_ptr(), old.as_ptr());
-        ReplaceFileW(to, from, old, 0, null_mut(), null_mut())
+        let (path, temp, backup) = (path.as_ptr(), temp.as_ptr(), backup.as_ptr());
+        ReplaceFileW(path, temp, backup, 0, null_mut(), null_mut())
     } {
         0 => Err(io::Error::last_os_error()),
-        _ => {
-            // Windows adds what the folder gives now, which a file that was moved there does not have.
-            // The save is done, and is not to be reported for this.
-            copy_rights(backup, path).ok();
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 
@@ -447,8 +458,11 @@ fn replace(path: &Path, temp: &Path, _: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn copy_rights(path: &Path, temp: &Path) -> io::Result<()> {
-    const DACL: u32 = 4;
+const DACL: u32 = 4;
+
+/// The security descriptor of a file, with its rights only.
+#[cfg(windows)]
+fn rights_of(path: &Path) -> io::Result<Vec<u32>> {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn GetFileSecurityW(
@@ -458,22 +472,40 @@ fn copy_rights(path: &Path, temp: &Path) -> io::Result<()> {
             len: u32,
             needed: *mut u32,
         ) -> i32;
-        fn SetFileSecurityW(file: *const u16, what: u32, from: *const u32) -> i32;
     }
-    let (path, temp) = (wide(path), wide(temp));
+    let path = wide(path);
     let mut len = 0;
-    // SAFETY: the names end with a zero and outlive the calls. The first call only gives the length;
+    // SAFETY: the name ends with a zero and outlives the calls. The first call only gives the length;
     // the buffer of the second has at least that, aligned as a security descriptor has to be.
-    let done = unsafe {
+    unsafe {
         GetFileSecurityW(path.as_ptr(), DACL, std::ptr::null_mut(), 0, &mut len);
         let mut rights = vec![0u32; len.div_ceil(4) as usize];
-        len > 0
-            && GetFileSecurityW(path.as_ptr(), DACL, rights.as_mut_ptr(), len, &mut len) != 0
-            && SetFileSecurityW(temp.as_ptr(), DACL, rights.as_ptr()) != 0
-    };
-    match done {
-        true => Ok(()),
-        false => Err(io::Error::last_os_error()),
+        if len > 0 && GetFileSecurityW(path.as_ptr(), DACL, rights.as_mut_ptr(), len, &mut len) != 0
+        {
+            return Ok(rights);
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(windows)]
+fn copy_rights(path: &Path, temp: &Path) -> io::Result<()> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn SetFileSecurityW(file: *const u16, what: u32, from: *const u32) -> i32;
+    }
+    const AUTO_INHERITED: u32 = 0x400 << 16;
+    const AUTO_INHERIT_REQ: u32 = 0x100 << 16;
+    let mut rights = rights_of(path)?;
+    // The marks are the upper half of the first number. Windows drops the one without the other.
+    if rights[0] & AUTO_INHERITED != 0 {
+        rights[0] |= AUTO_INHERIT_REQ;
+    }
+    let temp = wide(temp);
+    // SAFETY: the name ends with a zero, and it and the descriptor, which is whole, outlive the call.
+    match unsafe { SetFileSecurityW(temp.as_ptr(), DACL, rights.as_ptr()) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -1792,6 +1824,76 @@ mod tests {
         assert!(temps(&f).is_empty());
     }
 
+    /// False if `icacls` does not work here.
+    #[cfg(windows)]
+    fn icacls(path: &Path, change: &[&str]) -> bool {
+        let mut icacls = std::process::Command::new("icacls");
+        let out = icacls.arg(path).args(change).output();
+        let done = out.is_ok_and(|o| o.status.success());
+        if !done {
+            println!("skipped: icacls does not work here");
+        }
+        done
+    }
+
+    /// As `ReplaceFileW` may do: an error, and the new file is there, with the rights of the folder.
+    #[cfg(windows)]
+    fn there_after_all(path: &Path, temp: &Path, backup: &Path) -> io::Result<()> {
+        fs::rename(path, backup)?;
+        fs::write(path, fs::read(temp)?)?;
+        code(1177)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replacement_has_exactly_the_rights_of_the_old_file() {
+        const PROTECTED: u32 = 0x1000 << 16;
+        const AUTO_INHERITED: u32 = 0x400 << 16;
+        let f = fixture(&[("a.txt", b"old")]);
+        let path = f.path("a.txt");
+        // Those of the folder, then the same as rights of its own.
+        for (change, protected) in [("/reset", 0), ("/inheritance:d", PROTECTED)] {
+            if !icacls(&path, &[change]) {
+                return;
+            }
+            let before = rights_of(&path).unwrap();
+            // `icacls` does not show these marks. They are in the upper half of the first number.
+            let marks = before[0] & (PROTECTED | AUTO_INHERITED);
+            assert_eq!(marks, protected | AUTO_INHERITED);
+            for replace in [replace, there_after_all] {
+                let mut kept = Vec::new();
+                write_doc(&with(replace), &path, b"new", None, &mut kept).unwrap();
+                assert_eq!(rights_of(&path).unwrap(), before, "{change}");
+                assert!(kept.is_empty() && temps(&f).is_empty());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rights_that_could_not_be_kept_are_told() {
+        for replace in [replace, there_after_all] {
+            let system = System {
+                copy_rights: |from, to| match crate::app::name(to) == "a.txt" {
+                    true => code(5),
+                    false => copy_rights(from, to),
+                },
+                ..with(replace)
+            };
+            let f = fixture(&[("a.txt", b"old")]);
+            let (path, mut kept) = (f.path("a.txt"), Vec::new());
+            write_doc(&system, &path, b"new", None, &mut kept).unwrap();
+            // The save is done all the same.
+            assert_eq!(bytes(&f, "a.txt"), b"new");
+            assert!(temps(&f).is_empty());
+            let [said] = &kept[..] else {
+                panic!("{kept:?}")
+            };
+            assert!(said.starts_with("The rights of a.txt could not be kept ("));
+            assert!(said.contains(&path.display().to_string()), "{said}");
+        }
+    }
+
     #[test]
     fn what_may_be_the_only_copy_stays_and_is_named() {
         // Another program took the name meanwhile.
@@ -1958,18 +2060,16 @@ mod tests {
         let f = fixture(&[("a.txt", b"old")]);
         let path = f.path("a.txt");
         let grant = format!("{}:F", std::env::var("USERNAME").unwrap_or_default());
-        let set = |change: &[&str]| {
-            let mut icacls = std::process::Command::new("icacls");
-            let out = icacls.arg(&path).args(change).output();
-            out.is_ok_and(|o| o.status.success())
-        };
         // First, because what a new file has from its folder does not always count as inherited.
-        if !(set(&["/reset"]) && set(&["/inheritance:r", "/grant:r", &grant])) {
-            println!("skipped: icacls does not work here");
+        if !(icacls(&path, &["/reset"]) && icacls(&path, &["/inheritance:r", "/grant:r", &grant])) {
             return;
         }
         let system = System {
             copy_rights: |path, temp| {
+                // Again after the replacing.
+                if crate::app::name(temp) == "a.txt" {
+                    return copy_rights(path, temp);
+                }
                 assert_ne!(rights(temp), rights(path));
                 copy_rights(path, temp)?;
                 assert_eq!(fs::metadata(temp)?.len(), 0);
