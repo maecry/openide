@@ -471,11 +471,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - The end of the process is seen also while another program holds the host's pipe, but only on Windows (`watch` in the crate). Elsewhere such a crash shows once that program ends.
 - The host gets only the variables in `native::PASSED`. One more goes in there, if it can hold no secret.
 - The fake host is the example `fake_exthost`, which a test puts in the place of `bun.exe` (its script is described there). `testing::exthost()` is the real one, if it was made, and `testing::install_hello` installs `tests/hello`.
-- `ext/mod.rs` decides when the host runs. Only `Ide::check_extensions` starts one; call it after whatever may change that, but not in `save_cfg` before the file is written: it reads the settings file again
-  before each start, and what the file says of disabled extensions wins over a change that is not in it yet. In there only `check_extension_folder` is right, which can only stop the host.
+- `ext/mod.rs` decides when the host runs. Only `Ide::check_extensions` starts one; call it after whatever may change that. A good `save_cfg` does at its end, not before the file is written: it reads the settings file
+  again before each start, and what that says of disabled extensions wins over a change that is not in it yet. It also has the store list what is installed, and goes on with `Done::Listed`: meanwhile the state is `Waiting`.
 - `Ide::stop_host` for whatever stops it on purpose. What belongs to a host is dropped in `Ide::forget_host`. A new one waits in `State::Waiting` until the threads in `Ext::ending` are done: two would share the stored state.
-- Ask `Ide::extensions_allowed(folder)`, never the settings: an answer that could not be saved is in `Ext::unsaved`. While `Ext::asked` or `ask_due` is set nothing runs, also with an older yes.
-- The question comes from `tick_ext`, once no overlay is open. What takes its place calls `Ext::ask_again`.
+- Ask `Ide::extensions_allowed(folder)`, never the settings: an answer that could not be saved is in `Ext::unsaved`, until the file says something else than it did then. While `Ext::asked` or `ask_due` is set nothing runs, also with an older yes.
+- The question comes from `tick_ext`, once no overlay is open, and again if another took its place. `Ext::care` lets no key or click answer it (`app::confirm`) before it was there for 500 ms and 500 ms after the last
+  key: in a script wait that long. A `Then` may stop or restart the host: after one compare `Ext::number` before the rest of what the old host said counts.
 - Tests: `ide.attach_fake_host(extensions)` gives the other ends of a host that is `Starting`; send `FromHost::Ready`, then `pump_ext`. `Ext::start` and `Ext::find` are there to be replaced.
 - `.in-use` below `extensions-data/logs/<start>` is locked while a host writes there. The start of the app deletes the folders without a lock but the newest 10.
 - `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.
