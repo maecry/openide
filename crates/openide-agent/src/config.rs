@@ -260,8 +260,9 @@ impl Config {
         let (was, is) = (was.json()?, self.json()?);
         // All of it again: what is there may have changed while we waited.
         patiently(|| {
+            let before = fs::read(path).ok();
             let Some((_, mut disk)) = Config::read(path)? else {
-                return write(&is, path);
+                return write(&is, path, || fs::read(path).ok() == before);
             };
             merge(&was, &is, &mut disk);
             // The tabs are those of that folder, whoever wrote them.
@@ -271,14 +272,14 @@ impl Config {
                     disk.insert(key.into(), is[key].clone());
                 }
             }
-            write(&disk, path)
+            write(&disk, path, || fs::read(path).ok() == before)
         })
     }
 
     /// Writes all of it, whatever the file says. For changes there is `save_changes`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let json = self.json()?;
-        patiently(|| write(&json, path))
+        patiently(|| write(&json, path, || true))
     }
 
     /// As the file has it.
@@ -354,8 +355,10 @@ fn merge_list(was: &[Value], is: &[Value], disk: &[Value]) -> Vec<Value> {
     ours.chain(theirs.cloned()).collect()
 }
 
-/// Writes pretty JSON to a temp file, then renames it over `path`.
-fn write(json: &Map<String, Value>, path: &Path) -> io::Result<()> {
+/// Writes pretty JSON to a temp file, then renames it over `path` if that `is_same` still: a slow disk can take
+/// long for the temp file, and another window may forbid a folder meanwhile.
+/// shortcut: what comes during the renaming itself is lost, a lock on the file is needed if that ever happens.
+fn write(json: &Map<String, Value>, path: &Path, is_same: impl Fn() -> bool) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -364,14 +367,21 @@ fn write(json: &Map<String, Value>, path: &Path) -> io::Result<()> {
     file.write_all(&serde_json::to_vec_pretty(json)?)?;
     file.sync_all()?;
     drop(file);
+    if !is_same() {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
     fs::rename(tmp, path)
 }
 
-/// Tries again for a tenth of a second if Windows refuses it: a virus scanner or a backup has a file to itself for a
-/// moment, often one that was just written. Without the settings no extension and no language server would run.
+/// Tries again for a tenth of a second if the file changed meanwhile, or if Windows refuses it: a virus scanner or a
+/// backup has a file to itself for a moment, often one that was just written. Without the settings no extension and
+/// no language server would run.
 fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     // Of Windows: access denied, a sharing violation, a locked part.
-    let is_refused = |e: &io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+    let is_refused = |e: &io::Error| {
+        e.kind() == io::ErrorKind::ResourceBusy
+            || cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    };
     for _ in 0..5 {
         match act() {
             Err(e) if is_refused(&e) => std::thread::sleep(Duration::from_millis(20)),
@@ -461,11 +471,13 @@ mod tests {
             extension_folders: folder(false),
             ..was.clone()
         };
-        let other = serde_json::to_vec(&other).unwrap();
+        // Longer than what is there, so that no try sees half of it.
+        let other = serde_json::to_vec_pretty(&other).unwrap();
         let writes = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            held.set_len(0).unwrap();
             held.write_all(&other).unwrap();
+            // No try that read the file before this can end before `held` does.
+            std::thread::sleep(Duration::from_millis(30));
         });
         let mut ours = was.clone();
         ours.change_editor(|e| e.tab_size = 3);
@@ -474,6 +486,12 @@ mod tests {
         let now = Config::load(&path).unwrap();
         assert_eq!(now.editor.tab_size, 3);
         assert_eq!(now.extension_folders, folder(false));
+
+        // Changed as the temp file was written, which takes long on a slow disk.
+        let there = fs::read(&path).unwrap();
+        let e = write(&was.json().unwrap(), &path, || false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(&path).unwrap(), there);
     }
 
     fn sample() -> Config {
