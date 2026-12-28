@@ -76,14 +76,9 @@ impl Room {
         self.left_out
     }
 
-    /// For what a message took to look at beside its text. All that comes after the last byte is left out.
-    pub fn spend(&mut self, bytes: usize) {
-        self.bytes = self.bytes.saturating_sub(bytes);
-    }
-
     /// The message as the Output view gets it. `None` once there is no more room.
     pub fn take(&mut self, kind: &str, text: &str) -> Option<String> {
-        if self.left_out == 0 && self.bytes > 0 {
+        if self.left_out == 0 {
             // A little more, so that it sees whether the text was cut, maybe in the home folder.
             let text = without_home(&clean_start(text, MAX_SAID + 4), MAX_SAID);
             let mut all = text.lines().filter(|line| !line.trim().is_empty());

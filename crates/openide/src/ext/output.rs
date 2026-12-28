@@ -1,7 +1,7 @@
 //! What the extension host has for the Output panel: its log, and the channels that extensions make. The text of those
 //! is in files, which the host writes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -39,6 +39,11 @@ const SOON: Duration = Duration::from_millis(100);
 /// If there was nothing new by then, it is looked at once more.
 const LATER: Duration = Duration::from_secs(1);
 
+/// A read that takes longer does not come back, or too late.
+const STUCK: Duration = Duration::from_secs(10);
+/// So many of them, and then no other starts: each holds a thread.
+const MAX_STUCK: usize = 3;
+
 /// All but `failed` belongs to one host.
 pub struct Channels {
     all: Vec<Source>,
@@ -55,8 +60,11 @@ pub struct Channels {
     pub failed: HashSet<(String, String)>,
     /// The lines of the notice about them, more than it shows.
     failures: Vec<String>,
-    /// One file at a time, for all channels: each read lays out up to 256 kB.
-    reading: bool,
+    /// The number and the start of the reads that have not ended. One file at a time, for all channels: each read lays
+    /// out up to 256 kB. Only one that is stuck does not hold up the next.
+    reading: Vec<(u64, Instant)>,
+    /// The number of the last one.
+    last_read: u64,
     reads: (Sender<Found>, Receiver<Found>),
 }
 
@@ -84,6 +92,7 @@ struct Source {
 }
 
 struct Found {
+    number: u64,
     id: String,
     changes: u32,
     lines: Vec<String>,
@@ -103,7 +112,8 @@ impl Default for Channels {
             told_error: None,
             failed: HashSet::new(),
             failures: Vec::new(),
-            reading: false,
+            reading: Vec::new(),
+            last_read: 0,
             reads: channel(),
         }
     }
@@ -165,24 +175,18 @@ impl Ide {
         let who = format!("[{}] ", who.unwrap_or("extension"));
         let text = entry["text"].as_str().unwrap_or_default();
         self.log_host(&who, text, entry["severity"] == "error");
-        let size = entry["size"].as_u64().unwrap_or(0);
-        self.ext.channels.room.spend(size as usize);
     }
 
     /// The host does not say which extension it was, but adds where the call came from.
     fn who_wrote(&self, stack: &str) -> Option<&str> {
-        let place = |folder: &Path| {
-            let name = folder.file_name()?.to_str()?;
-            let (at, _) = stack.match_indices(name).find(|(at, _)| {
-                let ends = |c: Option<char>| matches!(c, Some('/' | '\\'));
-                ends(stack[..*at].chars().next_back())
-                    && ends(stack[at + name.len()..].chars().next())
-            })?;
-            Some(at)
-        };
         let all = self.ext.installed.iter();
-        let found = all.filter_map(|e| Some((place(&e.folder)?, &*e.name)));
-        found.min().map(|(_, name)| name)
+        let names = all.filter_map(|e| Some((e.folder.file_name()?.to_str()?, &*e.name)));
+        let names: HashMap<_, _> = names.collect();
+        // A folder has a separator at both ends.
+        let ends = ['/', '\\'];
+        let (folders, _) = stack.rsplit_once(ends)?;
+        let mut parts = folders.split(ends).skip(1);
+        parts.find_map(|part| names.get(part).copied())
     }
 
     pub fn log_error(&mut self, error: &Value) {
@@ -378,6 +382,7 @@ impl Ide {
         } else if let Some(till) = till.as_u64() {
             // Never back: the user may have emptied it since.
             source.from = source.from.max(till);
+            source.skip = false;
         }
         if cleared {
             let id = source.id.clone();
@@ -439,10 +444,19 @@ impl Ide {
         let wake = self.wake_handle();
         let channels = &mut self.ext.channels;
         // As it ends, this runs again.
-        let source = channels.all.get_mut(place?).filter(|_| !channels.reading)?;
+        let source = channels.all.get_mut(place?)?;
         if source.due? > now {
             return source.due;
         }
+        if channels.reading.len() >= MAX_STUCK {
+            return None;
+        }
+        let free = channels.reading.last().map(|(_, start)| *start + STUCK);
+        if free.is_some_and(|at| at > now) {
+            return free;
+        }
+        channels.last_read += 1;
+        let number = channels.last_read;
         source.due = None;
         let (file, from) = (source.file.clone(), source.from);
         let (skip, is_log) = (source.skip, source.is_log);
@@ -457,6 +471,7 @@ impl Ide {
                 }
             };
             let read = Found {
+                number,
                 id,
                 changes,
                 lines,
@@ -466,9 +481,9 @@ impl Ide {
             found.send(read).ok();
             wake();
         };
-        channels.reading = rune::task::spawn("ext-output", work).is_ok();
-        if !channels.reading {
-            source.due = Some(now + LATER);
+        match rune::task::spawn("ext-output", work) {
+            Ok(()) => channels.reading.push((number, now)),
+            Err(_) => source.due = Some(now + LATER),
         }
         source.due
     }
@@ -477,7 +492,12 @@ impl Ide {
     pub fn pump_channels(&mut self) -> bool {
         let mut hit = false;
         while let Ok(found) = self.ext.channels.reads.1.try_recv() {
-            self.ext.channels.reading = false;
+            let channels = &mut self.ext.channels;
+            channels.reading.retain(|(n, _)| *n != found.number);
+            if found.number != channels.last_read {
+                // Another began since.
+                continue;
+            }
             let mut all = self.ext.channels.all.iter_mut();
             let Some(source) = all.find(|s| s.id == found.id) else {
                 continue;
@@ -906,7 +926,7 @@ mod tests {
         // It reads what was there already.
         let now = Instant::now() + SOON;
         f.ide.tick_channels(now);
-        poll_until(&mut f.ide, |s| !s.ext.channels.reading);
+        poll_until(&mut f.ide, |s| s.ext.channels.reading.is_empty());
         fs::write(&file, "one\ntwo\n").unwrap();
         shows(&mut f.ide, &id, "one\ntwo");
     }
@@ -1221,11 +1241,106 @@ mod tests {
             assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
         }
         let said = host_log(&mut f.ide);
-        assert!(
-            said.iter()
-                .any(|l| l.ends_with(" of extensions were left out."))
-        );
         assert!(said.iter().any(|l| l.contains("100,000 characters")));
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn a_burst_of_console_lines_is_all_there() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let stack = "at f (C:\\x\\me.first-1.0.0\\a.js:1:2)\n".repeat(100);
+        for i in 0..200 {
+            let line = json!([format!("line {i}"), { "__$stack": stack }]).to_string();
+            host.fake.say.send(console_call("log", line)).unwrap();
+        }
+        f.ide.pump_ext();
+        let said = host_log(&mut f.ide);
+        assert_eq!((said.len(), &*said[199]), (200, "[First] line 199"));
+        // Nor does it take long to find out who wrote them.
+        let many = (0..200).map(|i| extension(&format!("me.x{i}"), "X"));
+        f.ide.ext.installed = many.collect();
+        for stack in ["/a".repeat(4_000), "/me.x".repeat(1_600)] {
+            for _ in 0..200 {
+                let line = json!(["", { "__$stack": stack }]).to_string();
+                host.fake.say.send(console_call("log", line)).unwrap();
+            }
+            let start = Instant::now();
+            f.ide.pump_ext();
+            assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_replace_after_a_clear_shows_its_text() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let (id, _) = host.channel(&mut f.ide, "C", "one\ntwo\n");
+        f.ide.show_output(Some(&id));
+        // Before it was ever read.
+        f.ide.clear_output();
+        host.output(&mut f.ide, "$update", json!([id, 2, 4]))
+            .unwrap();
+        shows(&mut f.ide, &id, "two");
+    }
+
+    #[test]
+    fn a_stuck_read_does_not_hold_up_the_others() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let (id, _) = host.channel(&mut f.ide, "C", "one");
+        f.ide.show_output(Some(&id));
+        let start = Instant::now();
+        // As if one had begun and does not come back.
+        let hang = |ide: &mut Ide, at| {
+            ide.ext.channels.last_read += 1;
+            let n = ide.ext.channels.last_read;
+            ide.ext.channels.reading.push((n, at));
+            n
+        };
+        let first = hang(&mut f.ide, start);
+        assert_eq!(f.ide.tick_channels(start), Some(start + STUCK));
+        assert_eq!(f.ide.ext.channels.reading.len(), 1);
+        f.ide.tick_channels(start + STUCK);
+        assert_eq!(f.ide.ext.channels.reading.len(), 2);
+        poll_until(&mut f.ide, |s| s.ext.channels.reading.len() == 1);
+        assert_eq!(f.ide.output.log(&id).text(), "one");
+
+        // The late answer changes nothing but the count.
+        let late = Found {
+            number: first,
+            id: id.clone(),
+            changes: 0,
+            lines: vec!["old".into()],
+            from: 0,
+            end: Some(3),
+        };
+        f.ide.ext.channels.reads.0.send(late).unwrap();
+        f.ide.pump_ext();
+        assert_eq!(f.ide.output.log(&id).text(), "one");
+        assert!(f.ide.ext.channels.reading.is_empty());
+
+        // Three at most, however long ago.
+        for _ in 0..3 {
+            hang(&mut f.ide, start);
+        }
+        host.output(&mut f.ide, "$update", json!([id, 1])).unwrap();
+        assert_eq!(f.ide.tick_channels(start + 9 * STUCK), None);
+        assert_eq!(f.ide.ext.channels.reading.len(), 3);
+        // Not for ever for another host, if one comes back.
+        let number = f.ide.ext.channels.reading[0].0;
+        let back = Found {
+            number,
+            id: "gone".into(),
+            changes: 0,
+            lines: Vec::new(),
+            from: 0,
+            end: None,
+        };
+        f.ide.ext.channels.reads.0.send(back).unwrap();
+        f.ide.pump_ext();
+        f.ide.tick_channels(start + 9 * STUCK);
+        assert_eq!(f.ide.ext.channels.reading.len(), 3);
     }
 
     #[test]
@@ -1289,11 +1404,11 @@ mod tests {
 
     /// Until nothing is due any more.
     fn read_all(ide: &mut Ide) {
-        while ide.ext.channels.reading
+        while !ide.ext.channels.reading.is_empty()
             || ide
                 .tick_channels(Instant::now() + Duration::from_secs(3))
                 .is_some()
-            || ide.ext.channels.reading
+            || !ide.ext.channels.reading.is_empty()
         {
             ide.pump_ext();
             std::thread::sleep(Duration::from_millis(1));
@@ -1309,14 +1424,13 @@ mod tests {
         let now = Instant::now();
         f.ide.show_output(Some(&a));
         f.ide.tick_channels(now);
-        assert!(f.ide.ext.channels.reading);
-        // Also if the one that is read is gone.
-        host.output(&mut f.ide, "$dispose", json!([a])).unwrap();
-        f.ide.ext.channels.reading = true;
+        assert_eq!(f.ide.ext.channels.reading.len(), 1);
+        // Also if the one that is read is gone. Only a poll takes in that it is done.
         f.ide.show_output(Some(&b));
-        assert_eq!(f.ide.tick_channels(now), None);
-        assert!(f.ide.ext.channels.all[0].due.is_some());
-        f.ide.ext.channels.reading = false;
+        f.ide.tick_channels(now);
+        assert_eq!(f.ide.ext.channels.reading.len(), 1);
+        assert!(f.ide.ext.channels.all[1].due.is_some());
+        host.output(&mut f.ide, "$dispose", json!([a])).unwrap();
         shows(&mut f.ide, &b, "b");
     }
 

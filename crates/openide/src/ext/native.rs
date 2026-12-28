@@ -402,18 +402,18 @@ fn forward(
     });
 }
 
-/// What an extension wrote to its console, for the app: `severity`, `text`, `stack`, and `size`, how much was read for it.
+/// What an extension wrote to its console, for the app: `severity`, `text` and `stack`.
 pub fn console(entry: &Value) -> Value {
     let all = entry["arguments"].as_str().unwrap_or_default();
     let severity = entry["severity"].as_str().filter(|s| s.len() < 10);
     if all.len() > MAX_CONSOLE && all.chars().count() > MAX_CONSOLE {
         let text = "A line of more than 100,000 characters was left out.";
-        return json!({ "severity": severity, "text": text, "stack": "", "size": 0 });
+        return json!({ "severity": severity, "text": text, "stack": "" });
     }
     let start = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
     let stack = all.rfind("\"__$stack\"").map_or("", |at| &all[at..]);
     let text = start(&format_console_entry(entry), MAX_TEXT);
-    json!({ "severity": severity, "text": text, "stack": start(stack, MAX_STACK), "size": all.len() })
+    json!({ "severity": severity, "text": text, "stack": start(stack, MAX_STACK) })
 }
 
 /// Only what an address is made of. `None` if it is none, or too long.
