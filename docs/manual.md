@@ -142,7 +142,7 @@ The parts are where VS Code has them.
 
 Install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
-Extensions need a folder that is not part of the repository: `python -I tools/exthost.py` makes it, `target/exthost`, with Python 3.12 or newer, and a debug build finds it there. It downloads about 180 MB, once. A release build looks for `exthost` beside `openide.exe`, and the environment variable `OPENIDE_EXTHOST_DIR` names another place for either. Without that folder OpenIDE works and says that extensions are off. After an update of OpenIDE run the script again: a folder from before lacks what was added since, and one of other versions is refused.
+Extensions need a folder that is not part of the repository: `python -I tools/exthost.py` makes it, `target/exthost`, with Python 3.12 or newer, and a debug build finds it there. It downloads about 180 MB, once. A release build looks for `exthost` beside `openide.exe`, and the environment variable `OPENIDE_EXTHOST_DIR` names another place for either. Without that folder OpenIDE works and says that extensions are off; a click on that in the status bar shows why. After an update of OpenIDE run the script again: a folder from before lacks what was added since, and one of other versions is refused.
 
 ## Releasing
 
@@ -310,8 +310,9 @@ Known limits of extensions:
 
 - Two windows share what extensions store and their settings, and the later write wins.
 - When an extension removes one of its settings, comments beside it in the file can go too.
-- A program that an extension started on its own, such as a browser, lives on when the extensions stop or OpenIDE closes. If the process of the extensions crashes or has to be killed, such programs end with it.
-- Installing or uninstalling can fail while another window runs the same extension.
+- A program that an extension started detached from its own process goes on when the extensions stop or OpenIDE closes. Others end with the extensions. If the process of the extensions crashes or has to be killed, all of them end.
+- Installing or uninstalling can fail while another window runs the same extension. After one window removed or replaced an extension, the next OpenIDE that starts deletes its old folder, also if the extension still runs in another window.
+- What an extension writes into the open folder while an agent works is listed in follow mode as the agent's change.
 - If the process of the extensions hangs without ending, only Restart Extension Host helps.
 - They run on Bun, not on Node. An extension that needs a part of Node that Bun lacks can fail.
 - Live Server: if its port is taken it stays at `Starting...`, as it wants to write another port into the settings of the folder. Set `liveServer.settings.port` in the settings file of extensions and run Restart Extension Host.
