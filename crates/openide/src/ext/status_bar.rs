@@ -166,9 +166,16 @@ impl StatusItems {
     }
 
     /// What a press there runs, and for whom, if it was meant for this item: extensions move items under the pointer.
-    /// So it has to have been under `x` for all of `CALM`. `None` for a key: then it has to have had the keyboard as
-    /// long, as Rune gives that to another when an item goes.
-    fn pressed(&self, n: u64, x: Option<f32>, now: Instant) -> Option<(&Item, bool)> {
+    /// So it has to have been under `x` for all of `CALM`. `None` without a pointer: if it has the keyboard, it has to
+    /// have had that as long, as Rune gives it to another when an item goes. Else it was a screen reader, which names
+    /// the item itself: that has to have been there as long.
+    fn pressed(
+        &self,
+        n: u64,
+        x: Option<f32>,
+        focused: bool,
+        now: Instant,
+    ) -> Option<(&Item, bool)> {
         let shown = self.all.iter().find(|s| s.n == n)?;
         let places = &shown.places;
         let is_old = |at: Instant| now.saturating_duration_since(at) >= CALM;
@@ -178,9 +185,10 @@ impl StatusItems {
                 let mut places = places[i..].iter();
                 places.all(|([from, to], _)| *from <= x && x < *to)
             }),
-            None => self
+            None if focused => self
                 .focus
                 .is_some_and(|(at, since)| at == n && is_old(since)),
+            None => first.is_some_and(|i| places[i..].iter().all(|(at, _)| *at != NOWHERE)),
         };
         Some((&shown.item, meant && self.is_seen(shown)))
     }
@@ -257,8 +265,12 @@ impl Ide {
         if was == seen(items) {
             tx.live_only();
         } else {
-            self.leave_item();
-            self.run_effects(tx);
+            // Not now: the room and each item come one after the other, and in between one that only moved seems to be
+            // outside.
+            tx.after_presented(|s: &mut Ide, _, tx| {
+                s.leave_item();
+                s.run_effects(tx);
+            });
         }
     }
 
@@ -309,9 +321,9 @@ impl Ide {
         }
     }
 
-    /// `x`: where the pointer was across the window.
-    fn press_item(&mut self, n: u64, x: Option<f32>, now: Instant) {
-        let Some((item, true)) = self.ext.items.pressed(n, x, now) else {
+    /// `x`: where the pointer was across the window. `focused`: whether the item has the keyboard.
+    fn press_item(&mut self, n: u64, x: Option<f32>, focused: bool, now: Instant) {
+        let Some((item, true)) = self.ext.items.pressed(n, x, focused, now) else {
             return;
         };
         let (Some((id, args)), from) = (item.command.clone(), item.from.clone()) else {
@@ -343,7 +355,9 @@ impl Ide {
         let items = &self.ext.items;
         let all = items.all.iter().filter(|s| s.item.left == left);
         let all = all.filter(|s| !s.item.text.is_empty());
-        all.map(|shown| view(shown, items.is_seen(shown), k))
+        // The one with the keyboard keeps it until `leave_item` sends it back.
+        let has_it = |n| items.focus.is_some_and(|(at, _)| at == n);
+        all.map(|shown| view(shown, items.is_seen(shown) || has_it(shown.n), k))
             .collect()
     }
 }
@@ -375,7 +389,8 @@ fn view(shown: &Shown, is_seen: bool, k: &Kit) -> El {
         .help(help)
         .on_press(move |s: &mut Ide, tx: &mut Tx| {
             let x = tx.press_point().map(|p| p.window_x);
-            s.press_item(n, x, Instant::now());
+            let focused = tx.focus_within(&format!("{ITEM}{n}"));
+            s.press_item(n, x, focused, Instant::now());
             s.run_effects(tx);
         })
         .build(k)
@@ -673,7 +688,7 @@ mod tests {
             last.places = vec![([0.0, 9.0], Instant::now())];
             f.ide.ext.items.room = [0.0, 9.0];
             let n = last.n;
-            f.ide.press_item(n, Some(1.0), Instant::now() + CALM);
+            f.ide.press_item(n, Some(1.0), false, Instant::now() + CALM);
             assert!(calls(&host).is_empty(), "{id}");
             assert_eq!(f.ide.effects.is_empty(), !runs, "{id}");
             assert_eq!(matches!(f.ide.overlay, Overlay::Settings), runs, "{id}");
@@ -854,7 +869,8 @@ mod tests {
         assert_eq!(keys.len() + 1, seen.iter().filter(|seen| **seen).count());
         let n = rt.state.ext.items.all[LAST].n;
         rt.state.ext.items.focus = Some((n, Instant::now()));
-        rt.state.press_item(n, None, Instant::now() + CALM + REDRAW);
+        rt.state
+            .press_item(n, None, true, Instant::now() + CALM + REDRAW);
         assert!(calls(&host).is_empty());
 
         // The one with the keyboard loses its room.
@@ -867,6 +883,7 @@ mod tests {
         draw(&mut rt);
         // The window tells where they are with its next frame.
         rt.frame(0.1);
+        presented(&mut rt);
         presented(&mut rt);
         assert_eq!(place(&mut rt), Place::Editor);
 
@@ -882,6 +899,57 @@ mod tests {
         draw(&mut rt);
         focus(&mut rt, &last);
         assert_eq!(focused(&mut rt).as_ref(), Some(&last));
+    }
+
+    #[test]
+    fn an_item_that_only_moves_keeps_the_keyboard() {
+        for left in [true, false] {
+            let mut f = Fixture::new(&["a.txt"]);
+            f.open("a.txt");
+            let host = host(&mut f.ide);
+            let entry = with(entry("a", "a", json!(0)), 10, json!(left));
+            set(&host, &mut f.ide, entry).unwrap();
+            let mut rt = live_window(f.ide);
+            let a = key(&rt.state, 0);
+            focus(&mut rt, &a);
+            let x = rt.find(&a).unwrap().0;
+            if left {
+                rt.update(|s, _| s.scm.head = Some("a-long-branch".into()));
+            } else {
+                rt.core_mut().set_viewport((1100.0, 760.0), 1.0);
+            }
+            for _ in 0..3 {
+                rt.frame(0.1);
+                presented(&mut rt);
+            }
+            assert!((rt.find(&a).unwrap().0 - x).abs() > 50.0);
+            assert_eq!(focused(&mut rt), Some(a), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_can_press_an_item() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = host(&mut f.ide);
+        item(&host, &mut f.ide, "a", "a");
+        let mut rt = live_window(f.ide);
+        let a = key(&rt.state, 0);
+        let press = |rt: &mut Runtime<Ide>| {
+            assert!(rt.accessibility_action(&a, rune::a11y::Action::Click, None));
+            rt.frame(0.1);
+        };
+        // It just came.
+        press(&mut rt);
+        assert!(calls(&host).is_empty());
+        calm(&mut rt);
+        press(&mut rt);
+        assert_eq!(calls(&host).len(), 1);
+        assert_eq!(place(&mut rt), Place::Editor);
+        // Rune has just given it the keyboard.
+        focus(&mut rt, &a);
+        space(&mut rt);
+        assert!(calls(&host).is_empty());
     }
 
     #[test]
@@ -1017,7 +1085,7 @@ mod tests {
         set(&host, &mut f.ide, entry("a", "a", json!(0))).unwrap();
         // A press on the old one.
         assert!(f.ide.ext.items.all[0].n > n);
-        f.ide.press_item(n, None, Instant::now() + CALM);
+        f.ide.press_item(n, None, false, Instant::now() + CALM);
         assert!(f.ide.ext.pressed.is_none());
     }
 }

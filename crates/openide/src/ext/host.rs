@@ -1,6 +1,7 @@
 //! The thread of the extension host as the app sees it: plain values both ways. `native.rs` runs it.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 
@@ -61,6 +62,8 @@ pub enum ToHost {
         req: u32,
         result: Result<Value, String>,
     },
+    /// The same for `$getCommands`. The list can be large, and whether somebody still holds it says if all were taken.
+    Commands { req: u32, list: Arc<Value> },
     Call {
         id: u64,
         service: &'static str,

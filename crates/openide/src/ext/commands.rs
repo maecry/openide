@@ -1,7 +1,8 @@
 //! Commands of extensions: their rows in the palette, and what an extension may run in another one or in the app.
 
 use std::collections::{HashSet, VecDeque};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -23,9 +24,11 @@ const MAX_LINES: usize = 20;
 /// Commands that extensions run and that have not ended, and what their arguments take in memory.
 const MAX_RUNNING: usize = 256;
 const MAX_ARGS: usize = 16 * 1024 * 1024;
-/// How many extensions get the list of commands in one pump, and how many can wait for it.
+/// How many calls get the list of commands at a time, and how many can wait for it.
 const MAX_LISTS: usize = 16;
 const MAX_WAITING: usize = 1000;
+/// Then it is looked again whether the session took them.
+const AGAIN: Duration = Duration::from_millis(20);
 /// The host takes it as a command, and we answer it.
 const SET_CONTEXT: &str = "setContext";
 /// Of an id, in bytes.
@@ -50,6 +53,8 @@ pub struct ExtCommands {
     list: Option<Vec<Value>>,
     /// The calls that wait for it.
     asked: VecDeque<u32>,
+    /// The list that the last of them got, until the session has taken all of these answers.
+    given: Weak<Value>,
 }
 
 /// Its texts are fit to be shown.
@@ -218,31 +223,42 @@ impl Ide {
         Ok(Value::Null)
     }
 
-    /// Answers those that wait for the ids of all that `$executeCommand` would run now. Whether some still wait.
-    pub(super) fn list_commands(&mut self) -> bool {
-        for _ in 0..MAX_LISTS {
-            let Some(req) = self.ext.commands.asked.pop_front() else {
-                break;
-            };
-            let ours = ALLOWED.iter().copied();
-            let ours = ours.filter(|id| self.is_allowed(id) && self.may_run_ours().is_ok());
-            let ours: Vec<_> = ours.map(Value::from).collect();
-            let ExtCommands {
-                registered,
-                offered,
-                list,
-                ..
-            } = &mut self.ext.commands;
-            let list = list.get_or_insert_with(|| {
-                let offered = offered.iter().map(|c| &*c.id);
-                let offered = offered.filter(|id| !registered.contains(*id));
-                let all = registered.iter().map(|id| &**id).chain(offered);
-                all.map(Value::from).collect()
-            });
-            let result = Ok([&**list, &*ours].concat().into());
-            self.send_host(ToHost::Answer { req, result });
+    /// Answers those that wait for the ids of all that `$executeCommand` would run now. The next ones only once the
+    /// session has taken the ones before: a host that stops reading would collect lists.
+    pub(super) fn list_commands(&mut self) {
+        let all = &self.ext.commands;
+        if all.asked.is_empty() || all.given.strong_count() > 0 {
+            return;
         }
-        !self.ext.commands.asked.is_empty()
+        let ours = ALLOWED.iter().copied();
+        let ours = ours.filter(|id| self.is_allowed(id) && self.may_run_ours().is_ok());
+        let ours: Vec<_> = ours.map(Value::from).collect();
+        let ExtCommands {
+            registered,
+            offered,
+            list,
+            asked,
+            given,
+            ..
+        } = &mut self.ext.commands;
+        let list = list.get_or_insert_with(|| {
+            let offered = offered.iter().map(|c| &*c.id);
+            let offered = offered.filter(|id| !registered.contains(*id));
+            let all = registered.iter().map(|id| &**id).chain(offered);
+            all.map(Value::from).collect()
+        });
+        let list = Arc::new(Value::from([&**list, &*ours].concat()));
+        *given = Arc::downgrade(&list);
+        let next: Vec<_> = asked.drain(..asked.len().min(MAX_LISTS)).collect();
+        for req in next {
+            let list = list.clone();
+            self.send_host(ToHost::Commands { req, list });
+        }
+    }
+
+    /// When to call that again, if some still wait.
+    pub(super) fn list_due(&self, now: Instant) -> Option<Instant> {
+        (!self.ext.commands.asked.is_empty()).then(|| now + AGAIN)
     }
 
     fn is_allowed(&self, id: &str) -> bool {
@@ -328,8 +344,6 @@ impl Ide {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::Cell;
-    use std::sync::Arc;
-    use std::time::Instant;
 
     use openide_agent::agent::Approval;
     use rune::{Key, KeyEvent, Mods, Tx};
@@ -413,6 +427,7 @@ pub(super) mod tests {
             let sent = self.fake.sent.try_iter();
             let answers = sent.filter_map(|m| match m {
                 ToHost::Answer { req, result } => Some((req, result)),
+                ToHost::Commands { req, list } => Some((req, Ok((*list).clone()))),
                 _ => None,
             });
             answers.collect()
@@ -792,6 +807,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_list_waits_for_a_host_that_does_not_read() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        for req in 0..100 {
+            let call = FromHost::Call {
+                req,
+                service: COMMANDS,
+                method: "$getCommands".into(),
+                args: vec![],
+            };
+            host.fake.say.send(call).unwrap();
+        }
+        for _ in 0..20 {
+            f.ide.pump_ext();
+        }
+        // It looks again without anything that happens.
+        assert!(f.ide.tick_ext(Instant::now()).1.is_some());
+        for wanted in [16, 16, 16, 16, 16, 16, 4, 0] {
+            assert_eq!(host.answers().len(), wanted);
+            f.ide.pump_ext();
+        }
+        assert!(f.ide.tick_ext(Instant::now()).1.is_none());
+    }
+
+    #[test]
     fn retry_is_said_back() {
         let mut f = Fixture::new(&[]);
         let host = running(&mut f.ide, vec![first()]);
@@ -914,7 +954,7 @@ pub(super) mod tests {
                             assert!(result.unwrap_err().contains("wait"));
                             refused += 1;
                         }
-                        ToHost::ReadSettings(_) => {}
+                        ToHost::ReadSettings(_) | ToHost::Commands { .. } => {}
                     }
                 }
             }
@@ -957,7 +997,7 @@ pub(super) mod tests {
             match host.fake.sent.try_iter().next().unwrap() {
                 ToHost::Call { id, .. } => waiting.push(id),
                 ToHost::Answer { result, .. } => break result,
-                ToHost::ReadSettings(_) => {}
+                ToHost::ReadSettings(_) | ToHost::Commands { .. } => {}
             }
             let next = if waiting.len() % 2 == 0 { "a" } else { "b" };
             call(&mut f.ide, next);

@@ -558,6 +558,9 @@ impl MainThread for Link {
                 ToHost::Answer { req, result } => {
                     session.reply(req, result.map_err(|why| error(&why)));
                 }
+                ToHost::Commands { req, list } => {
+                    session.reply(req, Ok((*list).clone()));
+                }
                 ToHost::Call {
                     id,
                     service,
@@ -1191,6 +1194,20 @@ mod tests {
         // The rest is read, or it would wait there.
         assert_eq!(line().len(), 64 * 1024 - 9);
         t.request("$startExtensionHost");
+    }
+
+    #[test]
+    fn the_list_of_commands_is_let_go_once_it_is_sent() {
+        let t = Try::new(json!({ "calls": [["MainThreadCommands", "$getCommands"]] }));
+        t.ready();
+        let (req, ..) = t.call();
+        let list = Arc::new(json!(["a.b"]));
+        let held = Arc::downgrade(&list);
+        assert!(t.host().send(ToHost::Commands { req, list }));
+        t.logged("reply", |r| *r == json!([req, ["a.b"]]));
+        wait("the end of the list", || {
+            (held.strong_count() == 0).then_some(())
+        });
     }
 
     #[test]

@@ -34,7 +34,8 @@ const MAX_ERROR: usize = 4 * 1024;
 /// Begins the id of each channel, before its number.
 const ID: &str = "ext-output-";
 /// Of a text for the log, in bytes: with what a terminal would take for colours.
-const MAX_SEEN: usize = 128 * 1024;
+/// More than twice what the room takes of one.
+const MAX_SEEN: usize = 32 * 1024;
 /// Characters of a channel's name.
 const MAX_NAME: usize = 100;
 /// From the news of a text until it is read: more may follow, and it may not be in the file yet.
@@ -147,8 +148,12 @@ impl Ide {
     /// Adds to the channel of the extension host, as long as this pump has room. `who` begins the first line and is
     /// fit to be shown.
     pub fn log_host(&mut self, who: &str, said: &str, error: bool) {
+        // Once it is full it only counts them.
+        let full = self.ext.channels.room.left_out() > 0;
+        let said = if full { "" } else { said };
         let start = &said[..said.floor_char_boundary(MAX_SEEN)];
         let mut text = output::without_codes(start);
+        self.ext.channels.room.charge(start.len() - text.len());
         if start.len() < said.len() && text.len() < MAX_SEEN / 2 {
             // Else the room would not see that it was cut, maybe in a login.
             let words = text.rfind(char::is_whitespace).unwrap_or(0);
@@ -1610,6 +1615,26 @@ mod tests {
         host.fake.say.send(FromHost::Log("next".into())).unwrap();
         f.ide.pump_ext();
         assert_eq!(host_log(&mut f.ide).last().unwrap(), "next");
+    }
+
+    #[test]
+    fn a_flood_of_codes_takes_no_time() {
+        let mut f = Fixture::new(&["a.rs"]);
+        running(&mut f.ide);
+        let error = json!({ "stack": "\u{1b}[31mx".repeat(100_000) });
+        // Also the codes take room.
+        for _ in 0..200 {
+            f.ide.log_error(&error);
+        }
+        let before = f.ide.ext.channels.room.left_out();
+        assert!(before > 150, "{before}");
+        // What is only counted is not looked at.
+        let start = Instant::now();
+        for _ in 0..1000 {
+            f.ide.log_error(&error);
+        }
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+        assert_eq!(f.ide.ext.channels.room.left_out(), before + 1000);
     }
 
     #[test]

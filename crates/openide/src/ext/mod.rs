@@ -885,7 +885,8 @@ impl Ide {
             }
         }
         self.close_host_log();
-        if more | self.list_commands() {
+        self.list_commands();
+        if more {
             (self.wake_handle())();
         }
         hit
@@ -988,7 +989,8 @@ impl Ide {
         hit |= changed;
         let read = self.tick_channels(now);
         let next = self.ext.next_start.or(late);
-        let next = [next, self.start_change(now), message, items, read];
+        let lists = self.list_due(now);
+        let next = [next, self.start_change(now), message, items, read, lists];
         (hit, next.into_iter().flatten().min())
     }
 
@@ -1265,7 +1267,9 @@ mod tests {
         let mut cfg = saved(&f);
         cfg.change_editor(|e| e.tab_size = 8);
         cfg.save(&f.ide.cfg_path).unwrap();
-        f.ide.saved(&f.ide.cfg_path.clone());
+        // As a document has it: the temp folder may be named by a short name or a link.
+        let real = crate::app::canonical_file(&f.ide.cfg_path).unwrap();
+        f.ide.saved(&real);
         let why = (&f.ide.notice, &f.ide.cfg_error, &f.ide.ext.state);
         let why = format!("{why:?}");
         assert_eq!(told(&mut f), (1, Some(8)), "{why}");
@@ -1283,14 +1287,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(30));
                 drop(held);
             });
-            f.ide.saved(&f.ide.cfg_path.clone());
+            f.ide.saved(&real);
             holds.join().unwrap();
             assert_eq!(told(&mut f), (1, Some(3)), "{:?}", f.ide.cfg_error);
         }
         assert_eq!(count_starts(), 1);
         // Without a host it is only saved.
         f.ide.end_extensions();
-        f.ide.saved(&file);
+        f.ide.saved(&crate::app::canonical_file(&file).unwrap());
         assert!(f.ide.notice.is_none());
     }
 
@@ -1894,13 +1898,15 @@ mod tests {
 
     #[test]
     fn a_poll_takes_200() {
-        let mut f = Fixture::new(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        // Without a folder: the threads that look at one wake the window too.
+        let mut ide = Ide::new(dir.path().join("config.json"));
         let woke = Arc::new(AtomicUsize::new(0));
         let tell = woke.clone();
-        f.ide.set_waker(Arc::new(move || {
+        ide.set_waker(Arc::new(move || {
             tell.fetch_add(1, Ordering::Relaxed);
         }));
-        let fake = f.ide.attach_fake_host(one());
+        let fake = ide.attach_fake_host(one());
         let call = |req| FromHost::Call {
             req,
             service: "MainThreadLogger",
@@ -1911,12 +1917,12 @@ mod tests {
         (0..256).for_each(|req| fake.say.try_send(call(req)).unwrap());
         let say = fake.say.clone();
         let rest = std::thread::spawn(move || (256..500).for_each(|r| say.send(call(r)).unwrap()));
-        f.ide.pump_ext();
+        ide.pump_ext();
         assert_eq!(fake.sent.try_iter().count(), 200);
         assert_eq!(woke.load(Ordering::Relaxed), 1);
         let mut answered = 200;
         while answered < 500 {
-            f.ide.pump_ext();
+            ide.pump_ext();
             answered += fake.sent.try_iter().count();
         }
         rest.join().unwrap();
