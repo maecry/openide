@@ -14,6 +14,8 @@ use crate::app::{Confirm, Effect, Ide, Overlay, Side, run_command, side_title};
 /// What has the keyboard in the view: this, or a button. With nothing in the list the second one.
 pub const LIST: &str = "extensions/list";
 pub const INSTALL: &str = "extensions/install";
+/// Begin the keys of what is in the other views of the side bar.
+const OTHER_VIEWS: [&str; 3] = ["explorer/", "search/", "scm/"];
 const TOGGLE: &str = "extensions/toggle/";
 const UNINSTALL: &str = "extensions/uninstall/";
 const CANCEL: &str = "openide.confirm.cancel";
@@ -88,8 +90,7 @@ impl Ide {
         if self.side != Side::Extensions || !self.sidebar.is_open() {
             self.show_side(Side::Extensions);
             let at = self.back_at.as_deref().unwrap_or(self.back);
-            let views = ["explorer/", "search/", "scm/"];
-            if views.iter().any(|view| at.starts_with(view)) {
+            if OTHER_VIEWS.iter().any(|view| at.starts_with(view)) {
                 self.effects.push(Effect::Focus(LIST));
             }
         }
@@ -130,10 +131,13 @@ impl Ide {
     fn ask_about_change(&mut self, message: String, yes: (&'static str, &'static str)) {
         self.ext.care.start();
         let at = self.back_at.as_deref().unwrap_or(self.back);
+        // The view that was there may have had it a moment ago: `show_progress` is quicker than the keyboard.
+        let shows = self.side == Side::Extensions && self.sidebar.is_open();
+        let was = shows && OTHER_VIEWS.iter().any(|view| at.starts_with(view));
         self.overlay = Overlay::Confirm(Confirm {
             message,
             buttons: vec![yes, ("Cancel", CANCEL)],
-            focus: match at.starts_with("extensions/") {
+            focus: match was || at.starts_with("extensions/") {
                 true => self.extensions_place(),
                 false => self.back,
             },
@@ -953,7 +957,9 @@ mod tests {
         /// From the palette or a menu, with the keyboard in the view that goes.
         #[test]
         fn installing_shows_the_view() {
-            for (at, stays) in [("explorer/tree", false), (crate::app::EDITOR, true)] {
+            // `late`: the file is read before the window gets to move the keyboard.
+            let cases = [("explorer/tree", false), (crate::app::EDITOR, true)];
+            for ((at, stays), late) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
                 let mut f = fixture();
                 f.open("a.txt");
                 let file = f.dir.path().join("a.vsix");
@@ -961,7 +967,12 @@ mod tests {
                 let mut rt = live_window(f.ide);
                 rt.update(|_, tx| tx.focus(at, false));
                 assert!(keyboard_in(&mut rt, at));
-                rt.update(|s, _| s.install_vsix(file.clone()));
+                rt.update(|s, _| {
+                    s.install_vsix(file.clone());
+                    if late {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                });
                 rt.frame(0.05);
                 assert!(rt.state.side == Side::Extensions && rt.state.sidebar.is_open());
                 while !rt.state.has_overlay() {
@@ -971,7 +982,7 @@ mod tests {
                 calm(&mut rt);
                 click(&mut rt, "confirm/openide.confirm.cancel");
                 let to = if stays { crate::app::EDITOR } else { INSTALL };
-                assert!(keyboard_in(&mut rt, to), "{at}");
+                assert!(keyboard_in(&mut rt, to), "{at} {late}");
             }
         }
 
