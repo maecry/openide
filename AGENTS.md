@@ -379,7 +379,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - A question on the way of Save All (and Quit) goes on with the rest through `Ide::saving_all`, a Save As dialog through its `Then`.
 - `ReplaceFileW` always gets a backup name of ours (`<temp>-old<n>`): without one Windows moves the old file to `name~RF<hex>.TMP`, which every watcher
   sees. Only `after_replace` decides whether the temp file and the backup may go; what may be the only copy stays and is named.
-  All that stays goes into `kept` (`Ide::kept`), a bar that only its Dismiss takes away; `Ide::notice` goes with the next tab or save. The new file gets
+  It also gives the new file the old rights again, to which `ReplaceFileW` adds those of the folder: `icacls` does not show all of a difference, `bulk::rights_of` does.
+  All that stays, and rights that could not be kept, goes into `kept` (`Ide::kept`), a bar that only its Dismiss takes away; `Ide::notice` goes with the next tab or save. The new file gets
   the rights of the old one, so `can_go` asks first whether that one can be deleted: else each save would leave a copy.
   Tests put a `bulk::System` in place of the system's calls. The prefix is `openide_agent::workspace::TEMP`; the agent's tools pass over such names.
 - In a test `window()` has no poll: set `rt.poll`. `tx.after_presented` waits until `answer_after_presented` is called (`save.rs`, `settle`).

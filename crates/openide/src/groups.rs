@@ -874,14 +874,15 @@ mod tests {
     fn what_goes_to_the_recycle_bin_closes_in_its_group_only() {
         let mut f = two();
         type_into(&mut f, 1);
-        for file in ["a.txt", "b.txt"] {
-            f.ide.trashed(&f.path(file));
+        let [a, b] = [0, 1].map(|i| f.ide.docs[i].path.clone());
+        for path in [&a, &b] {
+            f.ide.trashed(path);
             // The text of `b` is only here now.
             assert_eq!(shown(&f.ide), "*b | [c *d]");
         }
         assert_eq!(f.ide.docs[0].text.text, "new text\n");
         f.ide.docs[0].reload().unwrap();
-        f.ide.trashed(&f.path("b.txt"));
+        f.ide.trashed(&b);
         assert_eq!(shown(&f.ide), "c *d");
         assert!(!f.ide.effects.contains(&Effect::Focus(EDITOR)));
     }

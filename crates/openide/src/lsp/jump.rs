@@ -216,11 +216,14 @@ fn read_hover(reply: &Value) -> String {
         one => slice::from_ref(one),
     };
     let mut left = MAX_HOVER;
+    let mut is_cut = false;
     let mut out = Vec::new();
     for part in parts {
         let Some(text) = part.as_str().or(part["value"].as_str()) else {
             continue;
         };
+        // What is left may be short enough to show: `fit_layout` makes the home folder `~`.
+        is_cut |= text.len() > left;
         let text = fit_layout(text, left);
         left -= text.len();
         if text.trim().is_empty() {
@@ -240,7 +243,7 @@ fn read_hover(reply: &Value) -> String {
     let lines = text.match_indices('\n').nth(MAX_LINES - 1);
     let end = lines.map_or(text.len(), |(at, _)| at).min(MAX_SHOWN);
     match text.floor_char_boundary(end) {
-        end if end < text.len() => format!("{}\n…", &text[..end]),
+        end if end < text.len() || is_cut && end > 0 => format!("{}\n…", &text[..end]),
         _ => text,
     }
 }
@@ -1407,10 +1410,13 @@ mod tests {
         let home = std::env::home_dir().unwrap().display().to_string();
         let start = Instant::now();
         let huge = format!("{home} ").repeat((60 << 20) / (home.len() + 1));
-        let huge = json!({"contents": [huge, huge]});
+        // One alone is short enough to show once the home folder is out of it.
+        let all = [json!({"contents": huge}), json!({"contents": [huge, huge]})];
         let cut = Instant::now();
-        let read = read_hover(&huge);
-        assert!(read.len() <= MAX_SHOWN + 4 && read.ends_with('…') && !read.contains(&home));
+        for huge in &all {
+            let read = read_hover(huge);
+            assert!(read.len() <= MAX_SHOWN + 4 && read.ends_with('…') && !read.contains(&home));
+        }
         assert!(cut.elapsed().as_secs() < 5);
         let lines = read_hover(&json!({"contents": "a\n".repeat(5000)}));
         assert_eq!(lines.lines().count(), MAX_LINES + 1);
