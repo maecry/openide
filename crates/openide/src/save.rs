@@ -1144,7 +1144,8 @@ mod tests {
         f.edit();
         let a = f.path("a.txt");
         fs::write(&a, "from elsewhere").unwrap();
-        let i = f.ide.docs.iter().position(|d| d.path == a).unwrap();
+        let i = f.ide.docs.iter().position(|d| name(&d.path) == "a.txt");
+        let i = i.unwrap();
         f.ide.active = Some(i);
         f.run("workbench.action.files.save");
         assert!(matches!(f.ide.overlay, Overlay::Confirm(_)));

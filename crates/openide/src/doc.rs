@@ -439,6 +439,16 @@ mod tests {
         out.status.success().then_some(text)
     }
 
+    /// Leaves nobody a right but the user, who gets `right`. `None` as with `rights`.
+    #[cfg(windows)]
+    fn only_user(path: &Path, right: &str) -> Option<String> {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        // First, because what a new file has from its folder does not always count as inherited.
+        rights(path, &["/reset"])?;
+        let grant = format!("{user}:{right}");
+        rights(path, &["/inheritance:r", "/grant:r", &grant])
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_save_keeps_rights_streams_and_the_creation_time() {
@@ -446,10 +456,8 @@ mod tests {
         let (dir, path) = write(b"one");
         let stream = PathBuf::from(format!("{}:note", path.display()));
         fs::write(&stream, "kept").unwrap();
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        // Tighter than the folder: nothing inherited, and only this user.
-        let only = format!("{user}:F");
-        let set = rights(&path, &["/inheritance:r", "/grant:r", &only]);
+        // Tighter than the folder.
+        let set = only_user(&path, "F");
         if set.is_none() {
             println!("icacls does not work here: the rights are not checked");
         }
@@ -482,15 +490,33 @@ mod tests {
         assert_eq!(rights(&path, &[]), before);
     }
 
+    /// A file that was moved still has the rights of the folder it comes from.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_does_not_give_a_moved_file_the_rights_of_its_folder() {
+        let (_from, path) = write(b"one");
+        let to = tempfile::tempdir().unwrap();
+        // All users, who have no right to the file.
+        if rights(to.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]).is_none() {
+            println!("skipped: icacls does not work here");
+            return;
+        }
+        let moved = to.path().join("a.rs");
+        fs::rename(&path, &moved).unwrap();
+        let before = rights(&moved, &[]);
+        let mut doc = open(&moved);
+        doc.text.insert("x");
+        doc.save(None).unwrap();
+        assert_eq!(rights(&moved, &[]), before);
+        assert_eq!(fs::read(&moved).unwrap(), b"xone");
+    }
+
     /// Its own rights let nobody delete the file, and the folder does not either.
     #[cfg(windows)]
     #[test]
     fn a_save_leaves_no_copy_where_nothing_can_be_deleted() {
         let (dir, path) = write(b"one");
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let (folder, file) = (format!("{user}:(OI)(CI)M"), format!("{user}:(R,W)"));
-        let set = rights(dir.path(), &["/inheritance:r", "/grant:r", &folder])
-            .and_then(|_| rights(&path, &["/inheritance:r", "/grant:r", &file]));
+        let set = only_user(dir.path(), "(OI)(CI)M").and_then(|_| only_user(&path, "(R,W)"));
         if set.is_none() {
             println!("skipped: icacls does not work here");
             return;
