@@ -547,7 +547,7 @@ impl Ide {
     /// `said` is without logins: `Room::take` and the reasons for stopping see to that.
     fn log_server(&mut self, name: &str, said: &str, error: bool) {
         let log = self.output.log(output::SERVERS);
-        log.push_clean(&format!("{name}: {said}"), error);
+        log.push_clean("", &format!("{name}: {said}"), error);
     }
 
     fn start_server(&mut self, name: String, run: Run) {

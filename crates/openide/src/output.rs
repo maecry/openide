@@ -111,20 +111,22 @@ impl Log {
 
     /// Adds a text of one line or more, which may hold anything.
     pub fn push(&mut self, said: &str, error: bool) {
-        self.push_clean(&clean_start(said, MAX_BYTES), error);
+        self.push_clean("", &clean_start(said, MAX_BYTES), error);
     }
 
-    /// The same for a text without logins.
-    pub fn push_clean(&mut self, said: &str, error: bool) {
+    /// The same for a text without logins. `who` begins it, and is fit to be shown.
+    pub fn push_clean(&mut self, who: &str, said: &str, error: bool) {
         let ms = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = LocalTime::at(ms.map_or(0, |t| t.as_millis() as i64));
         let time = format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second);
-        let lines = said.lines().filter(|line| !line.trim().is_empty());
-        for (i, line) in lines.take(MAX_LINES).enumerate() {
+        let mut lines = said.lines().filter(|line| !line.trim().is_empty());
+        let first = lines.next().or((!who.is_empty()).then_some(""));
+        for (i, line) in first.into_iter().chain(lines).take(MAX_LINES).enumerate() {
             // Set in, so that none passes for a line of ours.
-            let start = if i == 0 { &time } else { " " };
+            let (start, who) = if i == 0 { (&*time, who) } else { (" ", "") };
             let line = visible(&line[..line.floor_char_boundary(MAX_LINE)]);
-            self.add(format!("{start} {}", line.trim_end()), error);
+            let line = format!("{start} {who}{line}");
+            self.add(line.trim_end().to_owned(), error);
         }
     }
 

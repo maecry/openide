@@ -12,6 +12,7 @@ use openide_agent::workspace::valid_name;
 use serde_json::{Value, json};
 
 use super::services::Missing;
+use crate::agent_panel::visible;
 use crate::app::{EDITOR, Ide, Panel};
 use crate::bulk::is_behind_link;
 use crate::lsp::Room;
@@ -144,8 +145,9 @@ impl Ide {
     /// Adds to the channel of the extension host, as long as this pump has room. `who` begins the first line and is
     /// fit to be shown.
     pub fn log_host(&mut self, who: &str, said: &str, error: bool) {
-        if let Some(said) = self.ext.channels.room.take(who, said) {
-            self.output.log(EXTENSIONS).push_clean(&said, error);
+        if let Some(said) = self.ext.channels.room.take("", said) {
+            let log = self.output.log(EXTENSIONS);
+            log.push_clean(who, &said, error);
         }
     }
 
@@ -204,12 +206,15 @@ impl Ide {
         let arg = |i: usize| args.get(i).unwrap_or(&Value::Null);
         let id = arg(0)["value"].as_str().unwrap_or_default().to_lowercase();
         let known = self.ext.installed.iter().find(|e| e.id == id);
-        let name = known.map_or_else(|| id.chars().take(MAX_NAME).collect(), |e| e.name.clone());
+        let name = known.map_or_else(
+            || visible(&id.chars().take(MAX_NAME).collect::<String>()),
+            |e| e.name.clone(),
+        );
         match method {
             "$onDidActivateExtension" => {
                 let times = (1..=3).filter_map(|i| arg(i).as_f64());
                 let ms = times.sum::<f64>().round();
-                self.log_host("", &format!("{name} activated in {ms} ms"), false);
+                self.log_host(&name, &format!(" activated in {ms} ms"), false);
             }
             "$onExtensionActivationError" => {
                 let error = arg(1);
@@ -1556,6 +1561,7 @@ mod tests {
         let mut f = Fixture::new(&["a.rs"]);
         let host = running(&mut f.ide);
         let at = |id: &str| json!({ "__$stack": format!("at f (C:\\x\\{id}-1.0.0\\a.js:1:2)\nat C:/x/me.first-1.0.0/b.js") });
+        f.ide.ext.installed[1].name = "Second<U+202E>".into();
         let mut console = |severity: &str, args: Value| {
             let entry = json!({ "type": "__$console", "severity": severity, "arguments": args.to_string() });
             let args = json!([crate::ext::native::console(&entry)]);
@@ -1570,7 +1576,8 @@ mod tests {
         assert_eq!(
             host_log(&mut f.ide),
             [
-                "[Second] 3 of me.first-1.0.0",
+                // Spelled out when it was installed, and not once more.
+                "[Second<U+202E>] 3 of me.first-1.0.0",
                 "[First] broken",
                 "[First] nobody",
                 "[extension] Second activated in 3 ms"

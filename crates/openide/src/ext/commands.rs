@@ -85,24 +85,28 @@ impl Ide {
                     continue;
                 };
                 if left_out.len() < MAX_LINES {
-                    let name = &e.name;
-                    left_out.push(format!("{name}: the command {} was left out: {why}", c.id));
+                    let said = format!(": the command {} was left out: {why}", c.id);
+                    left_out.push((&*e.name, said));
                 } else {
                     more += 1;
                 }
             }
         }
         if more > 0 {
-            left_out.push(format!("{more} more commands were left out like that"));
+            left_out.push(("", format!("{more} more commands were left out like that")));
         }
         if is_full {
             let said =
                 "OpenIDE has room for only 5000 commands of extensions: the others were left out";
-            left_out.push(said.into());
+            left_out.push(("", said.into()));
         }
+        let left_out: Vec<_> = left_out
+            .into_iter()
+            .map(|(who, said)| (who.to_owned(), said))
+            .collect();
         self.ext.commands.offered = offered;
-        for line in left_out {
-            self.log_host("", &line, false);
+        for (who, said) in left_out {
+            self.log_host(&who, &said, false);
         }
     }
 
