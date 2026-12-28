@@ -36,6 +36,8 @@ use crate::lsp::transport::filter_stderr;
 
 /// Of the arguments of one call, and of one answer, as JSON.
 const MAX_ARGS: usize = 1024 * 1024;
+/// Of the same in memory, where a short text can hold very many values.
+const MAX_HELD: usize = 4 * 1024 * 1024;
 /// What is shown of the host's stderr, in bytes.
 const MAX_STDERR: u64 = 64 * 1024;
 /// Characters of an error that the host answers with.
@@ -111,9 +113,12 @@ fn is_passed(name: &OsStr, value: &OsStr) -> bool {
 pub fn start(launch: Launch, wake: Wake) -> Host {
     let inbox = Inbox::default();
     let (shutdown, waker) = (inbox.shutdown_handle(), inbox.waker());
-    let stop = move || {
-        // It takes a lock.
-        std::thread::spawn(move || shutdown.close());
+    let stop = move |from: Receiver<FromHost>| {
+        std::thread::spawn(move || {
+            drop(from);
+            // It takes a lock.
+            shutdown.close();
+        });
     };
     let run = move |Ends { sent, say }| {
         let ui = Ui { say, wake };
@@ -343,7 +348,7 @@ fn forward(call: ForwardedRequest, ui: &Ui, reply: &Sender<(u32, Result<Value, V
         return ui.say(FromHost::Cancel(req));
     }
     if !fits(&args) {
-        let why = format!("{service}.{method} was refused: its arguments are over 1 MB");
+        let why = format!("{service}.{method} was refused: its arguments are too large");
         if req != OBSERVED_REQ {
             reply.send((req, Err(error(&why)))).ok();
         }
@@ -365,8 +370,34 @@ fn forward(call: ForwardedRequest, ui: &Ui, reply: &Sender<(u32, Result<Value, V
     });
 }
 
-/// Whether the values are at most `MAX_ARGS` bytes of JSON.
+/// Whether the values are at most `MAX_ARGS` bytes of JSON, and take about `MAX_HELD` at most.
 fn fits(values: &[Value]) -> bool {
+    let mut held = size_of_val(values);
+    let mut todo: Vec<&Value> = values.iter().collect();
+    while held <= MAX_HELD
+        && let Some(value) = todo.pop()
+    {
+        // What an array and an object take beside their values was measured.
+        match value {
+            Value::String(text) => held += text.len(),
+            Value::Array(all) if !all.is_empty() => {
+                held += 220 + size_of_val(&all[..]);
+                todo.extend(all);
+            }
+            Value::Object(all) if !all.is_empty() => {
+                held += 500
+                    + all
+                        .keys()
+                        .map(|key| key.len() + size_of::<Value>())
+                        .sum::<usize>();
+                todo.extend(all.values());
+            }
+            _ => {}
+        }
+    }
+    if held > MAX_HELD {
+        return false;
+    }
     struct Room(usize);
     impl Write for Room {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -445,7 +476,7 @@ impl MainThread for Link {
             };
             let result = match result {
                 Ok(value) if fits(slice::from_ref(&value)) => Ok(value),
-                Ok(_) => Err("The answer is over 1 MB".into()),
+                Ok(_) => Err("The answer is too large".into()),
                 Err(e) => Err(message(&e)),
             };
             ui.say(FromHost::Reply { id: *id, result });
@@ -704,73 +735,83 @@ mod tests {
         assert!(why.starts_with("it did not start: "), "{why}");
     }
 
+    /// Runs the test again in a process of its own with these variables. True in that process.
+    fn again_with(name: &str, set: &[(&str, &str)]) -> bool {
+        const CHILD: &str = "OPENIDE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let name = format!("ext::native::tests::{name}");
+        child.args([&name, "--exact", "--nocapture"]);
+        child.envs(set.iter().copied()).env(CHILD, "1");
+        child.env("OPENIDE_TEST_FAKE", fake());
+        child.env("TEMP", std::env::temp_dir());
+        let out = child.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}{error}");
+        assert!(said.contains("1 passed"), "{said}");
+        false
+    }
+
     #[test]
     fn the_host_sees_only_listed_variables() {
-        const CHILD: &str = "OPENIDE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            for proxy in ["http://p:1", "http://u:s@p:1"] {
-                let mut child = Command::new(std::env::current_exe().unwrap());
-                let name = "ext::native::tests::the_host_sees_only_listed_variables";
-                child.args([name, "--exact", "--nocapture"]);
-                child.envs([(CHILD, "1"), ("HTTPS_PROXY", proxy)]);
-                child.env("OPENIDE_TEST_FAKE", fake());
-                child.env("TEMP", std::env::temp_dir());
-                for name in ["OPENAI_API_KEY", "MY_SECRET", "NODE_OPTIONS", "BUN_OPTIONS"] {
-                    child.env(name, "x");
-                }
-                let out = child.output().unwrap();
-                let said = String::from_utf8_lossy(&out.stdout);
-                let error = String::from_utf8_lossy(&out.stderr);
-                assert!(out.status.success(), "{said}{error}");
-                assert!(said.contains("1 passed"), "{said}");
+        let secret = ["OPENAI_API_KEY", "MY_SECRET", "NODE_OPTIONS", "BUN_OPTIONS"];
+        for proxy in ["http://p:1", "http://u:s@p:1"] {
+            let mut set = secret.map(|name| (name, "x")).to_vec();
+            set.push(("HTTPS_PROXY", proxy));
+            if !again_with("the_host_sees_only_listed_variables", &set) {
+                continue;
             }
+            let dir = tempfile::tempdir().unwrap();
+            let t = Try::again(dir, json!({}), |l| l.scrub_env = vec!["TEMP".into()]);
+            t.ready();
+            let env = t.logged("start", |_| true)["env"].take();
+            let env = env.as_object().unwrap();
+            let has = |name: &str| env.keys().any(|n| n.eq_ignore_ascii_case(name));
+            for name in secret.iter().chain(&["TEMP", "OPENIDE_TEST_CHILD"]) {
+                assert!(!has(name), "{name}");
+            }
+            assert!(has("PATH") && has("VSCODE_PID"), "{env:?}");
+            assert!(!cfg!(windows) || has("SystemRoot"), "{env:?}");
+            let plain = std::env::var("HTTPS_PROXY").unwrap() == "http://p:1";
+            assert_eq!(has("HTTPS_PROXY"), plain);
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let t = Try::again(dir, json!({}), |l| l.scrub_env = vec!["TEMP".into()]);
-        t.ready();
-        let names = t.logged("start", |_| true)["env"].take();
-        let names = names.as_array().unwrap();
-        let has = |name: &str| {
-            let mut names = names.iter().filter_map(Value::as_str);
-            names.any(|n| n.eq_ignore_ascii_case(name))
-        };
-        for name in [
-            "OPENAI_API_KEY",
-            "MY_SECRET",
-            "NODE_OPTIONS",
-            "BUN_OPTIONS",
-            "TEMP",
-            CHILD,
-        ] {
-            assert!(!has(name), "{name}");
-        }
-        assert!(has("PATH") && has("VSCODE_PID"), "{names:?}");
-        assert!(!cfg!(windows) || has("SystemRoot"), "{names:?}");
-        let plain = std::env::var("HTTPS_PROXY").unwrap() == "http://p:1";
-        assert_eq!(has("HTTPS_PROXY"), plain);
     }
 
     #[test]
     fn what_the_host_is_told_holds_no_key() {
-        const MARKER: &str = "MARKER_OF_A_KEY";
+        const KEY: &str = "sk-the-value-of-a-key";
+        // The second is one that passes if it holds no key.
+        let names = ["SOME_PROVIDERS_KEY", "SSL_CERT_FILE"];
+        let set = names.map(|name| (name, KEY));
+        if !again_with("what_the_host_is_told_holds_no_key", &set) {
+            return;
+        }
         let mut cfg = Config::default();
-        cfg.providers.push(Provider {
+        cfg.providers.extend(names.map(|name| Provider {
             name: "p".into(),
-            base_url: format!("https://{MARKER}@example.com/v1"),
-            key_env: Some(MARKER.into()),
+            base_url: format!("https://{KEY}@example.com/v1"),
+            key_env: Some(name.into()),
             models: vec!["m".into()],
-        });
+        }));
         let dir = tempfile::tempdir().unwrap();
         let t = Try::again(dir, json!({}), |l| {
             l.editor = cfg.editor;
-            l.scrub_env = vec![MARKER.into()];
+            l.scrub_env = cfg
+                .providers
+                .iter()
+                .filter_map(|p| p.key_env.clone())
+                .collect();
         });
         t.ready();
         t.request("$startExtensionHost");
         t.request("$initializeConfiguration");
+        // Its variables with their values, and each message it got.
         let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
-        assert!(!log.contains(MARKER));
+        assert!(log.contains("VSCODE_PID") && !log.contains(KEY));
     }
 
     #[test]
@@ -870,7 +911,22 @@ mod tests {
         t.logged("error", |e| e[0] == 1);
         // The same for what it answers.
         t.host().send(ping(1));
-        assert!(reply(&t, 1).unwrap_err().contains("over 1 MB"));
+        assert!(reply(&t, 1).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn many_small_values_are_refused() {
+        // 1 MB on the wire, 90 MB as values.
+        let next = json!([["MainThreadCommands", "$registerCommand", "a.b"]]);
+        let t = Try::new(json!({ "values": 250_000, "calls": next }));
+        t.ready();
+        assert_eq!(t.call().3, [json!("a.b")]);
+        t.logged("error", |e| e[0] == 200);
+        // 16 MB of them would be 1.4 GB.
+        let t = Try::new(json!({ "values": 4_000_000 }));
+        t.ready();
+        let why = t.closed();
+        assert!(why.contains("cannot read"), "{why}");
     }
 
     #[test]
@@ -1083,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn a_death_during_an_update_is_seen() {
+    fn a_death_right_after_a_call_is_seen() {
         let t = Try::new(json!({ "exit_on_ack": true, "calls": [
             ["MainThreadConfiguration", "$updateConfigurationOption", 1, "editor.tabSize", 2],
         ] }));

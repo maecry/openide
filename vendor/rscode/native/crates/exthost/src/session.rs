@@ -740,12 +740,12 @@ impl Session {
                         if std::env::var_os("EXTHOST_TRACE").is_some() {
                             eprintln!("forward> {proxy}.{method} {args:?}");
                         }
-                        let args = args.into_iter().map(forwarded_arg).collect();
+                        let args = forwarded_args(args);
                         (forward.send)(ForwardedRequest { req, proxy, method, args });
                         return Ok(true);
                     }
                     Some(main_thread::Path::Observed) => {
-                        let args = args.iter().cloned().map(forwarded_arg).collect();
+                        let args = forwarded_args(args.clone());
                         (forward.send)(ForwardedRequest { req: OBSERVED_REQ, proxy, method: method.clone(), args });
                     }
                     Some(main_thread::Path::Blocking) | None => {}
@@ -942,11 +942,11 @@ pub fn app_uri(uri: &Value) -> Value {
 }
 
 /// A forwarded argument as JSON: a `VSBuffer` becomes the array of its bytes, also where a `{"$$ref$$": i}` stands for one.
-fn arg_value(arg: Arg) -> Value {
+fn arg_value(arg: Arg, room: &mut usize) -> Value {
     match arg {
         Arg::Json(value) => value,
         Arg::JsonWithBuffers { mut json, buffers } => {
-            restore_buffer_refs(&mut json, &buffers);
+            restore_within(&mut json, &buffers, room);
             json
         }
         Arg::Buffer(buffer) => json!(buffer),
@@ -954,9 +954,9 @@ fn arg_value(arg: Arg) -> Value {
     }
 }
 
-/// The most bytes of buffers that go into one JSON, where each takes the room of a `Value`: a host can refer to one
-/// buffer many times. OpenIDE refuses a call whose JSON is that long.
-const MAX_RESTORED: usize = 1024 * 1024;
+/// The most bytes of buffers that go into the JSON of one message: 8 MB, as each byte becomes a `Value`. A host can
+/// refer to one buffer many times. What is cut here is over what OpenIDE takes in one call, so it is refused.
+const MAX_RESTORED: usize = 8 * 1024 * 1024 / size_of::<Value>();
 
 pub fn restore_buffer_refs(value: &mut Value, buffers: &[Vec<u8>]) {
     restore_within(value, buffers, &mut { MAX_RESTORED });
@@ -976,12 +976,18 @@ fn restore_within(value: &mut Value, buffers: &[Vec<u8>], room: &mut usize) {
     }
 }
 
+/// One `MAX_RESTORED` for all of them.
+fn forwarded_args(args: Vec<Arg>) -> Vec<Value> {
+    let mut room = MAX_RESTORED;
+    args.into_iter().map(|arg| forwarded_arg(arg, &mut room)).collect()
+}
+
 /// A forwarded request's argument; a `VSBuffer` (mainThreadWebviews.ts `$postMessage` buffers) travels as
 /// `{"$vsbuffer": <base64>}` in the JSON the app reads.
-fn forwarded_arg(arg: Arg) -> Value {
+fn forwarded_arg(arg: Arg, room: &mut usize) -> Value {
     match arg {
         Arg::Buffer(bytes) => json!({ VSBUFFER_KEY: STANDARD.encode(bytes) }),
-        arg => arg_value(arg),
+        arg => arg_value(arg, room),
     }
 }
 
@@ -1031,8 +1037,8 @@ mod tests {
     #[test]
     fn forwarded_buffers_become_byte_arrays() {
         let arg = Arg::JsonWithBuffers { json: json!([{ "type": "output", "output": {"$$ref$$": 0} }]), buffers: vec![vec![104, 105]] };
-        assert_eq!(arg_value(arg), json!([{ "type": "output", "output": [104, 105] }]));
-        assert_eq!(arg_value(Arg::Buffer(vec![1])), json!([1]));
+        assert_eq!(arg_value(arg, &mut { MAX_RESTORED }), json!([{ "type": "output", "output": [104, 105] }]));
+        assert_eq!(arg_value(Arg::Buffer(vec![1]), &mut { MAX_RESTORED }), json!([1]));
     }
 
     #[test]
@@ -1170,9 +1176,16 @@ mod tests {
         assert_eq!((log.host_calls.len(), log.host_calls["MainThreadX.$1"]), (4096, 2));
         assert_eq!((log.console.len(), log.console[0].len()), (1000, 4096));
         let mut json = json!([{ "$$ref$$": 0 }, { "$$ref$$": 0 }, { "$$ref$$": 0 }]);
-        restore_buffer_refs(&mut json, &[vec![1; 700 * 1024]]);
+        let long = MAX_RESTORED / 2 + 1;
+        restore_buffer_refs(&mut json, &[vec![1; long]]);
         let sizes: Vec<usize> = json.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).collect();
-        assert_eq!(sizes, [700 * 1024, 324 * 1024, 0]);
+        assert_eq!(sizes, [long, MAX_RESTORED - long, 0]);
+        // All arguments of a call share the limit.
+        let refs = json!(vec![json!({ "$$ref$$": 0 }); 256]);
+        let args = vec![Arg::JsonWithBuffers { json: refs, buffers: vec![vec![1; 4096]] }; 8];
+        let all = forwarded_args(args);
+        let bytes = |arg: &Value| arg.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).sum::<usize>();
+        assert_eq!(all.iter().map(bytes).sum::<usize>(), MAX_RESTORED);
     }
 
     // Issue 116: the reply to every model change the workbench sent stayed in `results`.

@@ -78,7 +78,7 @@ pub struct Host {
 
 struct Running {
     from: Receiver<FromHost>,
-    stop: Box<dyn FnOnce() + Send>,
+    stop: Box<dyn FnOnce(Receiver<FromHost>) + Send>,
     thread: JoinHandle<()>,
 }
 
@@ -89,10 +89,11 @@ pub struct Ends {
 }
 
 impl Host {
-    /// `nudge` is called after each `send`. `stop` must not wait. `run` gives the thread with the other ends.
+    /// `nudge` is called after each `send`. `stop` must not wait. It gets what the app did not take, and drops it
+    /// first, so that a session goes on that waits for room in it: on another thread, as it can be much. `run` gives the thread with the other ends.
     pub fn new(
         nudge: impl Fn() + Send + 'static,
-        stop: impl FnOnce() + Send + 'static,
+        stop: impl FnOnce(Receiver<FromHost>) + Send + 'static,
         run: impl FnOnce(Ends) -> JoinHandle<()>,
     ) -> Host {
         let (to, sent) = sync_channel(TO_HOST);
@@ -109,9 +110,11 @@ impl Host {
     /// False if too much waits already: the host does not read.
     pub fn send(&self, m: ToHost) -> bool {
         // If the session has ended, `Closed` is on its way and says why.
-        let there_was_room = !matches!(self.to.try_send(m), Err(TrySendError::Full(_)));
-        (self.nudge)();
-        there_was_room
+        let sent = self.to.try_send(m);
+        if sent.is_ok() {
+            (self.nudge)();
+        }
+        !matches!(sent, Err(TrySendError::Full(_)))
     }
 
     /// True: there may be more.
@@ -129,9 +132,7 @@ impl Host {
 
     fn end(&mut self) -> Option<JoinHandle<()>> {
         let Running { from, stop, thread } = self.running.take()?;
-        // First, so that a session goes on that waits for room in it.
-        drop(from);
-        stop();
+        stop(from);
         Some(thread)
     }
 }
@@ -156,7 +157,7 @@ impl Host {
     pub fn fake() -> (Host, Fake) {
         let stopped = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let told = stopped.clone();
-        let stop = move || told.store(true, std::sync::atomic::Ordering::Relaxed);
+        let stop = move |_| told.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut ends = None;
         let host = Host::new(
             || (),

@@ -20,12 +20,13 @@ All are in `openide.patch`, and each changed file says so in its first line, but
 |---|---|
 | `port/product.json` | our names and addresses, `release` 0, no `extensionEnabledApiProposals` |
 | `native/Cargo.toml` | only what these five crates use |
-| `exthost/src/session.rs` | `URL_PROTOCOL` is `openide`, and its tests; `Session::begin` is `start` without the wait; limits for the log, for buffers in JSON, and no reply is kept that nobody asked for |
+| `exthost/src/session.rs` | `URL_PROTOCOL` is `openide`, and its tests; `Session::begin` is `start` without the wait; limits for the log, for buffers in the JSON of one message, and no reply is kept that nobody asked for |
+| `exthost/src/rpc.rs` | a message with more than about 1 million values is an error before they are read |
 | `exthost/src/frame.rs` | a frame over 16 MB is an error as soon as its header is there |
 | `exthost/src/request/windows.rs` | the user agent is `OpenIDE` |
 | `exthost/src/stores/static_registry.rs` | the registry's state is in `.openide/registries` |
 | `exthost/src/lib.rs` | the program's name on a Mac, and the text about a Bun that cannot run, and their tests |
-| `exthost/src/lib.rs` | `HostOptions::program`: which file runs, and who starts it and hears of its end; the reader hands on 256 messages or 64 MB and then waits, and ends at what is no frame (`ExtensionHost::fault`); `Closed` is given again each time; a host that ends as it starts is seen at once |
+| `exthost/src/lib.rs` | `HostOptions::program`: which file runs, and who starts it and hears of its end; the reader hands on 256 messages or 64 MB and then waits, and ends at what is no frame (`ExtensionHost::fault`); `Closed` is given again each time; what arrives after `HostShutdown::close` is read and dropped; on Windows the end of the process is the end of the connection, also if another program holds the pipe; closing during the start ends the whole group; a host that ends as it starts is seen at once |
 | `exthost/src/{exit_tests,bin/exthost-probe}.rs` | `program: None` |
 | `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking; `Archive::open` takes 50,000 entries |
 | `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already; `write_whole` for `extensions.json` and `.obsolete`; `folder_size` does not call itself |
@@ -61,7 +62,7 @@ Without `--check` the script puts back what `openide.patch` says, and an edit th
 ## The crates' own tests
 
 ```sh
-CARGO_TARGET_DIR=target/vendor cargo test --manifest-path vendor/rscode/native/Cargo.toml -p exthost -- frame rpc zip scan session targz job tests::closing tests::what_is
+CARGO_TARGET_DIR=target/vendor cargo test --manifest-path vendor/rscode/native/Cargo.toml -p exthost -- frame rpc zip scan session targz job tests::closing tests::what_is tests::the_end
 ```
 
 They compile without RSCode's fixtures. These fail here, and not for a fault in the code:
