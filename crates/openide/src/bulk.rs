@@ -421,16 +421,21 @@ fn replace(path: &Path, temp: &Path, backup: &Path) -> io::Result<()> {
             reserved: *mut c_void,
         ) -> i32;
     }
-    let (path, temp, backup) = (wide(path), wide(temp), wide(backup));
+    let (to, from, old) = (wide(path), wide(temp), wide(backup));
     // With a backup, or Windows gives the old file a name of its own meanwhile. No flags: those that
     // there are let it go on without keeping the rights.
     // SAFETY: the names end with a zero and outlive the call, and the rest may be null.
     match unsafe {
-        let (path, temp, backup) = (path.as_ptr(), temp.as_ptr(), backup.as_ptr());
-        ReplaceFileW(path, temp, backup, 0, null_mut(), null_mut())
+        let (to, from, old) = (to.as_ptr(), from.as_ptr(), old.as_ptr());
+        ReplaceFileW(to, from, old, 0, null_mut(), null_mut())
     } {
         0 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
+        _ => {
+            // Windows adds what the folder gives now, which a file that was moved there does not have.
+            // The save is done, and is not to be reported for this.
+            copy_rights(backup, path).ok();
+            Ok(())
+        }
     }
 }
 

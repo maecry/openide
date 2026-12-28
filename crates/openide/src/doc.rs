@@ -482,6 +482,27 @@ mod tests {
         assert_eq!(rights(&path, &[]), before);
     }
 
+    /// A file that was moved still has the rights of the folder it comes from.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_does_not_give_a_moved_file_the_rights_of_its_folder() {
+        let (_from, path) = write(b"one");
+        let to = tempfile::tempdir().unwrap();
+        // All users, who have no right to the file.
+        if rights(to.path(), &["/grant", "*S-1-5-32-545:(OI)(CI)R"]).is_none() {
+            println!("skipped: icacls does not work here");
+            return;
+        }
+        let moved = to.path().join("a.rs");
+        fs::rename(&path, &moved).unwrap();
+        let before = rights(&moved, &[]);
+        let mut doc = open(&moved);
+        doc.text.insert("x");
+        doc.save(None).unwrap();
+        assert_eq!(rights(&moved, &[]), before);
+        assert_eq!(fs::read(&moved).unwrap(), b"xone");
+    }
+
     /// Its own rights let nobody delete the file, and the folder does not either.
     #[cfg(windows)]
     #[test]
