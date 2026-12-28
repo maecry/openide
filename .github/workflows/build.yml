@@ -3,9 +3,10 @@ name: Build OpenIDE
 on:
   push:
     branches: [main, v1]
-    paths-ignore: ["**.md", "docs/**"]
+    # The last that fits counts. That list is written by a test, which says so if it is not current.
+    paths: ["**", "!**.md", "!docs/**", "docs/extension-services.md"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**"]
+    paths: ["**", "!**.md", "!docs/**", "docs/extension-services.md"]
   workflow_dispatch:
 
 # A newer push to the same branch ends the run before it.
