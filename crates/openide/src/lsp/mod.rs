@@ -1379,8 +1379,11 @@ mod tests {
             }
             assert!(f.ide.lsp.clients.is_empty() && f.ide.lsp.runs.is_empty());
             end(&mut f.ide);
-            let log = log.lock().unwrap();
-            assert!(log.last().unwrap().contains("\"exit\""), "{log:?}");
+            // The fake writes it down a moment after our end is done.
+            poll_until(&mut f.ide, |_| {
+                let log = log.lock().unwrap();
+                log.last().is_some_and(|line| line.contains("\"exit\""))
+            });
         }
     }
 
