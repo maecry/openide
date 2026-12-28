@@ -133,6 +133,8 @@ pub struct Ide {
     pub back: &'static str,
     /// The same if it was on something else that is not in the editor, such as a button.
     pub back_at: Option<String>,
+    /// It was on nothing at all, which `back` calls the editor.
+    pub back_nowhere: bool,
     pub chord: Chording,
     /// A key on its way to the field that `edit_field` means. No command may take it.
     sent: Option<KeyEvent>,
@@ -347,6 +349,7 @@ impl Ide {
             side: Side::default(),
             files_closed: false,
             back_at: None,
+            back_nowhere: false,
             right: PaneState::new(320.0).range(240.0, 560.0),
             menu: None,
             find: None,
@@ -1498,9 +1501,11 @@ impl Ide {
 
     /// Remembers where the keyboard is, for a menu or a message of an extension to give it back.
     pub fn note_back(&mut self, tx: &Tx) {
-        let passing = [menu_bar::BAR, ext::messages::COLUMN];
-        let passing = passing.iter().any(|key| tx.focus_within(key));
+        let in_messages = tx.focus_within(ext::messages::COLUMN);
+        self.ext.note_keyboard(in_messages);
+        let passing = in_messages || tx.focus_within(menu_bar::BAR);
         if matches!(self.overlay, Overlay::None) && !passing {
+            self.back_nowhere = tx.focused().is_none();
             let mut all = KEEPS.into_iter().chain(FIELDS);
             let known = all.find(|key| tx.focus_within(key));
             self.back = known.unwrap_or(EDITOR);
@@ -1620,7 +1625,9 @@ impl Ide {
                         tx.blur();
                         // Until then `note_back` finds it nowhere.
                         let (at, back) = (self.back_at.clone(), self.back);
+                        let nowhere = self.back_nowhere;
                         tx.after_presented(move |s: &mut Ide, _, tx| match at {
+                            _ if nowhere || s.has_overlay() => {}
                             Some(at) => tx.focus(at, false),
                             None => {
                                 s.effects.push(Effect::Focus(back));

@@ -322,6 +322,11 @@ impl Ext {
         self.messages.unasked = 0;
     }
 
+    /// Whether the keyboard is in the column.
+    pub fn note_keyboard(&mut self, inside: bool) {
+        self.messages.has_keyboard = inside;
+    }
+
     /// Whether the column still has the element with this key.
     pub fn has_message(&self, key: &str) -> bool {
         self.messages.has(key)

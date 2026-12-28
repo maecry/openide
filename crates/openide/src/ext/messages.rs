@@ -75,6 +75,8 @@ pub struct Messages {
     free: Option<Instant>,
     /// Since when one is, and the time of what shows stands still.
     busy: Option<Instant>,
+    /// Whether the keyboard is in the column. The time stands still then too.
+    pub(super) has_keyboard: bool,
     /// What the corner shows from the bottom up, and since when each is in its place.
     seen: RefCell<Vec<(u64, Instant)>>,
 }
@@ -153,8 +155,8 @@ impl Ide {
         let modals = messages.all.len() - corner - usize::from(open);
         let waiting = corner.saturating_sub(SHOWN) + modals;
         if (modal || corner >= SHOWN) && waiting >= WAITING {
-            let said = format!("{from}: a message was left out, as {WAITING} others wait");
-            self.log_host("", &said, false);
+            let said = format!(": a message was left out, as {WAITING} others wait");
+            self.log_host(&from, &said, false);
             let result = Ok(Value::Null);
             self.send_host(ToHost::Answer { req, result });
             return;
@@ -240,6 +242,11 @@ impl Ide {
         let messages = &mut self.ext.messages;
         if busy {
             messages.free = None;
+            // A press in there is not seen as one on something else.
+            self.ext.pressed = None;
+        }
+        let stands_still = busy || messages.has_keyboard;
+        if stands_still {
             messages.busy.get_or_insert(now);
         } else if let Some(since) = messages.busy.take() {
             let all = messages.all.iter_mut();
@@ -277,7 +284,7 @@ impl Ide {
             hit = true;
             break;
         }
-        if busy {
+        if stands_still {
             return (hit, next);
         }
         loop {
@@ -321,14 +328,22 @@ pub fn view(s: &Ide, room: [f32; 2], k: &Kit, layer: &mut Vec<El>) -> Option<El>
     if shown.is_empty() {
         return None;
     }
+    let list = col()
+        .key("ext/messages/list")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .children(shown.into_iter().rev().map(|m| card(m, room[0], k)));
     let column = col()
         .key(COLUMN)
         .w(room[0])
         .max_h(room[1])
         .gap(8.0)
-        .scroll(ScrollSpec::stick_bottom())
+        // Long messages do not push it out of sight.
         .children(crowded.then(|| stop_all(messages.corner().count() - SHOWN, k)))
-        .children(shown.into_iter().rev().map(|m| card(m, room[0], k)));
+        .child(list);
     Some(column)
 }
 
@@ -607,6 +622,15 @@ mod tests {
         Instant::now().checked_sub(CALM).unwrap()
     }
 
+    /// Here no window says that the frame was shown.
+    fn presented(rt: &mut Runtime<Ide>) {
+        for id in rt.core_mut().take_after_presented() {
+            let shown = rune::PresentedOutcome::Presented(None);
+            rt.core_mut().answer_after_presented(id, shown);
+        }
+        rt.frame(0.3);
+    }
+
     /// As if the user had looked at it for a while.
     fn calm(rt: &mut Runtime<Ide>) {
         rt.state.ext.care.shown.set(Some(long_ago()));
@@ -746,14 +770,15 @@ mod tests {
     /// A message goes while the keyboard is on its cross.
     #[test]
     fn the_keyboard_goes_back_with_a_message() {
-        for (open, from, end) in [
-            (true, "explorer/tree", 0),
-            (true, "explorer/tree", 1),
-            (true, "explorer/tree", 2),
-            (true, EDITOR, 0),
-            (false, EDITOR, 0),
-            (false, EDITOR, 1),
-            (false, EDITOR, 2),
+        for (open, from, closes) in [
+            (true, "explorer/tree", false),
+            (true, "explorer/tree", true),
+            (true, EDITOR, false),
+            // It was nowhere.
+            (true, "", false),
+            (true, "", true),
+            (false, "", false),
+            (false, "", true),
         ] {
             let mut f = Fixture::new(&["a.txt"]);
             if open {
@@ -763,37 +788,55 @@ mod tests {
             let host = host(&mut f.ide);
             show(&host, &mut f.ide, false, &[]);
             let mut rt = live_window(f.ide);
-            if open {
-                rt.update(|_, tx| tx.focus(from, false));
-                rt.frame(0.3);
-            }
+            rt.update(|_, tx| match from {
+                "" => tx.blur(),
+                _ => tx.focus(from, false),
+            });
+            rt.frame(0.3);
             let cross = format!("ext/message/{}/close", all(&rt.state)[0]);
             rt.update(|_, tx| tx.focus(cross.clone(), true));
             rt.frame(0.3);
             assert!(within(&mut rt, COLUMN));
-            match end {
-                // The 12 s, the end of the host, and the user's own key.
-                0 => rt.update(|s, _| _ = s.tick_messages(Instant::now() + STAYS)),
-                1 => _ = host.fake.say.send(FromHost::Closed("x".into())),
-                _ => {
-                    calm(&mut rt);
-                    key(&mut rt, Key::Text(" ".into()));
-                }
+            // It does not go under the user's hands.
+            rt.state.ext.messages.all[0].until = Some(long_ago());
+            rt.update(|_, _| ());
+            rt.frame(0.3);
+            assert_eq!(all(&rt.state).len(), 1);
+            if closes {
+                calm(&mut rt);
+                key(&mut rt, Key::Text(" ".into()));
+            } else {
+                let closed = FromHost::Closed("x".into());
+                host.fake.say.send(closed).unwrap();
             }
             rt.frame(0.3);
-            for id in rt.core_mut().take_after_presented() {
-                let shown = rune::PresentedOutcome::Presented(None);
-                rt.core_mut().answer_after_presented(id, shown);
-            }
-            rt.frame(0.3);
+            presented(&mut rt);
             assert!(all(&rt.state).is_empty());
             let at = rt.elements().into_iter().find(|e| e.focused);
             let at = at.map(|e| e.path);
-            match open {
-                true => assert!(within(&mut rt, from), "{from} {end}: {at:?}"),
-                false => assert_eq!(at, None, "{end}"),
+            match from {
+                "" => assert_eq!(at, None, "{closes}"),
+                _ => assert!(within(&mut rt, from), "{from} {closes}: {at:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_keyboard_does_not_leave_an_overlay_for_a_message_that_went() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = host(&mut f.ide);
+        show(&host, &mut f.ide, false, &[]);
+        let mut rt = live_window(f.ide);
+        let cross = format!("ext/message/{}/close", all(&rt.state)[0]);
+        rt.update(|_, tx| tx.focus(cross.clone(), true));
+        rt.frame(0.3);
+        calm(&mut rt);
+        key(&mut rt, Key::Text(" ".into()));
+        rt.update(|s, _| s.show_picker(Overlay::Palette));
+        rt.frame(0.3);
+        presented(&mut rt);
+        assert!(all(&rt.state).is_empty() && within(&mut rt, "quick-open/input"));
     }
 
     #[test]
@@ -805,7 +848,10 @@ mod tests {
         let at = |s| now + Duration::from_secs(s);
         f.ide.tick_messages(now);
         f.ide.open_settings();
+        f.ide.ext.pressed = Some(now);
         assert_eq!(f.ide.tick_messages(at(5)), (false, None));
+        // What is pressed in there is something else.
+        assert!(f.ide.ext.pressed.is_none());
         assert!(!f.ide.tick_messages(at(60)).0);
         f.ide.close_settings();
         assert_eq!(f.ide.tick_messages(at(100)), (false, Some(at(107))));
@@ -839,13 +885,21 @@ mod tests {
     fn many_messages_can_be_stopped_at_once() {
         let mut f = Fixture::new(&[]);
         let host = host(&mut f.ide);
+        let long = |ide: &mut Ide| {
+            let buttons = json!([{"title": "x".repeat(80), "handle": 0}, {"title": "y".repeat(80), "handle": 1},
+                {"title": "z".repeat(80), "handle": 2}]);
+            let args = json!([1, "long ".repeat(400), options(false), buttons]);
+            host.call(ide, "MainThreadMessageService", "$showMessage", args);
+        };
         for _ in 0..6 {
-            show(&host, &mut f.ide, false, &["Yes"]);
+            long(&mut f.ide);
         }
         let mut rt = live_window(f.ide);
         assert!(rt.find("ext/messages/stop").is_none());
-        rt.update(|s, _| _ = show(&host, s, false, &["Yes"]));
+        rt.update(|s, _| long(s));
         rt.frame(0.3);
+        // More than there is room for, and it is still in sight.
+        assert!(rt.find("ext/messages/stop").unwrap().1 > 0.0);
         click(&mut rt, "ext/messages/stop");
         assert_eq!(all(&rt.state).len(), 7);
         calm(&mut rt);
