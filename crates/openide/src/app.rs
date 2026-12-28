@@ -826,10 +826,8 @@ impl Ide {
         }
     }
 
-    /// Moves a tab of the group with the focus, and takes the user there. Both numbers count the tabs
-    /// of that group.
-    pub fn move_tab(&mut self, from: usize, to: usize) {
-        let group = self.groups.focused;
+    /// Moves a tab of a group, and takes the user there. Both numbers count the tabs of that group.
+    pub fn move_tab(&mut self, group: usize, from: usize, to: usize) {
         let Some(from) = self.in_group(group).nth(from) else {
             return;
         };
@@ -2899,7 +2897,7 @@ mod tests {
         for n in ["a.txt", "b.txt", "c.txt"] {
             f.open(n);
         }
-        f.ide.move_tab(0, 2);
+        f.ide.move_tab(0, 0, 2);
         assert_eq!(f.names(), ["b.txt", "c.txt", "a.txt"]);
         assert_eq!(name(&f.ide.active_doc().unwrap().path), "a.txt");
     }
@@ -3783,9 +3781,9 @@ mod tests {
         let mut f = Fixture::new(&["a.txt", "b.txt"]);
         f.open("a.txt");
         look(&mut f, "b.txt");
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(marked(&f.ide), ["b.txt?", "a.txt"]);
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(marked(&f.ide), ["a.txt", "b.txt"]);
     }
 

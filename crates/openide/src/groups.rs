@@ -422,9 +422,9 @@ mod tests {
         f.ide.groups.split = true;
         f.ide.groups.other_front = Some(f.ide.docs[1].path.clone());
         assert_eq!(shown(&f.ide), "[a *c] | *b");
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(shown(&f.ide), "[c *a] | *b");
-        f.ide.move_tab(0, 1);
+        f.ide.move_tab(0, 0, 1);
         assert_eq!(shown(&f.ide), "[a *c] | *b");
         // A tab goes in at a place of the group too.
         f.ide.move_to_group(f.ide.active.unwrap(), 1, Some(0));
@@ -778,11 +778,23 @@ mod tests {
         // Under a question only the order changes: that may be about the document in front.
         rt.update(|s, _| {
             s.overlay = Overlay::Menu("menu/file");
-            s.move_tab(1, 0);
+            s.move_tab(1, 1, 0);
         });
         assert_eq!(shown(&rt.state), "b *a | [*c d]");
-        rt.update(|s, _| s.move_tab(1, 0));
+        rt.update(|s, _| s.move_tab(1, 1, 0));
         assert_eq!(shown(&rt.state), "b *a | [d *c]");
+        // And for a tab of the other group neither that nor a change of Source Control goes away.
+        // Not by a drag: Rune ends one when either comes up.
+        let mut f = two();
+        f.ide.go_to_group(0);
+        f.ide.scm.shown = Some(crate::scm::Shown {
+            path: "a.txt".into(),
+            staged: false,
+            note: None,
+        });
+        f.ide.move_tab(1, 0, 1);
+        assert!(f.ide.scm.shown.is_some());
+        assert_eq!(shown(&f.ide), "[a *b] | *d c");
     }
 
     #[test]

@@ -969,6 +969,32 @@ mod tests {
         assert!(rt.state.lsp.clients.is_empty());
     }
 
+    /// A drag is no reason to take it from the agent's field.
+    #[test]
+    fn the_question_after_a_drag_gives_the_keyboard_back() {
+        let mut f = installed(&["a.rs", "b.txt"], &["rust-analyzer"]);
+        f.open("a.rs");
+        f.open("b.txt");
+        let mut rt = crate::testing::live_window(f.ide);
+        rt.update(|_, tx| tx.focus("agent/input", false));
+        rt.frame(0.3);
+        let (x, y) = rt.find("t-a.rs").unwrap();
+        rt.pointer_down(x, y);
+        for by in [45.0, 90.0] {
+            rt.pointer_move(x + by, y);
+            rt.frame(0.05);
+        }
+        rt.pointer_up(x + 90.0, y);
+        rt.frame(0.4);
+        assert_eq!(name(&rt.state.docs[1].path), "a.rs");
+        assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
+        click(&mut rt, "confirm/openide.lsp.deny");
+        rt.frame(0.4);
+        let there = std::cell::Cell::new(false);
+        rt.update(|_, tx| there.set(tx.focus_within("agent/input")));
+        assert!(there.get());
+    }
+
     #[test]
     fn a_question_that_closing_the_window_replaced_comes_again() {
         let mut f = installed(&["a.rs"], &["rust-analyzer"]);
