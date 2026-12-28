@@ -2,8 +2,6 @@
 
 use std::path::Path;
 
-use serde_json::Value;
-
 use super::host::{FromHost, Host, Launch};
 use super::store::{Done, Job};
 use crate::app::Wake;
@@ -21,11 +19,6 @@ pub fn start(_launch: Launch, wake: Wake) -> Host {
             std::thread::spawn(|| ())
         },
     )
-}
-
-/// Of a call that never comes here.
-pub fn console_text(_entry: &Value) -> String {
-    String::new()
 }
 
 pub fn run(_dir: &Path, job: Job) -> Done {

@@ -15,8 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 
 use config::workspace::Workspace;
-/// What an extension wrote to its console, as text.
-pub use exthost::console::format_console_entry as console_text;
+use exthost::console::format_console_entry;
 use exthost::main_thread::{MainThread, Path};
 use exthost::main_thread_storage::MainThreadStorage;
 use exthost::rpc::{Arg, Reply};
@@ -44,6 +43,14 @@ const MAX_HELD: usize = 4 * 1024 * 1024;
 const MAX_STDERR: u64 = 64 * 1024;
 /// Characters of an error that the host answers with.
 const MAX_ERROR: usize = 2000;
+/// Characters of what an extension writes to its console in one call, as in VS Code.
+const MAX_CONSOLE: usize = 100_000;
+/// What the app gets of that, in bytes: a little more than it shows, so that it sees a login that is cut.
+const MAX_TEXT: usize = 16 * 1024;
+/// The same of the stack.
+const MAX_STACK: usize = 8 * 1024;
+/// Of an address, in bytes.
+const MAX_URI: usize = 16 * 1024;
 /// How long a host takes to end at most: 6 s after Terminate, and then it is killed.
 const END: Duration = Duration::from_secs(9);
 
@@ -353,7 +360,7 @@ fn forward(
         req,
         proxy: service,
         method,
-        args,
+        mut args,
     } = call;
     if service.is_empty() {
         return ui.say(FromHost::Cancel(req));
@@ -375,6 +382,10 @@ fn forward(
         }
         return ui.say(FromHost::Log(why));
     }
+    if service == "MainThreadConsole" {
+        // Not on the UI thread: it is JSON in a text.
+        args = args.first().map(console).into_iter().collect();
+    }
     ui.say(if req == OBSERVED_REQ {
         FromHost::Saw {
             service,
@@ -389,6 +400,29 @@ fn forward(
             args,
         }
     });
+}
+
+/// What an extension wrote to its console, for the app: `severity`, `text`, `stack`, and `size`, how much was read for it.
+pub fn console(entry: &Value) -> Value {
+    let all = entry["arguments"].as_str().unwrap_or_default();
+    let severity = entry["severity"].as_str().filter(|s| s.len() < 10);
+    if all.len() > MAX_CONSOLE && all.chars().count() > MAX_CONSOLE {
+        let text = "A line of more than 100,000 characters was left out.";
+        return json!({ "severity": severity, "text": text, "stack": "", "size": 0 });
+    }
+    let start = |text: &str, max| text[..text.floor_char_boundary(max)].to_owned();
+    let stack = all.rfind("\"__$stack\"").map_or("", |at| &all[at..]);
+    let text = start(&format_console_entry(entry), MAX_TEXT);
+    json!({ "severity": severity, "text": text, "stack": start(stack, MAX_STACK), "size": all.len() })
+}
+
+/// Only what an address is made of. `None` if it is none, or too long.
+fn plain_uri(uri: &Value) -> Option<Value> {
+    let parts = ["scheme", "authority", "path", "query", "fragment"];
+    let parts = parts.map(|part| (part, uri[part].as_str().unwrap_or_default()));
+    let size: usize = parts.iter().map(|(_, text)| text.len()).sum();
+    let all = parts.map(|(part, text)| (part.to_owned(), json!(text)));
+    (!parts[0].1.is_empty() && size <= MAX_URI).then(|| Value::Object(all.into_iter().collect()))
 }
 
 /// Whether the values are at most `MAX_ARGS` bytes of JSON, and take about `MAX_HELD` at most.
@@ -456,6 +490,14 @@ impl MainThread for Link {
         method: &str,
         args: &[Arg],
     ) -> Option<Result<Reply, Value>> {
+        // Nothing of ours is forwarded, so an address is the same outside.
+        if (service, method) == ("MainThreadWindow", "$asExternalUri") {
+            let uri = args.first().and_then(|arg| match arg {
+                Arg::Json(uri) => plain_uri(uri),
+                _ => None,
+            });
+            return Some(uri.map(Reply::Json).ok_or_else(|| error("No address")));
+        }
         if service != "MainThreadStorage" {
             return None;
         }
@@ -1190,6 +1232,48 @@ mod tests {
         assert_eq!(
             run("b", json!([get(true), get(false)])),
             [global, Value::Null]
+        );
+    }
+
+    #[test]
+    fn an_address_for_outside_comes_back() {
+        let call = |uri: Value| json!(["MainThreadWindow", "$asExternalUri", uri, {}]);
+        let uri = json!({ "$mid": 1, "scheme": "http", "authority": "localhost:3", "path": "/a", "query": "b", "external": [1] });
+        let long = json!({ "scheme": "http", "path": "x".repeat(100_000) });
+        let calls = [
+            call(uri),
+            call(long),
+            call(json!("http://x")),
+            call(json!({ "scheme": 1 })),
+        ];
+        let t = Try::new(json!({ "calls": calls }));
+        let want = json!({ "scheme": "http", "authority": "localhost:3", "path": "/a", "query": "b", "fragment": "" });
+        let got = t.logged("reply", |r| r[0] == 1);
+        assert_eq!(got[1], want);
+        for n in 2..=4 {
+            t.logged("error", |e| e[0] == n);
+        }
+    }
+
+    #[test]
+    fn a_console_entry_is_cut_before_the_app_gets_it() {
+        let entry = |arguments: String| {
+            json!([
+                "MainThreadConsole", "$logExtensionHostMessage", { "severity": "log", "arguments": arguments }
+            ])
+        };
+        let long = json!(["x".repeat(90_000)]).to_string();
+        let too_long = json!(["x".repeat(100_001)]).to_string();
+        let t = Try::new(json!({ "calls": [entry(long), entry(too_long)] }));
+        let first = t.call().3[0].take();
+        assert!(first.to_string().len() < 20_000);
+        assert!(first["text"].as_str().unwrap().starts_with("xxx"));
+        let second = t.call().3[0].take();
+        assert!(
+            second["text"]
+                .as_str()
+                .unwrap()
+                .contains("100,000 characters")
         );
     }
 

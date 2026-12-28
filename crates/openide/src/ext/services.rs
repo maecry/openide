@@ -27,6 +27,8 @@ pub const SERVICES: &[(&str, &str, By)] = &[
     ("MainThreadConfiguration", "*", By::Session),
     ("MainThreadLocalization", "*", By::Session),
     ("MainThreadWindow", "$getInitialState", By::Session),
+    // `Link::handle` in `native.rs`.
+    ("MainThreadWindow", "$asExternalUri", By::Session),
     ("MainThreadUrls", "$createAppUri", By::Session),
     (EXTENSIONS, "$getExtension", By::Session),
     (EXTENSIONS, "$asBrowserUri", By::Session),

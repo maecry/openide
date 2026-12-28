@@ -697,10 +697,16 @@ fn change_file(
 pub fn is_behind_link(root: &Path, path: &Path) -> bool {
     let mut at = root.to_owned();
     path.strip_prefix(root).is_ok_and(|rest| {
-        rest.iter().any(|part| {
+        for part in rest {
             at.push(part);
-            at.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
-        })
+            match at.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => return true,
+                // Nothing is below what is not there.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                _ => {}
+            }
+        }
+        false
     })
 }
 

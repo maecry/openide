@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use openide_agent::workspace::valid_name;
 use serde_json::{Value, json};
 
-use super::console_text;
 use super::services::Missing;
 use crate::app::{EDITOR, Ide, Panel};
 use crate::bulk::is_behind_link;
@@ -19,12 +18,20 @@ use crate::lsp::Room;
 use crate::lsp::transport::short;
 use crate::output::{self, EXTENSIONS};
 use crate::problems::below;
+use crate::save::same_file;
 
 /// What is shown of a channel's file, from its end, in bytes.
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_CHANNELS: usize = 100;
-/// What is looked at of the stack that comes with a line of the console, in bytes.
-const MAX_STACK: usize = 8 * 1024;
+/// Of the path of a channel's file, in bytes, and of its parts below the folder for logs.
+const MAX_PATH: usize = 1024;
+const MAX_PARTS: usize = 32;
+/// How many extensions that did not start one notice names.
+const MAX_NAMED: usize = 3;
+/// What is compared of an error, in bytes.
+const MAX_ERROR: usize = 4 * 1024;
+/// Begins the id of each channel, before its number.
+const ID: &str = "ext-output-";
 /// Characters of a channel's name.
 const MAX_NAME: usize = 100;
 /// From the news of a text until it is read: more may follow, and it may not be in the file yet.
@@ -43,9 +50,13 @@ pub struct Channels {
     pub room: Room,
     missing: Missing,
     /// The last failure of an extension that runs: the host tells it again, without the extension.
-    told_error: Option<Value>,
+    told_error: Option<String>,
     /// The id and version of the extensions whose failure the user was told.
     pub failed: HashSet<(String, String)>,
+    /// The lines of the notice about them, more than it shows.
+    failures: Vec<String>,
+    /// One file at a time, for all channels: each read lays out up to 256 kB.
+    reading: bool,
     reads: (Sender<Found>, Receiver<Found>),
 }
 
@@ -68,7 +79,6 @@ struct Source {
     due: Option<Instant>,
     /// Whether to look once more if a read finds nothing new.
     again: bool,
-    reading: bool,
     /// Goes up as `from` or `skip` change: a read from before does not count.
     changes: u32,
 }
@@ -78,7 +88,8 @@ struct Found {
     changes: u32,
     lines: Vec<String>,
     from: u64,
-    end: u64,
+    /// `None` if it could not be read.
+    end: Option<u64>,
 }
 
 impl Default for Channels {
@@ -91,6 +102,8 @@ impl Default for Channels {
             missing: Missing::default(),
             told_error: None,
             failed: HashSet::new(),
+            failures: Vec::new(),
+            reading: false,
             reads: channel(),
         }
     }
@@ -142,23 +155,22 @@ impl Ide {
         }
     }
 
+    /// `entry` is what `native::console` made.
     pub fn log_console(&mut self, entry: &Value) {
-        // It may be long.
-        let (text, who) = match self.ext.channels.room.left_out() {
-            0 => (console_text(entry), self.who_wrote(entry)),
-            _ => (String::new(), None),
+        let who = match self.ext.channels.room.left_out() {
+            0 => self.who_wrote(entry["stack"].as_str().unwrap_or_default()),
+            _ => None,
         };
-        let who = who.map(|name| format!("[{name}] "));
-        let error = entry["severity"] == "error";
-        self.log_host(&who.unwrap_or_default(), &text, error);
+        // Never without a name: it could look like a line of ours.
+        let who = format!("[{}] ", who.unwrap_or("extension"));
+        let text = entry["text"].as_str().unwrap_or_default();
+        self.log_host(&who, text, entry["severity"] == "error");
+        let size = entry["size"].as_u64().unwrap_or(0);
+        self.ext.channels.room.spend(size as usize);
     }
 
     /// The host does not say which extension it was, but adds where the call came from.
-    fn who_wrote(&self, entry: &Value) -> Option<&str> {
-        let all = entry["arguments"].as_str()?;
-        let stack = &all[all.rfind("\"__$stack\"")?..];
-        // It is searched for each extension.
-        let stack = &stack[..stack.floor_char_boundary(MAX_STACK)];
+    fn who_wrote(&self, stack: &str) -> Option<&str> {
         let place = |folder: &Path| {
             let name = folder.file_name()?.to_str()?;
             let (at, _) = stack.match_indices(name).find(|(at, _)| {
@@ -174,8 +186,9 @@ impl Ide {
     }
 
     pub fn log_error(&mut self, error: &Value) {
-        if self.ext.channels.told_error.take().as_ref() != Some(error) {
-            self.log_host("", error_text(error), true);
+        let text = error_text(error);
+        if self.ext.channels.told_error.take().as_deref() != Some(start_of(text)) {
+            self.log_host("Unexpected error: ", text, true);
         }
     }
 
@@ -206,12 +219,30 @@ impl Ide {
                     let own = why.strip_prefix("Activating extension '");
                     let own = own.and_then(|rest| rest.split_once("' failed: "));
                     let why = short(own.map_or(why, |(_, why)| why));
-                    self.add_notice(format!("{who}{}.", why.trim_end_matches('.')));
+                    self.tell_failure(format!("{who}{}.", why.trim_end_matches('.')));
                 }
             }
             _ => {
-                self.log_host(&format!("[{name}] "), error_text(arg(1)), true);
-                self.ext.channels.told_error = Some(arg(1).clone());
+                let text = error_text(arg(1));
+                self.log_host(&format!("[{name}] "), text, true);
+                self.ext.channels.told_error = Some(start_of(text).to_owned());
+            }
+        }
+    }
+
+    /// One notice for all, as long as it is there.
+    fn tell_failure(&mut self, line: String) {
+        let failures = &mut self.ext.channels.failures;
+        let was = failures_text(failures);
+        let shows = self.notice.as_ref().filter(|n| n.contains(&was));
+        match shows.filter(|_| !was.is_empty()) {
+            Some(notice) => {
+                failures.push(line);
+                self.notice = Some(notice.replacen(&was, &failures_text(failures), 1));
+            }
+            None => {
+                *failures = vec![line.clone()];
+                self.add_notice(line);
             }
         }
     }
@@ -257,16 +288,18 @@ impl Ide {
         match method {
             "$registerLogger" if arg["extensionId"].is_string() && arg["hidden"] != true => {
                 let id = arg["id"].as_str().filter(|id| id.len() <= 1024);
-                let id = id.ok_or("A log needs an id")?;
+                // One of ours would stand for another channel.
+                let id = id.filter(|id| !id.starts_with(ID));
+                let id = id.ok_or("A log needs an id of its own")?;
                 if self.ext.channels.named(&arg["id"]).is_none() {
                     let name = arg["name"].as_str().unwrap_or(id);
                     self.add_channel(Some(id), name, &arg["resource"])?;
                 }
             }
             "$deregisterLogger" => {
-                let file = path_of(arg);
+                let file = path_of(arg).unwrap_or_default();
                 let mut all = self.ext.channels.all.iter();
-                let source = all.find(|s| s.is_log && Some(&s.file) == file.as_ref());
+                let source = all.find(|s| s.is_log && same_file(&s.file, &file));
                 if let Some(id) = source.map(|s| s.id.clone()) {
                     self.remove_channel(&id);
                 }
@@ -292,7 +325,7 @@ impl Ide {
         let file = file.ok_or("The file of an output channel must be below the folder for logs")?;
         let channels = &mut self.ext.channels;
         channels.made += 1;
-        let id = format!("ext-output-{}", channels.made);
+        let id = format!("{ID}{}", channels.made);
         channels.all.push(Source {
             named: log.unwrap_or(&id).to_owned(),
             id: id.clone(),
@@ -303,7 +336,6 @@ impl Ide {
             end: None,
             due: None,
             again: false,
-            reading: false,
             changes: 0,
         });
         let name: String = name.chars().take(MAX_NAME).collect();
@@ -344,8 +376,8 @@ impl Ide {
         if source.is_log {
             source.skip |= cleared;
         } else if let Some(till) = till.as_u64() {
-            source.from = till;
-            source.skip = false;
+            // Never back: the user may have emptied it since.
+            source.from = source.from.max(till);
         }
         if cleared {
             let id = source.id.clone();
@@ -361,7 +393,8 @@ impl Ide {
             source.changes = source.changes.wrapping_add(1);
             // Not what came since: nobody has seen it yet.
             match source.end {
-                Some(end) => source.from = end,
+                Some(end) if source.is_log => source.from = end,
+                Some(end) => source.from = source.from.max(end),
                 None => source.skip = true,
             }
             source.read_at(Instant::now());
@@ -405,7 +438,8 @@ impl Ide {
         let logs = self.extension_logs();
         let wake = self.wake_handle();
         let channels = &mut self.ext.channels;
-        let source = channels.all.get_mut(place?).filter(|s| !s.reading)?;
+        // As it ends, this runs again.
+        let source = channels.all.get_mut(place?).filter(|_| !channels.reading)?;
         if source.due? > now {
             return source.due;
         }
@@ -416,10 +450,10 @@ impl Ide {
         let found = channels.reads.0.clone();
         let work = move || {
             let (lines, from, end) = match read(&logs, &file, from, skip, is_log) {
-                Ok((text, from, end)) => (output::prepare(&text), from, end),
+                Ok((text, from, end)) => (output::prepare(&text), from, Some(end)),
                 Err(e) => {
                     let said = format!("OpenIDE could not read the file of this channel: {e}");
-                    (vec![said], from, 0)
+                    (vec![said], from, None)
                 }
             };
             let read = Found {
@@ -432,8 +466,8 @@ impl Ide {
             found.send(read).ok();
             wake();
         };
-        source.reading = rune::task::spawn("ext-output", work).is_ok();
-        if !source.reading {
+        channels.reading = rune::task::spawn("ext-output", work).is_ok();
+        if !channels.reading {
             source.due = Some(now + LATER);
         }
         source.due
@@ -443,21 +477,23 @@ impl Ide {
     pub fn pump_channels(&mut self) -> bool {
         let mut hit = false;
         while let Ok(found) = self.ext.channels.reads.1.try_recv() {
+            self.ext.channels.reading = false;
             let mut all = self.ext.channels.all.iter_mut();
             let Some(source) = all.find(|s| s.id == found.id) else {
                 continue;
             };
-            source.reading = false;
             if source.changes != found.changes {
                 // What changed it asked for another read.
                 continue;
             }
-            if source.end == Some(found.end) && source.again && source.due.is_none() {
+            if source.end == found.end && source.again && source.due.is_none() {
                 source.due = Some(Instant::now() + LATER);
                 source.again = false;
             }
-            (source.from, source.skip) = (found.from, false);
-            source.end = Some(found.end);
+            if found.end.is_some() {
+                (source.from, source.skip) = (found.from, false);
+                source.end = found.end;
+            }
             self.output.log(&found.id).show(found.lines);
             hit |= self.shows_output() && self.output.chosen() == found.id;
         }
@@ -472,6 +508,17 @@ fn error_text(error: &Value) -> &str {
     text.unwrap_or("it did not say why")
 }
 
+fn start_of(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_ERROR)]
+}
+
+fn failures_text(all: &[String]) -> String {
+    let more = all.len().saturating_sub(MAX_NAMED);
+    let named = all.iter().take(MAX_NAMED).cloned();
+    let more = (more > 0).then(|| format!("and {more} more"));
+    named.chain(more).collect::<Vec<_>>().join("\n")
+}
+
 /// Of a `file:` address as VS Code sends it, taken apart. Looks at no disk.
 fn path_of(uri: &Value) -> Option<PathBuf> {
     if uri["scheme"] != "file" {
@@ -479,6 +526,9 @@ fn path_of(uri: &Value) -> Option<PathBuf> {
     }
     let path = uri["path"].as_str()?;
     let host = uri["authority"].as_str().unwrap_or_default();
+    if path.len() + host.len() > MAX_PATH {
+        return None;
+    }
     let path = match (cfg!(windows), host) {
         (true, "") => path.strip_prefix('/')?.replace('/', r"\"),
         (true, host) => format!(r"\\{host}{}", path.replace('/', r"\")),
@@ -488,12 +538,18 @@ fn path_of(uri: &Value) -> Option<PathBuf> {
     Some(path.into())
 }
 
+/// The folder of the settings: `logs` is two below it, and neither of the two may be a link.
+fn home_of(logs: &Path) -> Option<&Path> {
+    logs.parent()?.parent()
+}
+
 /// The file, if it is below the folder and no link is on the way to it. It need not be there yet.
 fn in_logs(logs: &Path, file: &Path) -> Option<PathBuf> {
     let file = below(logs, file)?;
     let rest = file.strip_prefix(logs).ok()?;
     let plain = |part| matches!(part, Component::Normal(name) if valid_name(name));
-    (rest.components().all(plain) && !is_behind_link(logs, &file)).then_some(file)
+    let few = rest.components().nth(MAX_PARTS).is_none();
+    (few && rest.components().all(plain) && !is_behind_link(home_of(logs)?, &file)).then_some(file)
 }
 
 /// The end of the text that begins at `from`, or with `skip` at the end of the file: then also where that is. And where
@@ -506,13 +562,14 @@ fn read(
     is_log: bool,
 ) -> io::Result<(String, u64, u64)> {
     // It may have come since.
-    if is_behind_link(logs, file) {
-        return Err(io::Error::other("it is behind a link"));
+    if home_of(logs).is_none_or(|home| is_behind_link(home, file)) {
+        return Err(behind_link());
     }
     let mut open = match File::open(file) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((String::new(), from, 0)),
         open => open?,
     };
+    is_real(logs, file, &open)?;
     let about = open.metadata()?;
     if !about.is_file() {
         return Err(io::Error::other("it is no file"));
@@ -531,6 +588,55 @@ fn read(
         open.take(end - start).read_to_end(&mut bytes)?;
     }
     Ok((whole(&bytes, start > from), from, end))
+}
+
+fn behind_link() -> io::Error {
+    io::Error::other("it is behind a link")
+}
+
+/// Whether `open` is that file and no other: a link may have come between the look at them and the opening.
+fn is_real(logs: &Path, file: &Path, open: &File) -> io::Result<()> {
+    let home = home_of(logs).ok_or_else(behind_link)?;
+    let rest = file.strip_prefix(home).map_err(io::Error::other)?;
+    let real = home.canonicalize()?.join(rest);
+    match same_file(&real, &path_of_open(open, file)?) {
+        true => Ok(()),
+        false => Err(behind_link()),
+    }
+}
+
+/// In the form that `canonicalize` gives.
+#[cfg(windows)]
+fn path_of_open(open: &File, _: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut std::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    let mut path = vec![0; 32 * 1024];
+    let room = path.len() as u32;
+    // SAFETY: the handle is open during the call, and `path` has `room` characters.
+    let len =
+        unsafe { GetFinalPathNameByHandleW(open.as_raw_handle(), path.as_mut_ptr(), room, 0) };
+    match len {
+        0 => Err(io::Error::last_os_error()),
+        len => {
+            let path = path.get(..len as usize).ok_or_else(behind_link)?;
+            Ok(std::ffi::OsString::from_wide(path).into())
+        }
+    }
+}
+
+// shortcut: this looks at the name again and not at the open file, so a swap in between is not seen. Ask the system
+// for the path of the handle once these systems are supported.
+#[cfg(not(windows))]
+fn path_of_open(_: &File, file: &Path) -> io::Result<PathBuf> {
+    file.canonicalize()
 }
 
 /// The text without the parts of characters at its ends, and if its start was `cut` off from the first new line on, or
@@ -733,21 +839,23 @@ mod tests {
         update(&mut f.ide, json!([id, 2, text.len()]));
         shows(&mut f.ide, &id, "new");
         // Past the end, where the writer stopped.
-        update(&mut f.ide, json!([id, 2, u64::MAX]));
+        let past = text.len() + 1000;
+        update(&mut f.ide, json!([id, 2, past]));
         shows(&mut f.ide, &id, "");
+        // Never back to what is gone.
         update(&mut f.ide, json!([id, 3, 0]));
-        shows(
-            &mut f.ide,
-            &id,
-            "one\n\u{241b}[31mzwei \u{fc}\nhttps://h/\nnew",
-        );
-
+        read_all(&mut f.ide);
+        assert_eq!(f.ide.output.log(&id).text(), "");
+        let long = format!("{text}{}", "x".repeat(1000));
+        fs::write(&file, format!("{long}more\n")).unwrap();
+        update(&mut f.ide, json!([id, 1]));
+        shows(&mut f.ide, &id, "more");
         // The user empties it, and it goes on from there.
         f.ide.clear_output();
         shows(&mut f.ide, &id, "");
-        fs::write(&file, format!("{text}new\nmore\n")).unwrap();
+        fs::write(&file, format!("{long}more\nlast\n")).unwrap();
         update(&mut f.ide, json!([id, 1]));
-        shows(&mut f.ide, &id, "more");
+        shows(&mut f.ide, &id, "last");
         // Gone, and there again.
         fs::remove_file(&file).unwrap();
         update(&mut f.ide, json!([id, 1]));
@@ -767,9 +875,11 @@ mod tests {
         let line = "a line of twenty-one\n";
         let text = line.repeat(100_000);
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a");
+        let logs = dir.path().join("data").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let file = logs.join("a");
         fs::write(&file, &text).unwrap();
-        let get = |from| read(dir.path(), &file, from, false, false).unwrap();
+        let get = |from| read(&logs, &file, from, false, false).unwrap();
         let (got, from, end) = get(0);
         assert!(got.len() as u64 <= MAX_FILE && got.len() as u64 > MAX_FILE - 100);
         assert!(got.starts_with(line) && (from, end) == (0, text.len() as u64));
@@ -795,7 +905,7 @@ mod tests {
         // It reads what was there already.
         let now = Instant::now() + SOON;
         f.ide.tick_channels(now);
-        poll_until(&mut f.ide, |s| !s.ext.channels.all[0].reading);
+        poll_until(&mut f.ide, |s| !s.ext.channels.reading);
         fs::write(&file, "one\ntwo\n").unwrap();
         shows(&mut f.ide, &id, "one\ntwo");
     }
@@ -1075,12 +1185,254 @@ mod tests {
             "[First] Error: no port",
             "    at x",
             "a\u{241b}b did not start: it did not say why",
-            "it did not say why",
+            "Unexpected error: it did not say why",
             "a line",
             "Not implemented in OpenIDE: MainThreadCommands.$x",
             "Not implemented in OpenIDE: MainThreadCommands.$x (10 times)",
         ]);
         assert_eq!(host_log(&mut f.ide), wanted);
+    }
+
+    /// As `forward` hands it on.
+    #[cfg(feature = "extensions")]
+    fn console_call(severity: &str, arguments: String) -> FromHost {
+        let entry = json!({ "type": "__$console", "severity": severity, "arguments": arguments });
+        FromHost::Call {
+            req: 0,
+            service: "MainThreadConsole",
+            method: "$logExtensionHostMessage".into(),
+            args: vec![crate::ext::native::console(&entry)],
+        }
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn console_calls_that_show_nothing_take_no_time() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let much = |n: usize| format!("[\"%c\",[{}0]]", "[0],".repeat(n));
+        for n in [24_000, 200_000] {
+            for _ in 0..200 {
+                host.fake.say.send(console_call("log", much(n))).unwrap();
+            }
+            let start = Instant::now();
+            f.ide.pump_ext();
+            assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+        }
+        let said = host_log(&mut f.ide);
+        assert!(
+            said.iter()
+                .any(|l| l.ends_with(" of extensions were left out."))
+        );
+        assert!(said.iter().any(|l| l.contains("100,000 characters")));
+    }
+
+    #[test]
+    fn a_long_path_is_refused_at_once() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let logs = f.ide.extension_logs();
+        let deep = |n: usize| uri(&logs.join("a/".repeat(n)).join("b.log"));
+        let start = Instant::now();
+        for file in [
+            deep(20_000),
+            deep(400),
+            deep(32),
+            uri(&logs.join("a".repeat(1_100))),
+        ] {
+            let got = host.output(&mut f.ide, "$register", json!(["C", file]));
+            assert!(got.is_err());
+            let logger = json!([{ "resource": file, "id": "x", "extensionId": "me.first" }]);
+            let got = host.call(&mut f.ide, "MainThreadLogger", "$registerLogger", logger);
+            assert!(got.is_err());
+        }
+        assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+        let got = host.output(&mut f.ide, "$register", json!(["C", deep(31)]));
+        assert!(got.is_ok());
+    }
+
+    #[test]
+    fn what_was_cleared_does_not_come_back() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let (id, file) = host.channel(&mut f.ide, "C", "one\ntwo\n");
+        f.ide.show_output(Some(&id));
+        shows(&mut f.ide, &id, "one\ntwo");
+        let update = |ide: &mut Ide, args: Value| host.output(ide, "$update", args).unwrap();
+        f.ide.clear_output();
+        // A place from before.
+        update(&mut f.ide, json!([id, 2, 4]));
+        fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        shows(&mut f.ide, &id, "three");
+        // The writer stopped before the place that it counts.
+        update(&mut f.ide, json!([id, 3, 50]));
+        read_all(&mut f.ide);
+        f.ide.clear_output();
+        read_all(&mut f.ide);
+        assert_eq!(f.ide.ext.channels.all[0].from, 50);
+
+        // Nor if a read failed before.
+        let (id, file) = host.channel(&mut f.ide, "D", "one\n");
+        f.ide.show_output(Some(&id));
+        shows(&mut f.ide, &id, "one");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        update(&mut f.ide, json!([id, 1]));
+        read_all(&mut f.ide);
+        assert!(f.ide.output.log(&id).text().contains("could not read"));
+        f.ide.clear_output();
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, "one\ntwo\n").unwrap();
+        shows(&mut f.ide, &id, "two");
+    }
+
+    /// Until nothing is due any more.
+    fn read_all(ide: &mut Ide) {
+        while ide.ext.channels.reading
+            || ide
+                .tick_channels(Instant::now() + Duration::from_secs(3))
+                .is_some()
+            || ide.ext.channels.reading
+        {
+            ide.pump_ext();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn one_file_is_read_at_a_time() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let (a, _) = host.channel(&mut f.ide, "A", "a");
+        let (b, _) = host.channel(&mut f.ide, "B", "b");
+        let now = Instant::now();
+        f.ide.show_output(Some(&a));
+        f.ide.tick_channels(now);
+        assert!(f.ide.ext.channels.reading);
+        // Also if the one that is read is gone.
+        host.output(&mut f.ide, "$dispose", json!([a])).unwrap();
+        f.ide.ext.channels.reading = true;
+        f.ide.show_output(Some(&b));
+        assert_eq!(f.ide.tick_channels(now), None);
+        assert!(f.ide.ext.channels.all[0].due.is_some());
+        f.ide.ext.channels.reading = false;
+        shows(&mut f.ide, &b, "b");
+    }
+
+    #[test]
+    fn a_log_cannot_take_the_name_of_a_channel() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let file = host.logs.join("Log.log");
+        let logger =
+            |id: &str| json!([{ "resource": uri(&file), "id": id, "extensionId": "me.first" }]);
+        let service = "MainThreadLogger";
+        let got = host.call(
+            &mut f.ide,
+            service,
+            "$registerLogger",
+            logger("ext-output-2"),
+        );
+        assert!(got.is_err());
+        host.call(&mut f.ide, service, "$registerLogger", logger("me.log"))
+            .unwrap();
+        assert_eq!(f.ide.ext.channels.all.len(), 1);
+        // Windows does not care for the case, nor does the host for ours.
+        let gone = match cfg!(windows) {
+            true => json!([uri(&host.logs.join("LOG.log"))]),
+            false => json!([uri(&file)]),
+        };
+        host.call(&mut f.ide, service, "$deregisterLogger", gone)
+            .unwrap();
+        assert!(f.ide.ext.channels.all.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_log_folder_is_refused() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let (logs, away) = (f.ide.extension_logs(), f.dir.path().join("away"));
+        fs::rename(&logs, &away).unwrap();
+        let mut make = std::process::Command::new("cmd");
+        let make = make.args(["/c", "mklink", "/J"]).arg(&logs).arg(&away);
+        assert!(make.output().unwrap().status.success());
+        let file = host.logs.join("a.log");
+        fs::write(&file, "one").unwrap();
+        let got = host.output(&mut f.ide, "$register", json!(["C", uri(&file)]));
+        assert!(got.is_err());
+        // Swapped after the look at the links: the open file tells.
+        assert!(is_real(&logs, &file, &File::open(&file).unwrap()).is_err());
+        fs::remove_dir(&logs).unwrap();
+        fs::rename(&away, &logs).unwrap();
+        assert!(is_real(&logs, &file, &File::open(&file).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn only_what_shows_draws_again() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        let hits = |ide: &mut Ide, service, method: &str| {
+            let id = json!({ "value": "me.first" });
+            let (method, args) = (method.to_owned(), vec![id, json!(1)]);
+            let said = match service {
+                "MainThreadExtensionService" => FromHost::Saw {
+                    service,
+                    method,
+                    args,
+                },
+                _ => FromHost::Call {
+                    req: 1,
+                    service,
+                    method,
+                    args,
+                },
+            };
+            host.fake.say.send(said).unwrap();
+            ide.pump_ext()
+        };
+        let quiet = [
+            ("MainThreadConsole", "$logExtensionHostMessage"),
+            ("MainThreadErrors", "$onUnexpectedError"),
+            ("MainThreadExtensionService", "$onExtensionRuntimeError"),
+        ];
+        for (service, method) in quiet {
+            assert!(!hits(&mut f.ide, service, method), "{method}");
+        }
+        // It makes a notice.
+        assert!(hits(
+            &mut f.ide,
+            "MainThreadExtensionService",
+            "$onExtensionActivationError"
+        ));
+        f.ide.show_output(Some(EXTENSIONS));
+        for (service, method) in quiet {
+            assert!(hits(&mut f.ide, service, method), "{method}");
+        }
+    }
+
+    #[test]
+    fn a_notice_names_three_that_failed() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let host = running(&mut f.ide);
+        f.ide.ext.installed = (0..200)
+            .map(|i| extension(&format!("me.x{i}"), &format!("X{i}")))
+            .collect();
+        f.ide.notice = Some("Before".into());
+        let fail = |ide: &mut Ide, i: usize| {
+            let error = json!([{ "value": format!("me.x{i}") }, { "message": "no" }]);
+            host.saw(ide, "$onExtensionActivationError", error);
+        };
+        let line = |i: usize| format!("X{i} did not start: no.");
+        fail(&mut f.ide, 0);
+        assert_eq!(f.ide.notice, Some(format!("Before\n{}", line(0))));
+        (1..199).for_each(|i| fail(&mut f.ide, i));
+        let three = [line(0), line(1), line(2)].join("\n");
+        assert_eq!(f.ide.notice, Some(format!("Before\n{three}\nand 196 more")));
+        // The user closed it.
+        f.ide.notice = None;
+        fail(&mut f.ide, 199);
+        assert_eq!(f.ide.notice, Some(line(199)));
     }
 
     #[cfg(feature = "extensions")]
@@ -1091,7 +1443,7 @@ mod tests {
         let at = |id: &str| json!({ "__$stack": format!("at f (C:\\x\\{id}-1.0.0\\a.js:1:2)\nat C:/x/me.first-1.0.0/b.js") });
         let mut console = |severity: &str, args: Value| {
             let entry = json!({ "type": "__$console", "severity": severity, "arguments": args.to_string() });
-            let args = json!([entry]);
+            let args = json!([crate::ext::native::console(&entry)]);
             let service = "MainThreadConsole";
             host.call(&mut f.ide, service, "$logExtensionHostMessage", args)
                 .unwrap();
@@ -1099,14 +1451,14 @@ mod tests {
         console("log", json!(["%d of me.first-1.0.0", 3, at("me.second")]));
         console("error", json!(["broken", at("me.first")]));
         console("log", json!(["nobody", at("me.second-1.0.0-old")]));
-        console("log", json!(["no stack"]));
+        console("log", json!(["Second activated in 3 ms"]));
         assert_eq!(
             host_log(&mut f.ide),
             [
                 "[Second] 3 of me.first-1.0.0",
                 "[First] broken",
                 "[First] nobody",
-                "no stack"
+                "[extension] Second activated in 3 ms"
             ]
         );
         assert_eq!(f.ide.output.log(EXTENSIONS).errors(), [1]);

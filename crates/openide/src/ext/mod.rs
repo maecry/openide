@@ -37,9 +37,9 @@ pub use store::Installed;
 use store::{Done, Job, Store};
 
 #[cfg(feature = "extensions")]
-use native::{console_text, start};
+use native::start;
 #[cfg(not(feature = "extensions"))]
-use off::{clean_up, console_text, run, start};
+use off::{clean_up, run, start};
 #[cfg(feature = "extensions")]
 use store_native::{clean_up, run};
 
@@ -591,7 +591,8 @@ impl Ide {
                     args,
                 } => {
                     self.take_call(req, service, &method, &args);
-                    hit = true;
+                    let only_log = matches!(service, "MainThreadConsole" | "MainThreadErrors");
+                    hit |= !only_log || self.shows_output();
                 }
                 FromHost::Saw {
                     service,
@@ -599,7 +600,8 @@ impl Ide {
                     args,
                 } => {
                     self.take_seen(service, &method, &args);
-                    hit = true;
+                    // That one makes a notice.
+                    hit |= method == "$onExtensionActivationError" || self.shows_output();
                 }
                 FromHost::Log(line) => {
                     self.log_host("", &line, false);

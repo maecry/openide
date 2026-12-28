@@ -66,7 +66,7 @@ Where there is nothing to give, such as accounts, the answer is an empty list. T
 | `MainThreadSearch` |  | `$registerTextSearchProvider` |
 | `MainThreadShare` | not yet |  |
 | `MainThreadTask` |  | `$registerSupportedExecutions`, `$registerTaskSystem` |
-| `MainThreadWindow` | `$getInitialState` |  |
+| `MainThreadWindow` | `$getInitialState`, `$asExternalUri` |  |
 | `MainThreadPower` | not yet |  |
 | `MainThreadGitHub` | not yet |  |
 | `MainThreadLabelService` | not yet |  |
