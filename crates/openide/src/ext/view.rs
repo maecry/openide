@@ -8,7 +8,7 @@ use rune_kit::{Button, ControlSize, IconButton, IconButtonVariant, Kit, TextRole
 use rune_theme_opencode::icons;
 
 use super::store::{Done, Job};
-use super::{Ext, Installed, LOOK, NO_SUPPORT};
+use super::{Ext, Installed, LOOK, NO_SUPPORT, State, reason};
 use crate::app::{Confirm, Effect, Ide, Overlay, Side, run_command, side_title};
 
 /// What has the keyboard in the view: this, or a button. With nothing in the list the second one.
@@ -239,7 +239,12 @@ impl Ide {
                 match got {
                     Ok(list) => {
                         (self.ext.installed, self.ext.left_out) = list;
-                        self.ext.no_list = None;
+                        // Nothing else keeps them from running now, but the same `runs` start nothing.
+                        if let Some(why) = self.ext.no_list.take()
+                            && self.ext.state == State::Stopped(reason(&why))
+                        {
+                            self.ext.runs = None;
+                        }
                         self.check_extensions_at(Instant::now(), true);
                         if self.ext.changing.is_none() && std::mem::take(&mut self.ext.restarting) {
                             self.say_why_off();
@@ -314,7 +319,8 @@ impl Ide {
 fn quoted(name: &str) -> String {
     let start: String = name.chars().take(MAX_ASKED).collect();
     let more = if start.len() < name.len() { "…" } else { "" };
-    format!("\"{}{more}\"", start.replace('"', "'"))
+    let start = start.replace(['"', '“', '”', '„', '‟', '＂'], "'");
+    format!("\"{start}{more}\"")
 }
 
 /// A button that leaves the keyboard where it is.
@@ -589,6 +595,11 @@ mod tests {
         rt.update(|s, _| s.store_did(Done::Listed(Err("It cannot be read.".into()))));
         rt.frame(0.3);
         assert!(texts(&rt).contains(&"It cannot be read.".into()));
+    }
+
+    #[test]
+    fn a_name_cannot_end_its_quotes() {
+        assert_eq!(quoted("a\" “b” „c‟＂"), "\"a' 'b' 'c''\"");
     }
 
     /// Also without a folder, where the other views have nothing that could take it.

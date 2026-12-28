@@ -237,7 +237,8 @@ struct Runs {
     extensions: Vec<(String, String, PathBuf)>,
 }
 
-/// About how many bytes the values take in memory. Stops counting after `most`.
+/// About how many bytes the values take in memory. Stops counting after `most`. It goes by the lengths and not by the
+/// room that was set aside, so it can be up to twice as much.
 fn weight(values: &[Value], most: usize) -> usize {
     let mut held = size_of_val(values);
     let mut todo: Vec<&Value> = values.iter().collect();
@@ -260,6 +261,11 @@ fn weight(values: &[Value], most: usize) -> usize {
         }
     }
     held
+}
+
+/// As `State::Stopped` has it.
+fn reason(why: &str) -> String {
+    short(why).trim_end_matches('.').into()
 }
 
 fn find_runtime() -> Result<RuntimeDir, String> {
@@ -697,9 +703,8 @@ impl Ide {
 
     /// Until the user tries again, or something changes.
     fn stay_stopped(&mut self, why: &str) {
-        let why = short(why);
-        let why = why.trim_end_matches('.');
-        self.ext.state = State::Stopped(why.into());
+        let why = reason(why);
+        self.ext.state = State::Stopped(why.clone());
         self.add_notice(format!(
             "Extensions stopped: {why}. Run \"Restart Extension Host\" to try again."
         ));
@@ -1470,6 +1475,15 @@ mod tests {
         assert!(Commands::run(&mut ide, RESTART));
         crate::testing::poll_until(&mut ide, |s| s.ext.host.is_some());
         assert_eq!(count_starts(), 3);
+
+        // Whatever else reads the list again.
+        fs::write(&list, "{").unwrap();
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, stopped);
+        fs::write(&list, &good).unwrap();
+        ide.list_extensions();
+        crate::testing::poll_until(&mut ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 4);
     }
 
     #[test]
