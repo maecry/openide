@@ -68,6 +68,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::app::canonical_file;
     use crate::testing::{Fixture, window};
 
     #[test]
@@ -173,7 +174,9 @@ mod tests {
             ("{}", true),
         ] {
             fs::write(&path, json).unwrap();
-            rt.update(|s, _| s.saved(&path));
+            // By its real path, as each document has it.
+            let real = canonical_file(&path).unwrap();
+            rt.update(|s, _| s.saved(&real));
             rt.frame(0.1);
             assert_eq!(rt.state.cfg_error, None);
             assert_eq!(for_file("main.rs").name == "rust", on, "{json}");
