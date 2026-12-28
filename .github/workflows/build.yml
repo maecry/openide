@@ -34,7 +34,7 @@ jobs:
       - run: cargo clippy --locked -p openide --no-default-features --all-targets -- -D warnings
       # Six threads: two timed tests fail when the machine is busier than that.
       - run: cargo test --locked --workspace -- --test-threads=6
-      - run: cargo test --locked -p openide --no-default-features -- --test-threads=6
+      - run: cargo test --locked -p openide -p openide-agent --no-default-features -- --test-threads=6
 
   build:
     name: Build Windows app
@@ -56,9 +56,17 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p openide
 
-      - name: Upload Windows executable
+      # The notices name the licenses by these paths.
+      - name: Put the licenses beside it
+        shell: bash
+        run: |
+          mkdir -p dist/vendor/rscode
+          cp target/release/openide.exe LICENSE THIRD_PARTY_NOTICES.md dist
+          cp vendor/rscode/LICENSE.txt vendor/rscode/NOTICE.txt dist/vendor/rscode
+
+      - name: Upload Windows app
         uses: actions/upload-artifact@v4
         with:
           name: openide-windows-x86_64
-          path: target/release/openide.exe
+          path: dist
           if-no-files-found: error
