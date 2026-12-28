@@ -440,6 +440,15 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - The fake server: `lsp/fake.rs` (its script is described there) on a thread over `std::io::pipe()`, or the example `fake_lsp <script.json>`, whose script also takes
   `log` and `child`. `cargo test <name>` does not build examples: get the program from a function like `fake_lsp()` in `client.rs`, never from a guessed path.
 
+## Extension host
+- `python -I tools/exthost.py` makes `target/exthost`, where a debug build looks (`ext/runtime.rs`, which also holds the versions the script reads). The default takes it from RSCode's release, for
+  developers only; `--build` makes it from sources with `vendor/rscode/port`, and with the same `product.json` gives the same bundle, byte for byte.
+- Bun runs what `preload` in a `bunfig.toml` of its working directory names (seen; not one of a parent folder or beside the script), also with `--no-env-file --no-install`. So the host's working directory is the runtime folder,
+  never the open one. The `.bunfig.toml` in the user's home folder did not run.
+- Without `--no-install`, and with no `node_modules` on the way up, Bun fetches a missing package from npm and runs it (seen). With the flag it is an error.
+- RSCode's `Runtime::Bun` falls back to Node without failing if no `bun.exe` is beside the program: look for `runtime=bun` in what a try prints.
+- `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.
+
 ## Follow mode
 - `follow.rs`: `Follow` is the model (baselines, queue, session), `Following` the threads and what is on screen. `watch.rs` calls `follow_batch` before
   open documents are read again. Whatever writes, renames or deletes files for the user must say so: `follow.learn(path, text, eol, true)` after a write

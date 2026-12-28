@@ -14,6 +14,7 @@ OpenIDE is a native code editor written in Rust: a VS Code style layout, the ope
 - [Keys in the terminal](#keys-in-the-terminal)
 - [The window](#the-window)
 - [Build and run](#build-and-run)
+- [Releasing](#releasing)
 - [Adding a provider](#adding-a-provider)
 - [Saved keys](#saved-keys)
 - [Settings file](#settings-file)
@@ -134,6 +135,12 @@ The parts are where VS Code has them.
 ## Build and run
 
 Install Rust 1.100 or newer with the MSVC tools, then run `cargo run -p openide`. To open a folder or file at once: `cargo run -p openide -- <folder>`. Without one, the last folder opens, with the tabs it had when OpenIDE was last closed. `cargo build -p openide --release` makes a release build, `target/release/openide.exe`. The flags for runs without a window, such as `--snap`, work in debug builds only. The first build takes a few minutes. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
+
+## Releasing
+
+Nothing is released yet. A release with support for extensions needs `exthost` beside `openide.exe`, made with `python -I tools/exthost.py --build --out target/release/exthost`. That needs Python 3.12 or newer and Git for Windows, and builds the extension host from VS Code's sources. The folder that the script makes without `--build` comes out of RSCode's release, for developers only: do not pass it on.
+
+Open: Bun contains JavaScriptCore and other parts under the LGPL. The script puts Bun's licence text into `exthost/licenses`; what else a release has to add for the LGPL is not settled, and has to be before the first one.
 
 ## Adding a provider
 

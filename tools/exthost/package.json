@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "dependencies": {
+    "@vscode/iconv-lite-umd": "0.7.1",
+    "@vscode/proxy-agent": "0.47.0",
+    "@vscode/spdlog": "file:./spdlog",
+    "http-proxy-agent": "7.0.2",
+    "https-proxy-agent": "7.0.6",
+    "jschardet": "3.1.4",
+    "minimist": "1.2.8",
+    "undici": "7.30.5",
+    "vscode-regexpp": "3.1.0"
+  }
+}

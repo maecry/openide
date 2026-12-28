@@ -102,6 +102,8 @@ cargo run --release -p openide
 
 To open a folder at once: `cargo run --release -p openide -- <folder>`. The first build takes a few minutes; the program is then `target/release/openide.exe`.
 
+For work on the support of VS Code extensions, `python -I tools/exthost.py` (Python 3.12 or newer) makes the folder that their host runs from, `target/exthost`. It downloads about 180 MB, once. That folder is for developers and must not be passed on; see [releasing](docs/manual.md#releasing).
+
 Source Control needs Git on the `PATH`. If a debug build prints `D3D12CreateDevice: The parameter is incorrect`, set the environment variable `WGPU_VALIDATION=0`.
 
 ## Keyboard shortcuts
