@@ -28,6 +28,12 @@ impl RuntimeDir {
     pub fn entry(&self) -> PathBuf {
         self.root.join("out-exthost").join("bootstrap-exthost.js")
     }
+
+    /// What Bun runs before it. A folder that was made before there was this file has none.
+    #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
+    pub fn preload(&self) -> Option<PathBuf> {
+        Some(self.root.join("bun-gaps.js")).filter(|file| file.is_file())
+    }
 }
 
 /// `set` is OPENIDE_EXTHOST_DIR; empty is as if not set. The error is one line for the user, with the folder that was looked in.

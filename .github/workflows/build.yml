@@ -62,7 +62,11 @@ jobs:
         run: |
           mkdir -p dist/vendor/rscode
           cp target/release/openide.exe LICENSE THIRD_PARTY_NOTICES.md dist
-          cp vendor/rscode/LICENSE.txt vendor/rscode/NOTICE.txt dist/vendor/rscode
+          mkdir -p dist/vendor/rscode/upstream dist/vendor/rscode/native/crates/files/src dist/crates/openide/assets/material-icons
+          cp vendor/rscode/LICENSE.txt vendor/rscode/NOTICE.txt vendor/rscode/README.md dist/vendor/rscode
+          cp vendor/rscode/upstream/LICENSE.txt dist/vendor/rscode/upstream
+          cp vendor/rscode/native/crates/files/src/cp950.LICENSE dist/vendor/rscode/native/crates/files/src
+          cp crates/openide/assets/material-icons/LICENSE dist/crates/openide/assets/material-icons
 
       - name: Upload Windows app
         uses: actions/upload-artifact@v4

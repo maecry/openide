@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use super::host::{Ends, FromHost, Host, Launch, ToHost};
 use super::runtime::VSCODE;
 use super::services::{By, Missing, by};
+use super::settings_native::UserSettings;
 use super::store_native::hold_logs;
 use crate::app::Wake;
 use crate::lsp::transport::filter_stderr;
@@ -252,13 +253,17 @@ fn begin(
     // Else nobody knows which extension wrote a line of the log.
     init.fields["consoleForward"]["includeStack"] = json!(true);
 
+    // Else Bun fetches a missing package from the network and runs it.
+    let mut extra_args = vec!["--no-install".to_owned()];
+    if let Some(file) = launch.runtime.preload() {
+        extra_args.push(format!("--preload={}", file.display()));
+    }
     let options = HostOptions {
         program: Some(program),
         runtime: Runtime::Bun,
         entry: &launch.runtime.entry(),
         extra_env: Vec::new(),
-        // Else Bun fetches a missing package from the network and runs it.
-        extra_args: vec!["--no-install".into()],
+        extra_args,
         inbox,
     };
     let mut session = Session::new(ExtensionHost::start(options, &init)?);
@@ -268,18 +273,29 @@ fn begin(
     let mut missing = Missing::default();
     let send = move |call| forward(call, &to_app, &reply, &mut missing);
     session.forward(path, send, replies);
+    let (settings, lines) = UserSettings::new(&launch.data, &extensions, &launch.editor);
+    lines
+        .into_iter()
+        .for_each(|line| ui.say(FromHost::Log(line)));
+    let shared = settings.shared();
     session.main_thread = Some(Box::new(Link {
         sent,
         ui: ui.clone(),
         waiting: Vec::new(),
         ids: extensions.iter().map(|e| e.id.clone()).collect(),
+        settings,
+        kept: launch.kept,
     }));
     // The session sends it only if it serves files. Without it the host takes `C:\A` and `c:\a` for two.
     let disk = json!({ "$mid": 1, "scheme": "file", "path": "/dummy" });
     let args = vec![disk, json!(files::disk::CAPABILITIES)];
     session.notify("ExtHostFileSystemInfo", "$acceptProviderInfos", args);
     let data = workspace.as_ref().map(|w| workspace_data(&init, w));
+    // Only for what the host is told now. With it the session would take each change of a setting itself, and serve the
+    // next one inside of it: a host that sends many would make the stack overflow. `Link::handle` takes them.
+    session.configuration = Some(shared);
     let started = session.begin(&extensions, data);
+    session.configuration = None;
     Ok((session, started))
 }
 
@@ -457,16 +473,60 @@ struct Link {
     waiting: Vec<(u32, u64)>,
     /// Of the extensions that run.
     ids: HashSet<String>,
+    settings: UserSettings,
+    kept: Sender<String>,
+}
+
+impl Link {
+    fn update_setting(
+        &mut self,
+        session: &mut Session,
+        method: &str,
+        args: &[Arg],
+    ) -> Result<Reply, String> {
+        let small = |arg: &Arg| match arg {
+            Arg::Json(value) => fits(slice::from_ref(value)),
+            Arg::Undefined => true,
+            _ => false,
+        };
+        if !args.iter().all(small) {
+            return Err("The value of the setting is too large, or not one that JSON has".into());
+        }
+        // The extension may look at the setting as soon as it has the answer.
+        let done = self.settings.update(method, args);
+        for said in self.settings.kept.drain(..) {
+            self.kept.send(said).ok();
+            (self.ui.wake)();
+        }
+        if let Some(change) = done? {
+            tell_settings(session, change);
+        }
+        Ok(Reply::Empty)
+    }
+}
+
+fn tell_settings(session: &mut Session, change: Vec<Value>) {
+    session.notify(
+        "ExtHostConfiguration",
+        "$acceptConfigurationChanged",
+        change,
+    );
 }
 
 impl MainThread for Link {
     fn handle(
         &mut self,
-        _: &mut Session,
+        session: &mut Session,
         service: &'static str,
         method: &str,
         args: &[Arg],
     ) -> Option<Result<Reply, Value>> {
+        if service == "MainThreadConfiguration"
+            && let "$updateConfigurationOption" | "$removeConfigurationOption" = method
+        {
+            let done = self.update_setting(session, method, args);
+            return Some(done.map_err(|why| error(&why)));
+        }
         // Nothing of ours is forwarded, so an address is the same outside.
         if (service, method) == ("MainThreadWindow", "$asExternalUri") {
             let uri = args.first().and_then(|arg| match arg {
@@ -490,6 +550,7 @@ impl MainThread for Link {
 
     /// In the order in which the app sent them.
     fn flush(&mut self, session: &mut Session) {
+        let mut read = None;
         for m in self.sent.try_iter() {
             // It reads nothing any more, and all that waits can take seconds to write.
             if session.host.terminated() {
@@ -509,9 +570,18 @@ impl MainThread for Link {
                     self.waiting
                         .push((session.send_request(service, method, args), id));
                 }
-                // There are none yet but the defaults.
-                ToHost::ReadSettings(_) => {}
+                // Once for all of them: a number that is typed gives many.
+                ToHost::ReadSettings(editor) => read = Some(editor),
             }
+        }
+        if let Some(editor) = read {
+            let (change, wrong) = self.settings.read(&editor);
+            wrong
+                .into_iter()
+                .for_each(|line| self.ui.say(FromHost::Log(line)));
+            change
+                .into_iter()
+                .for_each(|change| tell_settings(session, change));
         }
         let ui = &self.ui;
         self.waiting.retain(|(req, id)| {
@@ -690,6 +760,7 @@ mod tests {
             extensions: testing::install_hello(&dir.path().join("extensions")),
             editor: EditorConfig::default(),
             scrub_env: Vec::new(),
+            kept: channel().0,
         }
     }
 
@@ -841,7 +912,10 @@ mod tests {
             key_env: Some(name.into()),
             models: vec!["m".into()],
         }));
+        cfg.change_editor(|e| e.font_size = 21.5);
         let dir = tempfile::tempdir().unwrap();
+        // Where it is for the app.
+        cfg.save(&dir.path().join("config.json")).unwrap();
         let t = Try::again(dir, json!({}), |l| {
             l.editor = cfg.editor;
             l.scrub_env = cfg
@@ -852,7 +926,10 @@ mod tests {
         });
         t.ready();
         t.request("$startExtensionHost");
-        t.request("$initializeConfiguration");
+        // Of our settings only those of the editor.
+        let told = t.request("$initializeConfiguration")[0].take();
+        assert_eq!(told["defaults"]["contents"]["editor"]["fontSize"], 21.5);
+        assert!(!told.to_string().contains("example.com"));
         // Its variables with their values, and each message it got.
         let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
         assert!(log.contains("VSCODE_PID") && !log.contains(KEY));
@@ -1269,13 +1346,234 @@ mod tests {
         t.logged("reply", |r| *r == json!([2, null]));
     }
 
+    const UPDATE: &str = "$updateConfigurationOption";
+    const CHANGED: &str = "$acceptConfigurationChanged";
+
+    fn update(target: u32, key: &str, value: Value) -> Value {
+        json!(["MainThreadConfiguration", UPDATE, target, key, value])
+    }
+
+    fn settings_file(t: &Try) -> PathBuf {
+        t.dir.path().join("extensions-data/User/settings.json")
+    }
+
+    /// With this as the file, and `fake.port` as a setting of the extension that is there.
+    fn with_settings(text: Option<&str>, script: Value) -> Try {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("extensions-data/User");
+        fs::create_dir_all(&user).unwrap();
+        if let Some(text) = text {
+            fs::write(user.join("settings.json"), text).unwrap();
+        }
+        // The open folder sets one too, which does not count.
+        let folder = dir.path().join("open");
+        fs::create_dir_all(folder.join(".vscode")).unwrap();
+        let theirs = "{\"fake.port\": 666}";
+        fs::write(folder.join(".vscode/settings.json"), theirs).unwrap();
+        Try::again(dir, script, |l| {
+            l.folder = Some(folder);
+            l.editor.tab_size = 3;
+            let manifest = Arc::make_mut(&mut l.extensions[0].manifest);
+            manifest["contributes"]["configuration"] =
+                json!({ "properties": { "fake.port": { "type": "number", "default": 5500 } } });
+        })
+    }
+
     #[test]
-    fn a_death_right_after_a_call_is_seen() {
-        let t = Try::new(json!({ "exit_on_ack": true, "calls": [
-            ["MainThreadConfiguration", "$updateConfigurationOption", 1, "editor.tabSize", 2],
-        ] }));
+    fn a_death_during_an_update_is_seen() {
+        let calls = json!([update(2, "fake.port", json!(1))]);
+        let t = with_settings(None, json!({ "exit_on": CHANGED, "calls": calls }));
         t.ready();
         assert_eq!(t.closed(), "it ended by itself");
+        // The update had arrived, and its answer was still to come.
+        assert_eq!(t.request(CHANGED)[1]["keys"], json!(["fake.port"]));
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert!(!log.contains("{\"reply\":"));
+        let text = fs::read_to_string(settings_file(&t)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "fake.port": 1 })
+        );
+    }
+
+    #[test]
+    fn an_extension_reads_its_defaults() {
+        let t = with_settings(Some("{\"editor.wordWrap\": \"on\"}"), json!({}));
+        let told = t.request("$initializeConfiguration")[0].take();
+        let defaults = &told["defaults"]["contents"];
+        assert_eq!(defaults["fake"]["port"], 5500);
+        assert_eq!(defaults["editor"]["tabSize"], 3);
+        assert_eq!(
+            told["userLocal"]["contents"],
+            json!({ "editor": { "wordWrap": "on" } })
+        );
+        // Nothing of the folder.
+        assert_eq!(told["workspace"]["contents"], json!({}));
+        assert!(!told.to_string().contains("666"));
+    }
+
+    #[test]
+    fn an_update_is_kept_and_told_first() {
+        let calls = json!([
+            update(2, "fake.port", json!(5501)),
+            update(2, "fake.port", json!("x".repeat(MAX_ARGS))),
+            update(2, "fake.port", json!(5502)),
+        ]);
+        let t = with_settings(None, json!({ "calls": calls }));
+        t.logged("reply", |r| *r == json!([1, null]));
+        t.logged("reply", |r| *r == json!([3, null]));
+        let error = t.logged("error", |r| r[0] == 2);
+        assert!(error[1]["message"].as_str().unwrap().contains("too large"));
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert!(log.find(CHANGED).unwrap() < log.find("{\"reply\":[1").unwrap());
+        assert_eq!(log.matches(CHANGED).count(), 2);
+        let changed = t.request(CHANGED);
+        assert_eq!(
+            changed[0]["userLocal"]["contents"],
+            json!({ "fake": { "port": 5501 } })
+        );
+        assert_eq!(changed[1]["keys"], json!(["fake.port"]));
+        let text = fs::read_to_string(settings_file(&t)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "fake.port": 5502 })
+        );
+    }
+
+    #[test]
+    fn a_workspace_update_is_refused() {
+        let folder = json!(["MainThreadConfiguration", UPDATE, null, "fake.port", 1]);
+        let calls = json!([
+            update(5, "fake.port", json!(1)),
+            update(6, "fake.port", json!(1)),
+            folder
+        ]);
+        let t = with_settings(None, json!({ "calls": calls }));
+        for n in 1..=3 {
+            let error = t.logged("error", |r| r[0] == n);
+            assert_eq!(
+                error[1]["message"],
+                "OpenIDE does not keep settings for a workspace yet."
+            );
+        }
+        assert!(!settings_file(&t).exists());
+        let theirs = t.dir.path().join("open/.vscode");
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1);
+        let text = fs::read_to_string(theirs.join("settings.json")).unwrap();
+        assert_eq!(text, "{\"fake.port\": 666}");
+    }
+
+    #[test]
+    fn a_broken_settings_file_counts_as_empty() {
+        let broken = "{\"fake.port\": 1,\n\"x\": ";
+        let calls = json!([update(2, "fake.port", json!(2))]);
+        let t = with_settings(Some(broken), json!({ "calls": calls }));
+        let line = t.until("a line", |m| match m {
+            FromHost::Log(line) => Some(line),
+            _ => None,
+        });
+        assert!(
+            line.contains("settings.json counts as empty: line 2"),
+            "{line}"
+        );
+        let told = t.request("$initializeConfiguration")[0].take();
+        assert_eq!(told["userLocal"]["contents"], json!({}));
+        t.logged("error", |r| r[0] == 1);
+        assert_eq!(fs::read_to_string(settings_file(&t)).unwrap(), broken);
+    }
+
+    #[test]
+    fn a_change_of_settings_is_told() {
+        let t = with_settings(None, json!({}));
+        t.ready();
+        fs::write(settings_file(&t), "{\"fake.port\": 7}").unwrap();
+        let editor = EditorConfig {
+            tab_size: 3,
+            word_wrap: true,
+            ..EditorConfig::default()
+        };
+        t.host().send(ToHost::ReadSettings(editor));
+        let changed = t.request(CHANGED);
+        assert_eq!(changed[1]["keys"], json!(["editor.wordWrap", "fake.port"]));
+        assert_eq!(changed[0]["userLocal"]["contents"]["fake"]["port"], 7);
+        assert_eq!(
+            changed[0]["defaults"]["contents"]["editor"]["wordWrap"],
+            "on"
+        );
+        // Nothing changed: nothing is told.
+        t.host().send(ToHost::ReadSettings(editor));
+        t.host().send(ping(1));
+        assert!(reply(&t, 1).is_ok());
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert_eq!(log.matches(CHANGED).count(), 1);
+    }
+
+    /// VS Code's own code reads what we tell it, and writes through us.
+    #[test]
+    fn a_real_extension_has_settings() {
+        const CODE: &str = r#"const { commands, workspace } = require("vscode");
+            const all = () => ["fake.port", "editor.tabSize"].map((key) => workspace.getConfiguration().get(key));
+            const run = async () => {
+              const seen = [all()], heard = [];
+              workspace.onDidChangeConfiguration((e) => heard.push(e.affectsConfiguration("fake.port")));
+              const own = workspace.getConfiguration("fake");
+              await own.update("port", 5501, true);
+              seen.push(all());
+              const failed = await own.update("port", 1).then(() => "", (e) => e.message);
+              const unknown = await own.update("none", 1, true).then(() => "", (e) => e.message);
+              await own.update("port", undefined, true);
+              seen.push(all());
+              return [seen, heard, failed, unknown];
+            };
+            exports.activate = () => commands.registerCommand("hello.ping", run);"#;
+        let Some(runtime) = testing::exthost() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(&dir, runtime);
+        launch.folder = Some(dir.path().join("extensions"));
+        launch.editor.tab_size = 3;
+        fs::write(launch.extensions[0].folder.join("extension.js"), CODE).unwrap();
+        let manifest = Arc::make_mut(&mut launch.extensions[0].manifest);
+        manifest["contributes"]["configuration"] =
+            json!({ "properties": { "fake.port": { "type": "number", "default": 5500 } } });
+        let host = Some(start(launch, Arc::new(|| ())));
+        let came = RefCell::default();
+        let t = Try { dir, host, came };
+        t.ready();
+        t.host().send(ToHost::Call {
+            id: 1,
+            service: "ExtHostExtensionService",
+            method: "$activateByEvent",
+            args: vec![json!("onCommand:hello.ping"), json!(0)],
+        });
+        let result = t.until("the end of the command", |m| {
+            match m {
+                FromHost::Closed(why) => panic!("{why}"),
+                FromHost::Reply { id: 1, .. } => {
+                    t.host().send(ping(2));
+                }
+                FromHost::Reply { result, .. } => return Some(result.unwrap()),
+                FromHost::Call { req, .. } => {
+                    t.host().send(answer(req, Ok(Value::Null)));
+                }
+                _ => {}
+            }
+            None
+        });
+        assert_eq!(result[0], json!([[5500, 3], [5501, 3], [5500, 3]]));
+        assert_eq!(result[1], json!([true, true]));
+        let failed = result[2].as_str().unwrap();
+        assert!(
+            failed.contains("does not keep settings for a workspace"),
+            "{failed}"
+        );
+        let unknown = result[3].as_str().unwrap();
+        assert!(
+            unknown.contains("not a registered configuration"),
+            "{unknown}"
+        );
+        assert_eq!(fs::read_to_string(settings_file(&t)).unwrap(), "{\n}");
     }
 
     #[test]

@@ -209,11 +209,11 @@ pub fn new_temp<T>(
 /// What `write_whole` asks of the system. Tests stand in for it.
 pub struct System {
     /// Gives the empty file `temp` the rights of `path`, and later the new file those of the backup.
-    copy_rights: fn(path: &Path, temp: &Path) -> io::Result<()>,
+    pub copy_rights: fn(path: &Path, temp: &Path) -> io::Result<()>,
     /// Has `temp` take the place of `path`, which becomes `backup`.
-    replace: fn(path: &Path, temp: &Path, backup: &Path) -> io::Result<()>,
-    fill: fn(&mut File, &[u8]) -> io::Result<()>,
-    remove: fn(&Path) -> io::Result<()>,
+    pub replace: fn(path: &Path, temp: &Path, backup: &Path) -> io::Result<()>,
+    pub fill: fn(&mut File, &[u8]) -> io::Result<()>,
+    pub remove: fn(&Path) -> io::Result<()>,
 }
 
 pub const SYSTEM: System = System {

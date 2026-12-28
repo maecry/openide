@@ -711,6 +711,11 @@ impl Commands {
             Ide::restart_extensions,
         );
         add(
+            "openide.extensions.openSettings",
+            "Open Extension Settings File",
+            Ide::open_extension_settings,
+        );
+        add(
             "workbench.extensions.action.installVSIX",
             "Install Extension from VSIX",
             Ide::pick_vsix,

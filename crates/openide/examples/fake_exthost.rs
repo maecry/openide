@@ -12,8 +12,9 @@
 //! - `values`: n, a call with the arguments `[0]`, n times.
 //! - `flood`: `[n, m]`, n calls with m bytes each.
 //! - `stderr`: a text to write there at the start.
-//! - `start_child`, `never_connect`, `ignore_terminate`, `deaf` (reads nothing after the start), `exit_after_ready`
-//!   and `exit_on_ack` (a crash, at the first sign that a call arrived): true or not there.
+//! - `exit_on`: a method. The fake ends when that is called, without an answer.
+//! - `start_child`, `never_connect`, `ignore_terminate`, `deaf` (reads nothing after the start) and
+//!   `exit_after_ready`: true or not there.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -137,6 +138,9 @@ impl Host {
                     "request",
                     json!([proxy_name(rpc_id), method, args]),
                 );
+                if self.script["exit_on"] == json!(method) {
+                    exit(3);
+                }
                 let silent = self.script["silent"].as_array();
                 if !silent.is_some_and(|all| all.contains(&json!(method))) {
                     let answer = match self.script["answers"].get(&method) {
@@ -175,7 +179,6 @@ impl Host {
                 note(&self.log, "reply", json!([req, value]));
             }
             Message::ReplyErr { req, error } => note(&self.log, "error", json!([req, error])),
-            Message::Acknowledged { .. } if self.script["exit_on_ack"] == true => exit(3),
             _ => {}
         }
     }

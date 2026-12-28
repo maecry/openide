@@ -12,6 +12,9 @@ mod off;
 mod output;
 mod runtime;
 mod services;
+#[cfg(feature = "extensions")]
+mod settings_native;
+mod status_bar;
 #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
 mod store;
 #[cfg(feature = "extensions")]
@@ -21,10 +24,11 @@ pub mod view;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use openide_agent::config::Config;
+use openide_agent::config::{Config, EditorConfig};
 use rune::Tx;
 use serde_json::Value;
 
@@ -36,6 +40,7 @@ use host::{FromHost, Host, Launch, ToHost};
 use messages::Messages;
 use output::Channels;
 pub use runtime::RuntimeDir;
+use status_bar::StatusItems;
 pub use store::Installed;
 use store::{Job, Package, Store};
 
@@ -65,6 +70,8 @@ const RESTART_TIME: Duration = Duration::from_secs(180);
 const LOOK: Duration = Duration::from_millis(100);
 /// What is taken from the host in one poll.
 const MOST: usize = 200;
+/// Of the lines in `Ide::kept`, from the host.
+const MOST_KEPT: usize = 20;
 /// The question takes no answer before it was on screen for so long, nor so soon after a key: the user was typing.
 const CALM: Duration = Duration::from_millis(500);
 const ALLOW: &str = "openide.extensions.allow";
@@ -118,18 +125,23 @@ pub struct Ext {
     restarts: Vec<Instant>,
     /// With `State::Waiting`. `None` while the store lists what is installed.
     next_start: Option<Instant>,
+    /// What the host knows of our own settings.
+    editor: EditorConfig,
     /// How many hosts there were.
     number: u64,
     /// When the host was started.
     since: Instant,
     /// Threads that end a host. Each new one waits for them: both would use the same stored state.
     pub ending: Vec<JoinHandle<()>>,
+    /// See `Launch::kept`. One for all hosts.
+    kept: (Sender<String>, Receiver<String>),
     /// The number of the last call.
     last_id: u64,
     waiting: HashMap<u64, Then>,
     channels: Channels,
     commands: ExtCommands,
     messages: Messages,
+    items: StatusItems,
     /// The last press of the user on something of this host, if nothing was pressed or typed since and no command
     /// of ours ran for it. Set it with `note_press`.
     pub pressed: Option<Instant>,
@@ -298,14 +310,17 @@ impl Ext {
             restarting: false,
             restarts: Vec::new(),
             next_start: None,
+            editor: EditorConfig::default(),
             number: 0,
             since: Instant::now(),
             ending: Vec::new(),
+            kept: channel(),
             last_id: 0,
             waiting: HashMap::new(),
             channels: Channels::default(),
             commands: ExtCommands::default(),
             messages: Messages::default(),
+            items: StatusItems::default(),
             pressed: None,
             told: false,
             start,
@@ -429,7 +444,9 @@ impl Ide {
             extensions: self.extensions_with_code().cloned().collect(),
             editor: self.cfg.editor,
             scrub_env: self.key_envs(),
+            kept: self.ext.kept.0.clone(),
         };
+        self.ext.editor = launch.editor;
         self.ext.host = Some((self.ext.start)(launch, self.wake_handle()));
         self.ext.number += 1;
         self.ext.runs = runs;
@@ -441,6 +458,21 @@ impl Ide {
         let data = self.cfg_path.with_file_name(DATA);
         // The host gets another working directory than ours.
         std::path::absolute(&data).unwrap_or(data)
+    }
+
+    /// What the user, and extensions themselves, set for extensions.
+    pub fn extension_settings_path(&self) -> PathBuf {
+        self.extension_data().join("User").join("settings.json")
+    }
+
+    pub fn open_extension_settings(&mut self) {
+        self.open_own_file(&self.extension_settings_path(), "{}\n");
+    }
+
+    /// Has the host read that file again, and tells it our own settings.
+    pub fn tell_extension_settings(&mut self) {
+        self.ext.editor = self.cfg.editor;
+        self.send_host(ToHost::ReadSettings(self.cfg.editor));
     }
 
     /// The files of output channels are below it.
@@ -682,6 +714,7 @@ impl Ide {
         self.ext.waiting.clear();
         self.ext.commands = ExtCommands::default();
         self.ext.pressed = None;
+        self.ext.items.clear();
         self.forget_messages();
         self.forget_channels();
     }
@@ -738,13 +771,33 @@ impl Ide {
         }
     }
 
+    /// What hosts, also ones that were stopped, said of their settings file. The user has to take these lines away.
+    fn pump_kept(&mut self) -> bool {
+        let said: Vec<_> = self.ext.kept.1.try_iter().collect();
+        for said in &said {
+            if self.kept.contains(said) {
+                continue;
+            }
+            if self.kept.len() < MOST_KEPT {
+                self.kept.push(said.clone());
+            } else {
+                self.output.log(crate::output::EXTENSIONS).push(said, true);
+            }
+        }
+        !said.is_empty()
+    }
+
     /// Takes in what the store and the host sent.
     pub fn pump_ext(&mut self) -> bool {
         self.ext.ending.retain(|t| !t.is_finished());
-        let mut hit = self.pump_channels();
+        let mut hit = self.pump_channels() | self.pump_kept();
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
             self.store_did(done);
+        }
+        // This runs after each handler, so whatever changes them has not to say so.
+        if self.ext.host.is_some() && self.ext.editor != self.cfg.editor {
+            self.tell_extension_settings();
         }
         let Some(host) = &self.ext.host else {
             return hit;
@@ -769,8 +822,12 @@ impl Ide {
                     args,
                 } => {
                     self.take_call(req, service, &method, &args);
-                    let only_log = matches!(service, "MainThreadConsole" | "MainThreadErrors");
-                    hit |= !only_log || self.shows_output();
+                    hit |= match service {
+                        // `tick_ext` says when.
+                        "MainThreadStatusBar" => false,
+                        "MainThreadConsole" | "MainThreadErrors" => self.shows_output(),
+                        _ => true,
+                    };
                 }
                 FromHost::Saw {
                     service,
@@ -822,7 +879,8 @@ impl Ide {
                 self.log_error(arg);
                 Ok(Value::Null)
             }
-            // A new service goes above, and out of `services::NEXT`.
+            "MainThreadStatusBar" => self.take_status_call(method, args),
+            // A new service goes above.
             _ => {
                 self.log_missing(service, method);
                 Ok(Value::Null)
@@ -897,9 +955,11 @@ impl Ide {
         let late = (self.ext.state == State::Starting).then_some(late);
         let (changed, message) = self.tick_messages(now);
         hit |= changed;
+        let (changed, items) = self.ext.items.tick(now);
+        hit |= changed;
         let read = self.tick_channels(now);
         let next = self.ext.next_start.or(late);
-        let next = [next, self.start_change(now), message, read];
+        let next = [next, self.start_change(now), message, items, read];
         (hit, next.into_iter().flatten().min())
     }
 
@@ -931,6 +991,7 @@ impl Ide {
         self.ext.installed = extensions;
         let (host, fake) = Host::fake();
         self.ext.host = Some(host);
+        self.ext.editor = self.cfg.editor;
         self.ext.number += 1;
         self.ext.runs = self.may_run();
         assert!(self.ext.runs.is_some(), "nothing in them to run");
@@ -1137,6 +1198,51 @@ mod tests {
             assert_eq!(f.ide.extension_status(), None);
             assert_eq!(f.ide.tick_ext(Instant::now()), (false, None));
         }
+    }
+
+    #[test]
+    fn saving_the_file_tells_the_host() {
+        let mut f = running();
+        // How often the host was told to read it, and the last tab size it got.
+        let told = |f: &mut Fixture| {
+            f.ide.pump_ext();
+            STARTED.with_borrow(|all| {
+                let sent: Vec<_> = all.last().unwrap().1.sent.try_iter().collect();
+                let read = sent.iter().filter_map(|m| match m {
+                    ToHost::ReadSettings(editor) => Some(editor.tab_size),
+                    _ => None,
+                });
+                let read: Vec<_> = read.collect();
+                (read.len(), read.last().copied())
+            })
+        };
+        assert_eq!(told(&mut f), (0, None));
+        let file = f.dir.path().join("cfg/extensions-data/User/settings.json");
+        f.run("openide.extensions.openSettings");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{}\n");
+        assert!(f.ide.effects.contains(&Effect::Focus("editor/code")));
+        assert_eq!(told(&mut f), (0, None));
+        let i = f.ide.active.unwrap();
+        f.ide.docs[i].text.replace_text("{\"a\": 1}");
+        f.run("workbench.action.files.save");
+        assert_eq!(told(&mut f), (1, Some(4)));
+        // It is opened as it is.
+        f.run("openide.extensions.openSettings");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"a\": 1}");
+        // Our own settings, from the page, and as the user saved the file.
+        f.ide.set_editor(|e| e.tab_size = 2);
+        assert_eq!(told(&mut f), (1, Some(2)));
+        let mut cfg = saved(&f);
+        cfg.change_editor(|e| e.tab_size = 8);
+        cfg.save(&f.ide.cfg_path).unwrap();
+        f.ide.saved(&f.ide.cfg_path.clone());
+        assert_eq!(told(&mut f), (1, Some(8)));
+        assert_eq!(told(&mut f), (0, None));
+        assert_eq!(count_starts(), 1);
+        // Without a host it is only saved.
+        f.ide.end_extensions();
+        f.ide.saved(&file);
+        assert!(f.ide.notice.is_none());
     }
 
     #[test]
@@ -1831,6 +1937,30 @@ mod tests {
         assert_eq!((&f.ide.ext.state, count_starts()), (&State::Starting, 2));
         assert!(f.ide.ext.restarts.is_empty() && f.ide.ext.waiting.is_empty());
         STARTED.with_borrow(|all| assert!(all[0].1.say.send(FromHost::Ready).is_err()));
+    }
+
+    #[test]
+    fn the_user_hears_what_became_of_the_settings_file() {
+        let mut f = Fixture::new(&[]);
+        let _fake = f.ide.attach_fake_host(one());
+        let say = f.ide.ext.kept.0.clone();
+        // It was on its way as the host was stopped.
+        f.ide.stop_host();
+        for said in ["OpenIDE left a copy", "OpenIDE left a copy", "damaged now"] {
+            say.send(said.into()).unwrap();
+        }
+        let mut rt = live_window(f.ide);
+        rt.update(|_, _| ());
+        rt.frame(0.3);
+        assert_eq!(rt.state.kept, ["OpenIDE left a copy", "damaged now"]);
+        assert!(rt.find("notice/kept").is_some());
+        for i in 0..100 {
+            say.send(format!("copy {i}")).unwrap();
+        }
+        rt.state.pump_ext();
+        assert_eq!(rt.state.kept.len(), MOST_KEPT);
+        let log = rt.state.output.log(crate::output::EXTENSIONS).text();
+        assert!(log.contains("copy 99") && !log.contains("damaged"));
     }
 
     #[test]

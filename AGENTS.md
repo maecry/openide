@@ -462,13 +462,13 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   Never use `UserExtensions::scan`: it takes every folder for installed if `extensions.json` is missing, and follows an entry anywhere. Before the crate changes that list call `before_change`, and hold the lock it gives.
   Nor its `clean_up`, which can delete what is listed; ours is `clear`. Never walk an extension's folder by a function that calls itself: an overflow of the stack ends the app.
 - `Installed::manifest` is what the host gets; what is shown comes from the other fields, which are cut and went through `visible`.
-- `ext/host.rs` is the host as the app sees it (`Host`, `FromHost`, `ToHost`: plain values), `ext/native.rs` its thread, `ext/off.rs` both without the feature `extensions`. Only `native.rs` and
+- `ext/host.rs` is the host as the app sees it (`Host`, `FromHost`, `ToHost`: plain values), `ext/native.rs` its thread, `ext/off.rs` both without the feature `extensions`. Only `native.rs`, `settings_native.rs` and
   `store_native.rs` name a type of the vendored crates. `Host::fake()` gives a test the other ends, without a process.
 - `Host::stop`, `send` and `take` never wait. Dropping a `Host` ends the host too. The thread of `stop` ends once the process is gone: up to about 9 s if it has to be killed. What the app does not take holds up the
   session (256), then the crate's reader (256 messages or 64 MB), then the host.
 - `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever.
 - Who answers a call says the table `services::SERVICES`: `Session`; `Seen`, the session too, and `Ide::take_seen` gets a copy; `App`, which is `Ide::take_call`; `Nothing`. The last, and what is not in the table, `forward` in `native.rs`
-  answers with `undefined` itself, and the app never hears of it, but for a line in the log at the 1st, 10th, 100th time. To add a service: a row, an arm in `take_call` (answer at once or keep `req`), its name out of `services::NEXT`, then
+  answers with `undefined` itself, and the app never hears of it, but for a line in the log at the 1st, 10th, 100th time. To add a service: a row, an arm in `take_call` (answer at once or keep `req`), then
   `OPENIDE_WRITE_LIST=1 cargo test -p openide the_list_is_current`, which writes `docs/extension-services.md`. What it keeps of a host goes in `Ide::forget_host`.
 - `ext/output.rs`: write to the channel `Extension Host` with `Ide::log_host` (a pump takes at most 1,000 lines or 256 kB, `lsp::Room`). The host does not say which extension wrote to the console: `who_wrote` finds its folder in the
   stack that `includeStack` adds, and any extension can lie about that; without one the line begins with `[extension]`, so that none passes for ours. `native::console` parses and cuts such a line on the session's thread:
@@ -481,7 +481,20 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - What an extension says is shown with the extension's name, also in a notice, and through `messages::one_line` or `visible`: its title and its error are its own words.
 - `ext/messages.rs`: messages at the lower right, beside the agent panel and above the bottom one, so that they cover no question. Their buttons count 500 ms after they came or moved (`note_seen`, `note_moved`): in a script
   wait that long. Whatever takes a message out of the column pushes `Effect::LeaveMessages`, or Rune gives the keyboard that was on it to the agent's Stop or Send. Their 12 s stand still under an overlay and while the keyboard is on one. `modal: true` is `Overlay::ExtensionMessage`, opened by `tick_messages` 100 ms after the last overlay closed (before that `Ide::back` is not right yet), and goes by `Ext::care` as the folder's question does.
+- `ext/status_bar.rs`: items get only what our own leave (`status/items` grows from nothing), so give them no width of their own. A change of an item does not draw the window: `StatusItems::tick` does, every 100 ms at most, so `pump_ext` says
+  `false` for it. A press counts if the item was under the pointer for all of the last 500 ms, for which `Shown::places` keeps where it was: an item beside a clock moves all the time and can still be pressed. In a script an item is `status/ext-<n>`, from 1.
+- `Launch::kept` takes what the user must hear of the settings file, also from a host that was stopped: nobody reads its `FromHost` any more.
+- Bun is not Node: its HTTP server had no `_connectionKey`, and Live Server took each start for a port that is taken. `tools/exthost/bun-gaps.js` runs before the host (`--preload`) and adds what is missing; more of that kind goes in there, with a
+  test for `bun test`. `tools/exthost.py` copies it, and a folder made before has none: copy it by hand or run the script again. Look at such things with `target/exthost/bun.exe --no-install x.js` beside `node x.js`.
+- On Windows Bun ends what an extension started when it ends, as Node does, except what was started with `detached: true`. That is what outlives a normal stop.
 - `$reveal` never takes the keyboard, does nothing over a question or a menu, and leaves a view of the panel that has the keyboard.
+- `ext/settings_native.rs` has the settings of extensions: their defaults and VS Code's, over them `editor_defaults` (eight values of `EditorConfig`, and nothing else of `config.json`), over all `extensions-data/User/settings.json`.
+  That file is read and written there, never by the crate, which has no limit. So `Settings` is loaded without any file. Every text goes through `check`, also the one to be written, and `edit` looks first whether
+  a language's block is an object: the crate's `set_property` panics if not. It is written with `bulk::write_doc`, once more if another window was faster.
+- The crate compares names of settings each with each (`compare`, `set_registry`, `push_distinct`): with many extensions that took minutes. Use `changed`, make a registry only at the start, and count names in `Room`, which also bounds
+  dots: each is an object in another. What an extension has beyond that is left out, and the log says how much.
+- `Session::configuration` is set only while `Session::begin` runs. With it the session would take each `update()` itself, wait for an answer to `("workbench", "updateConfiguration")`, and serve the next one inside of that. `Link::handle` answers them.
+- `pump_ext` compares `Ext::editor` with `cfg.editor`: whatever changes the editor's settings has not to tell the host. An own file of the app, as this one, goes into `Ide::is_settings_file`, `Ide::saved` and the list in `lsp/edits.rs`.
 - What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
   A program that was let go and still holds the host's pipe or stderr keeps the thread that reads from it alive until it ends.
 - A message, and what goes into one, is also bounded by what it takes in memory: `rpc::MAX_MARKS`, `session::MAX_RESTORED`, and `fits` in `native.rs`. A `serde_json::Value` is 72 bytes, so 1 MB of `[0],[0]` was 90 MB.

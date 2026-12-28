@@ -145,7 +145,12 @@ impl Ide {
     /// Whether document `i` is one of the app's own files, which count as soon as they are saved.
     fn is_settings_file(&self, i: usize) -> bool {
         let path = &self.docs[i].path;
-        [&self.cfg_path, &self.keys_path()].map(|own| is_really(own, path)) != [false; 2]
+        let own = [
+            self.cfg_path.clone(),
+            self.keys_path(),
+            self.extension_settings_path(),
+        ];
+        own.iter().any(|own| is_really(own, path))
     }
 
     /// `path` was saved by the user: if it is one of the app's own files, it counts from now on.
@@ -154,6 +159,8 @@ impl Ide {
             self.load_keys();
         } else if is_really(&self.cfg_path, path) {
             self.load_cfg();
+        } else if is_really(&self.extension_settings_path(), path) {
+            self.tell_extension_settings();
         }
     }
 
@@ -604,7 +611,13 @@ mod tests {
         let mut f = Fixture::new(&[]);
         f.ide.cfg.editor.auto_save = AutoSave::AfterDelay;
         let cfg = f.dir.path().join("cfg");
-        for name in ["config.json", "keybindings.json"] {
+        const OWN: [&str; 3] = [
+            "config.json",
+            "keybindings.json",
+            "extensions-data/User/settings.json",
+        ];
+        fs::create_dir_all(cfg.join("extensions-data/User")).unwrap();
+        for name in OWN {
             fs::write(cfg.join(name), "{}").unwrap();
             f.ide.open_file(&cfg.join(name));
             f.edit();
@@ -616,7 +629,7 @@ mod tests {
         f.ide.left_editor();
         on_focus(&mut f.ide, false, &mut Tx::default());
         assert!(f.ide.docs.iter().all(Doc::dirty));
-        for name in ["config.json", "keybindings.json"] {
+        for name in OWN {
             assert_eq!(fs::read_to_string(cfg.join(name)).unwrap(), "{}");
         }
     }
