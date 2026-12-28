@@ -140,7 +140,7 @@ All of them, and how to set your own: [the manual](docs/manual.md#keyboard-short
 - in language servers: code actions, peek, the symbols of a file, snippets
 - an installer, and tested builds for macOS and Linux
 
-**VS Code extensions: in progress.** You can install one from a `.vsix` file and run it, but most of what extensions can do is still missing: see [Extensions](docs/manual.md#extensions) in the manual.
+**VS Code extensions: in progress.** You can install one from a `.vsix` file and use its commands, messages, output and items in the status bar; themes, languages, trees and web pages are still missing. See [Extensions](docs/manual.md#extensions) in the manual.
 
 The limits of what does work are listed in [the manual](docs/manual.md#known-limits).
 

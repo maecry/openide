@@ -468,7 +468,7 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   session (256), then the crate's reader (256 messages or 64 MB), then the host.
 - `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever.
 - Who answers a call says the table `services::SERVICES`: `Session`; `Seen`, the session too, and `Ide::take_seen` gets a copy; `App`, which is `Ide::take_call`; `Nothing`. The last, and what is not in the table, `forward` in `native.rs`
-  answers with `undefined` itself, and the app never hears of it, but for a line in the log at the 1st, 10th, 100th time. To add a service: a row, an arm in `take_call` (answer at once or keep `req`), its name out of `services::NEXT`, then
+  answers with `undefined` itself, and the app never hears of it, but for a line in the log at the 1st, 10th, 100th time. To add a service: a row, an arm in `take_call` (answer at once or keep `req`), then
   `OPENIDE_WRITE_LIST=1 cargo test -p openide the_list_is_current`, which writes `docs/extension-services.md`. What it keeps of a host goes in `Ide::forget_host`.
 - `ext/output.rs`: write to the channel `Extension Host` with `Ide::log_host` (a pump takes at most 1,000 lines or 256 kB, `lsp::Room`). The host does not say which extension wrote to the console: `who_wrote` finds its folder in the
   stack that `includeStack` adds, and any extension can lie about that; without one the line begins with `[extension]`, so that none passes for ours. `native::console` parses and cuts such a line on the session's thread:
@@ -480,6 +480,12 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - What an extension says is shown with the extension's name, also in a notice, and through `messages::one_line` or `visible`: its title and its error are its own words.
 - `ext/messages.rs`: messages at the lower right, beside the agent panel and above the bottom one, so that they cover no question. Their buttons count 500 ms after the last change below them (`Messages::note_seen`): in a script
   wait that long. `modal: true` is `Overlay::ExtensionMessage`, opened by `tick_messages` 100 ms after the last overlay closed (before that `Ide::back` is not right yet), and goes by `Ext::care` as the folder's question does.
+- `ext/status_bar.rs`: items get only what our own leave (`status/items` grows from nothing), so give them no width of their own. A change of an item does not draw the window: `StatusItems::tick` does, every 100 ms at most, so `pump_ext` says
+  `false` for it. A press counts if the item was under the pointer for all of the last 500 ms, for which `Shown::places` keeps where it was: an item beside a clock moves all the time and can still be pressed. In a script an item is `status/ext-<n>`, from 1.
+- `Launch::kept` takes what the user must hear of the settings file, also from a host that was stopped: nobody reads its `FromHost` any more.
+- Bun is not Node: its HTTP server had no `_connectionKey`, and Live Server took each start for a port that is taken. `tools/exthost/bun-gaps.js` runs before the host (`--preload`) and adds what is missing; more of that kind goes in there, with a
+  test for `bun test`. `tools/exthost.py` copies it, and a folder made before has none: copy it by hand or run the script again. Look at such things with `target/exthost/bun.exe --no-install x.js` beside `node x.js`.
+- On Windows Bun ends what an extension started when it ends, as Node does, except what was started with `detached: true`. That is what outlives a normal stop.
 - `$reveal` never takes the keyboard, does nothing over a question or a menu, and leaves a view of the panel that has the keyboard.
 - `ext/settings_native.rs` has the settings of extensions: their defaults and VS Code's, over them `editor_defaults` (eight values of `EditorConfig`, and nothing else of `config.json`), over all `extensions-data/User/settings.json`.
   That file is read and written there, never by the crate, which has no limit. So `Settings` is loaded without any file. Every text goes through `check`, also the one to be written, and `edit` looks first whether
