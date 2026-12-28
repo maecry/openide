@@ -3,6 +3,7 @@
 //! list and `.vsctmp` folders of extensionManagementService.ts `ExtensionsScanner`, and the install and uninstall
 //! tasks of a VSIX (`InstallExtensionInProfileTask`, `UninstallExtensionInProfileTask`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -400,7 +401,7 @@ impl UserExtensions {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(std::fs::write(file, serde_json::to_string(entries)?)?)
+        write_whole(file, &serde_json::to_string(entries)?)
     }
 
     /// The default profile's `extensions.json`, which also lists the application scoped extensions of every profile.
@@ -501,7 +502,7 @@ impl UserExtensions {
                 _ => Ok(()),
             };
         }
-        Ok(std::fs::write(file, serde_json::to_string(removed)?)?)
+        write_whole(&file, &serde_json::to_string(removed)?)
     }
 
     /// ExtensionsWatcher `deleteExtensions`: only a folder no profile lists any more is marked.
@@ -731,20 +732,37 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Not by calling itself: a package can hold folders deep enough to overflow the stack.
 fn folder_size(folder: &Path) -> u64 {
-    std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|child| match child.file_type() {
-            Ok(kind) if kind.is_dir() => folder_size(&child.path()),
-            _ => child.metadata().map_or(0, |metadata| metadata.len()),
-        })
-        .sum()
+    let (mut size, mut folders) = (0, vec![folder.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for child in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            match child.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(child.path()),
+                _ => size += child.metadata().map_or(0, |metadata| metadata.len()),
+            }
+        }
+    }
+    size
 }
 
 fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_millis() as u64
+}
+
+/// Puts a new file in the place of `file`, so that a crash leaves the old one or the new one.
+pub fn write_whole(file: &Path, text: &str) -> anyhow::Result<()> {
+    let temp = file.with_file_name(format!(".{}", unique_suffix()));
+    let written = std::fs::File::create_new(&temp).and_then(|mut new| {
+        new.write_all(text.as_bytes())?;
+        new.sync_all()?;
+        drop(new);
+        std::fs::rename(&temp, file)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    Ok(written?)
 }
 
 fn unique_suffix() -> String {

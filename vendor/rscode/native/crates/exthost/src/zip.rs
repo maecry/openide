@@ -42,6 +42,9 @@ const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR: u32 = 0x0706_4b50;
 const ZIP64_END_OF_CENTRAL_DIRECTORY: u32 = 0x0606_4b50;
 const ZIP64_EXTENDED_INFORMATION: u16 = 0x0001;
 
+/// The most entries that `Archive::open` takes.
+pub const MAX_ENTRIES: usize = 50_000;
+
 /// Maximum uncompressed size of an entry buffered by `read`.
 pub(crate) const MAX_READ_SIZE: usize = 64 << 20;
 
@@ -67,6 +70,9 @@ impl Archive {
             }
             count = u64_at(&bytes, record + 32);
             at = u64_at(&bytes, record + 48);
+        }
+        if count > MAX_ENTRIES {
+            bail!("more than 50,000 entries");
         }
         // Each central directory header takes at least 46 bytes: a forged count cannot reserve more.
         let mut entries = Vec::with_capacity(count.min(bytes.len() / 46));

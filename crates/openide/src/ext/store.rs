@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 
 use serde_json::Value;
 
@@ -60,11 +60,21 @@ pub enum Done {
     Changed(Result<Vec<Installed>, String>),
 }
 
+impl Done {
+    pub fn refused(job: &Job, why: &str) -> Done {
+        match job {
+            Job::List => Done::Listed(Vec::new(), vec![why.into()]),
+            Job::Check(_) => Done::Checked(Err(why.into())),
+            Job::Install(_) | Job::Uninstall(_) => Done::Changed(Err(why.into())),
+        }
+    }
+}
+
 /// One thread for all jobs, in order. The first one starts it.
 pub struct Store {
     dir: PathBuf,
     wake: Wake,
-    worker: OnceCell<(Sender<Job>, Receiver<Done>)>,
+    worker: OnceCell<(Sender<Job>, Sender<Done>, Receiver<Done>)>,
 }
 
 impl Store {
@@ -79,20 +89,26 @@ impl Store {
     }
 
     pub fn send(&self, job: Job) {
-        let (jobs, _) = self.worker.get_or_init(|| {
+        let (jobs, done, _) = self.worker.get_or_init(|| {
             let (tx, jobs) = channel();
             let (done, rx) = channel();
             let (dir, wake) = (self.dir.clone(), self.wake.clone());
             let thread = std::thread::Builder::new().name("ext-store".into());
-            let work = move || work(&dir, &jobs, &done, &wake);
-            thread.spawn(work).expect("a thread can start");
-            (tx, rx)
+            let answers = done.clone();
+            let work = move || work(&dir, &jobs, &answers, &wake);
+            // Without a thread `jobs` is gone, and sending fails.
+            thread.spawn(work).ok();
+            (tx, done, rx)
         });
-        jobs.send(job).ok();
+        if let Err(SendError(job)) = jobs.send(job) {
+            let why = "The thread for extensions is not running.";
+            done.send(Done::refused(&job, why)).ok();
+            (self.wake)();
+        }
     }
 
     pub fn try_recv(&self) -> Option<Done> {
-        self.worker.get()?.1.try_recv().ok()
+        self.worker.get()?.2.try_recv().ok()
     }
 }
 
@@ -458,7 +474,37 @@ mod tests {
                 .is_err()
         );
         let left = fs::read_dir(f.dir()).unwrap().count();
-        assert_eq!((left, f.list().0.len()), (1, 0));
+        // The list and the lock.
+        assert_eq!((left, f.list().0.len()), (2, 0));
+    }
+
+    /// What calls itself for each level can come to the end of the stack, which ends the app. The
+    /// crate's `folder_size` did, in a debug build with the 62 levels here.
+    #[test]
+    fn a_name_that_is_too_deep_is_refused() {
+        let f = Fixture::new();
+        let text = manifest(json!({})).to_string();
+        for (levels, good) in [(62, true), (63, false), (300, false)] {
+            // With `extension` before them and `x` behind them.
+            let name = format!("extension/{}x", "a/".repeat(levels));
+            let package = entry("extension/package.json", text.as_bytes());
+            let zip = zip(&[package, entry(&name, b"x")]).0;
+            let error = f.install(&zip).err();
+            assert_eq!(error.is_none(), good, "{levels}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn folders_that_names_imply_count_too() {
+        let f = Fixture::new();
+        let text = manifest(json!({})).to_string();
+        let names: Vec<_> = (0..1000)
+            .map(|i| format!("extension/{i}/{}x", "a/".repeat(55)))
+            .collect();
+        let many = names.iter().map(|name| entry(name, b""));
+        let package = entry("extension/package.json", text.as_bytes());
+        let error = f.check(&zip(&many.chain([package]).collect::<Vec<_>>()).0);
+        assert!(error.err().unwrap().contains("50,000"));
     }
 
     #[test]
@@ -584,12 +630,100 @@ mod tests {
         let f = Fixture::new();
         fs::create_dir_all(f.dir()).unwrap();
         let file = f.dir().join("extensions.json");
-        for text in ["{half", "{}"] {
+        // The empty one is what a crash left of it.
+        for text in ["{half", "{}", ""] {
             fs::write(&file, text).unwrap();
             assert_eq!(f.list().1.len(), 1);
             assert!(f.install(&package(json!({}))).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn the_list_is_replaced_and_not_written_over() {
+        let f = Fixture::new();
+        f.install(&package(json!({}))).unwrap();
+        let (file, before) = (f.dir().join("extensions.json"), f.0.path().join("before"));
+        let text = fs::read_to_string(&file).unwrap();
+        fs::hard_link(&file, &before).unwrap();
+        f.install(&package(json!({"version": "2.0.0"}))).unwrap();
+        assert_eq!(fs::read_to_string(&before).unwrap(), text);
+        let (file, before) = (f.dir().join(".obsolete"), f.0.path().join("marks"));
+        let text = fs::read_to_string(&file).unwrap();
+        fs::hard_link(&file, &before).unwrap();
+        f.install(&package(json!({"version": "3.0.0"}))).unwrap();
+        assert_eq!(fs::read_to_string(&before).unwrap(), text);
+        assert_ne!(fs::read_to_string(&file).unwrap(), text);
+        // Nothing half done is left: the list, the marks, the lock and three versions.
+        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 6);
+    }
+
+    #[test]
+    fn one_window_changes_the_list_at_a_time() {
+        let f = Fixture::new();
+        f.install(&package(json!({}))).unwrap();
+        // As a window that ended while it unpacked leaves it.
+        let half = f.dir().join(".1a2b18f0a1b2c3d4e5f6");
+        fs::create_dir(&half).unwrap();
+        fs::write(half.join("x"), "x").unwrap();
+        fs::write(f.dir().join(".1a2b18f0a1b2c3d4e5f7"), "[]").unwrap();
+        let lock = fs::File::open(f.dir().join(".lock")).unwrap();
+        lock.try_lock().unwrap();
+        let second = package(json!({"name": "second"}));
+        let error = f.install(&second).err().unwrap();
+        assert!(error.contains("Another window"), "{error}");
+        let error = f.change(Job::Uninstall("me.first".into())).err().unwrap();
+        assert!(error.contains("Another window"), "{error}");
+        assert_eq!(f.list().0.len(), 1);
+        clean_up(&f.dir());
+        assert!(half.exists());
+
+        drop(lock);
+        for keep in [".cache", ".abc", ".git-1a2b18f0a1b2c3d4e5f6"] {
+            fs::create_dir(f.dir().join(keep)).unwrap();
+        }
+        clean_up(&f.dir());
+        assert!(!half.exists());
+        // The list, the lock, the extension and the three.
+        assert_eq!(fs::read_dir(f.dir()).unwrap().count(), 6);
+        assert_eq!(f.install(&second).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cleaning_up_keeps_what_is_listed() {
+        let f = Fixture::new();
+        for version in ["1.0.0-Beta", "1.0.0-beta"] {
+            f.install(&package(json!({ "version": version }))).unwrap();
+        }
+        clean_up(&f.dir());
+        let (all, why) = f.list();
+        assert_eq!((all.len(), why.len()), (1, 0), "{why:?}");
+        let folder = all[0].folder.clone();
+
+        let marks = f.dir().join(".obsolete");
+        let mark = json!({"ME.first-1.0.0-BETA": true, "gone": true, "extensions.json": true});
+        fs::write(&marks, mark.to_string()).unwrap();
+        // While nobody knows what is listed, nothing goes.
+        let list = fs::read_to_string(f.dir().join("extensions.json")).unwrap();
+        fs::create_dir(f.dir().join("a.vsctmp")).unwrap();
+        fs::write(f.dir().join("extensions.json"), "").unwrap();
+        clean_up(&f.dir());
+        assert!(folder.is_dir() && f.dir().join("a.vsctmp").is_dir());
+        fs::write(f.dir().join("extensions.json"), &list).unwrap();
+        clean_up(&f.dir());
+        assert!(folder.is_dir() && !f.dir().join("a.vsctmp").exists());
+        assert_eq!(f.list().0.len(), 1);
+        assert_eq!(fs::read_to_string(&marks).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_thread_that_is_not_there_is_an_error() {
+        let store = Store::new("cfg".into(), Arc::new(|| ()));
+        let (tx, _) = channel();
+        let (done, rx) = channel();
+        store.worker.set((tx, done, rx)).ok().unwrap();
+        store.send(Job::Uninstall("a.b".into()));
+        assert!(matches!(store.try_recv(), Some(Done::Changed(Err(_)))));
     }
 
     #[test]

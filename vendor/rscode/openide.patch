@@ -191,15 +191,20 @@ index b91cb07..44abd84 100644
      });
      let pid = written(dir, "pid").trim().parse::<i32>().expect("session is awaiting its RPC");
 diff --git a/native/crates/exthost/src/extension_management.rs b/native/crates/exthost/src/extension_management.rs
-index 9c10a1b..62daf0e 100644
+index 9c10a1b..ae5dd4d 100644
 --- a/native/crates/exthost/src/extension_management.rs
 +++ b/native/crates/exthost/src/extension_management.rs
-@@ -1,3 +1,4 @@
+@@ -1,7 +1,9 @@
 +// Changed by OpenIDE, see vendor/rscode/README.md.
  //! The user extensions folder: `extensions.json` as extensionsProfileScannerService.ts keeps it, the `.obsolete`
  //! list and `.vsctmp` folders of extensionManagementService.ts `ExtensionsScanner`, and the install and uninstall
  //! tasks of a VSIX (`InstallExtensionInProfileTask`, `UninstallExtensionInProfileTask`).
-@@ -85,7 +86,12 @@ impl UserExtensions {
+ 
++use std::io::Write;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::time::{SystemTime, UNIX_EPOCH};
+@@ -85,7 +87,12 @@ impl UserExtensions {
      /// replacing other versions. Returns the installed extension as the host gets it.
      pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
          let (archive, manifest) = read_vsix(vsix)?;
@@ -213,6 +218,73 @@ index 9c10a1b..62daf0e 100644
      }
  
      /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
+@@ -394,7 +401,7 @@ impl UserExtensions {
+         if let Some(parent) = file.parent() {
+             std::fs::create_dir_all(parent)?;
+         }
+-        Ok(std::fs::write(file, serde_json::to_string(entries)?)?)
++        write_whole(file, &serde_json::to_string(entries)?)
+     }
+ 
+     /// The default profile's `extensions.json`, which also lists the application scoped extensions of every profile.
+@@ -495,7 +502,7 @@ impl UserExtensions {
+                 _ => Ok(()),
+             };
+         }
+-        Ok(std::fs::write(file, serde_json::to_string(removed)?)?)
++        write_whole(&file, &serde_json::to_string(removed)?)
+     }
+ 
+     /// ExtensionsWatcher `deleteExtensions`: only a folder no profile lists any more is marked.
+@@ -725,22 +732,39 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++/// Not by calling itself: a package can hold folders deep enough to overflow the stack.
+ fn folder_size(folder: &Path) -> u64 {
+-    std::fs::read_dir(folder)
+-        .into_iter()
+-        .flatten()
+-        .flatten()
+-        .map(|child| match child.file_type() {
+-            Ok(kind) if kind.is_dir() => folder_size(&child.path()),
+-            _ => child.metadata().map_or(0, |metadata| metadata.len()),
+-        })
+-        .sum()
++    let (mut size, mut folders) = (0, vec![folder.to_path_buf()]);
++    while let Some(folder) = folders.pop() {
++        for child in std::fs::read_dir(folder).into_iter().flatten().flatten() {
++            match child.file_type() {
++                Ok(kind) if kind.is_dir() => folders.push(child.path()),
++                _ => size += child.metadata().map_or(0, |metadata| metadata.len()),
++            }
++        }
++    }
++    size
+ }
+ 
+ fn now_millis() -> u64 {
+     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_millis() as u64
+ }
+ 
++/// Puts a new file in the place of `file`, so that a crash leaves the old one or the new one.
++pub fn write_whole(file: &Path, text: &str) -> anyhow::Result<()> {
++    let temp = file.with_file_name(format!(".{}", unique_suffix()));
++    let written = std::fs::File::create_new(&temp).and_then(|mut new| {
++        new.write_all(text.as_bytes())?;
++        new.sync_all()?;
++        drop(new);
++        std::fs::rename(&temp, file)
++    });
++    if written.is_err() {
++        let _ = std::fs::remove_file(&temp);
++    }
++    Ok(written?)
++}
++
+ fn unique_suffix() -> String {
+     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_nanos();
+     format!("{:x}{:x}", std::process::id(), nanos)
 diff --git a/native/crates/exthost/src/extension_management/tests.rs b/native/crates/exthost/src/extension_management/tests.rs
 index a1c59b1..e7a40c3 100644
 --- a/native/crates/exthost/src/extension_management/tests.rs
@@ -1290,7 +1362,7 @@ index 28370f2..57ceafe 100644
  
  fn get(url: &str, previous: Option<&Arc<Snapshot>>, limit: u64) -> Result<ureq::http::Response<ureq::Body>> {
 diff --git a/native/crates/exthost/src/zip.rs b/native/crates/exthost/src/zip.rs
-index 7b69e99..e1cc8f9 100644
+index 7b69e99..29a7215 100644
 --- a/native/crates/exthost/src/zip.rs
 +++ b/native/crates/exthost/src/zip.rs
 @@ -1,3 +1,4 @@
@@ -1317,6 +1389,26 @@ index 7b69e99..e1cc8f9 100644
  pub struct Archive {
      bytes: Vec<u8>,
      pub entries: Vec<Entry>,
+@@ -29,6 +42,9 @@ const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR: u32 = 0x0706_4b50;
+ const ZIP64_END_OF_CENTRAL_DIRECTORY: u32 = 0x0606_4b50;
+ const ZIP64_EXTENDED_INFORMATION: u16 = 0x0001;
+ 
++/// The most entries that `Archive::open` takes.
++pub const MAX_ENTRIES: usize = 50_000;
++
+ /// Maximum uncompressed size of an entry buffered by `read`.
+ pub(crate) const MAX_READ_SIZE: usize = 64 << 20;
+ 
+@@ -55,6 +71,9 @@ impl Archive {
+             count = u64_at(&bytes, record + 32);
+             at = u64_at(&bytes, record + 48);
+         }
++        if count > MAX_ENTRIES {
++            bail!("more than 50,000 entries");
++        }
+         // Each central directory header takes at least 46 bytes: a forged count cannot reserve more.
+         let mut entries = Vec::with_capacity(count.min(bytes.len() / 46));
+         for _ in 0..count {
 diff --git a/port/product.json b/port/product.json
 index 3e52024..f771775 100644
 --- a/port/product.json
