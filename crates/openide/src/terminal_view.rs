@@ -605,6 +605,11 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit, layer: &mut Vec<El>) -> 
             "openide.panel.terminal",
         ),
     ];
+    // In a narrow panel their names give way to the list of channels, which cannot be opened without room.
+    let gives_way = |el: El| match s.panel {
+        Panel::Output => el.shrink().min_w(0.0),
+        _ => el,
+    };
     let views = views.map(|(view, key, name, id)| {
         let shown = s.panel == view;
         let ink = if shown { k.c.text_base } else { k.c.text_muted };
@@ -615,7 +620,10 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit, layer: &mut Vec<El>) -> 
             n.key("panel/problems-count")
         });
         let button = Button::new(name)
-            .label_with(move |_, _| text(name).font(k.ty.small).color(ink))
+            .label_with(move |_, _| {
+                let name = text(name).font(k.ty.small).color(ink);
+                name.truncate().shrink().min_w(0.0)
+            })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut Ide, tx: &mut Tx| run_command(s, id, tx))
@@ -624,11 +632,8 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit, layer: &mut Vec<El>) -> 
             .keyboard_focus_only()
             .preserve_focus_on_press(true)
             .children(badge);
-        row()
-            .h_full()
-            .center_y()
-            .child(button)
-            .children(shown.then_some(line))
+        let tab = row().h_full().center_y().child(gives_way(button));
+        gives_way(tab).children(shown.then_some(line))
     });
     let terminals = s.panel == Panel::Terminal;
     // One is no list.

@@ -359,8 +359,8 @@ pub fn picker(s: &Ide, k: &Kit, layer: &mut Vec<El>) -> El {
             s.run_effects(tx);
         })
         .build(k, layer);
-    // In a narrow panel it gives way to the buttons beside it.
-    picker.shrink().min_w(0.0)
+    // In a narrow panel it gives way to the buttons beside it, but not all of it: see `terminal_view::header`.
+    picker.shrink().min_w(80.0)
 }
 
 pub fn view(s: &Ide, k: &Kit) -> El {
@@ -724,6 +724,40 @@ mod tests {
         rt.update(|s, tx| run_command(s, SHOW, tx));
         rt.frame(0.3);
         assert!(!has(&rt, "output/channel-option-Git") && within(&mut rt, VIEW));
+    }
+
+    #[test]
+    fn the_list_of_channels_has_room_in_a_narrow_panel() {
+        let mut f = Fixture::new(&["a.rs"]);
+        f.ide.sidebar = rune_kit::shell::PaneState::new(480.0).range(180.0, 480.0);
+        f.ide.right = rune_kit::shell::PaneState::new(400.0).range(240.0, 560.0);
+        f.ide.show_output(None);
+        let mut rt = window(f.ide);
+        rt.frame(0.3);
+        let rect = |key: &str| {
+            let all = rt.elements();
+            let found = all.iter().find(|e| e.key.as_deref() == Some(key));
+            found.expect(key).rect
+        };
+        let [left, _, width, _] = rect("panel/split");
+        assert!(width < 300.0, "{width}");
+        let mut end = left;
+        for (key, least) in [
+            ("panel/tab-problems", 20.0),
+            ("panel/tab-output", 20.0),
+            ("panel/tab-terminal", 20.0),
+            ("output/channel-trigger", 80.0),
+            ("output/clear", 24.0),
+            ("panel/close", 24.0),
+        ] {
+            let [x, _, wide, _] = rect(key);
+            assert!(x >= end && wide >= least, "{key} {x} {wide}");
+            end = x + wide;
+        }
+        assert!(end <= left + width);
+        click(&mut rt, "output/channel-trigger");
+        rt.frame(0.3);
+        assert!(has(&rt, "output/channel-option-Git"));
     }
 
     #[test]
