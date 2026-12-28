@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::CALM;
 use super::host::ToHost;
+use super::view::quiet;
 use crate::agent_panel::visible;
 use crate::app::{Effect, Ide, Overlay, run_command};
 use crate::problems::{Severity, color, sign};
@@ -345,11 +346,6 @@ pub fn view(s: &Ide, room: [f32; 2], k: &Kit, layer: &mut Vec<El>) -> Option<El>
         .children(crowded.then(|| stop_all(messages.corner().count() - SHOWN, k)))
         .child(list);
     Some(column)
-}
-
-/// A press on it neither takes the keyboard nor needs it.
-fn quiet(el: El) -> El {
-    el.keyboard_focus_only().preserve_focus_on_press(true)
 }
 
 /// Closing them one by one would be a lot of work.

@@ -1,6 +1,6 @@
 //! Commands of extensions: their rows in the palette, and what an extension may run in another one or in the app.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ const MAX_LINES: usize = 20;
 /// Commands that extensions run and that have not ended, and what their arguments take in memory.
 const MAX_RUNNING: usize = 256;
 const MAX_ARGS: usize = 16 * 1024 * 1024;
+/// How many extensions get the list of commands in one pump, and how many can wait for it.
+const MAX_LISTS: usize = 16;
+const MAX_WAITING: usize = 1000;
 /// The host takes it as a command, and we answer it.
 const SET_CONTEXT: &str = "setContext";
 /// Of an id, in bytes.
@@ -43,6 +46,10 @@ pub struct ExtCommands {
     /// See `MAX_RUNNING`.
     running: usize,
     held: usize,
+    /// Without those of ours. `None` once they changed.
+    list: Option<Vec<Value>>,
+    /// The calls that wait for it.
+    asked: VecDeque<u32>,
 }
 
 /// Its texts are fit to be shown.
@@ -105,6 +112,7 @@ impl Ide {
             .map(|(who, said)| (who.to_owned(), said))
             .collect();
         self.ext.commands.offered = offered;
+        self.ext.commands.list = None;
         for (who, said) in left_out {
             self.log_host(&who, &said, false);
         }
@@ -167,10 +175,16 @@ impl Ide {
         let result = match method {
             "$registerCommand" => self.register_command(id),
             "$unregisterCommand" => {
-                self.ext.commands.registered.remove(id);
+                if self.ext.commands.registered.remove(id) {
+                    self.ext.commands.list = None;
+                }
                 Ok(Value::Null)
             }
-            "$getCommands" => Ok(self.commands_for_extensions()),
+            // The end of the pump answers.
+            "$getCommands" if self.ext.commands.asked.len() < MAX_WAITING => {
+                return self.ext.commands.asked.push_back(req);
+            }
+            "$getCommands" => Err("Too many wait for the list of commands".into()),
             "$executeCommand" => match self.execute_for_extension(req, id, args) {
                 Some(result) => result,
                 // It is on its way.
@@ -198,23 +212,37 @@ impl Ide {
                 "OpenIDE has no room for more than {MAX_REGISTERED} commands"
             ));
         }
-        known.insert(id.to_owned());
+        if known.insert(id.to_owned()) {
+            self.ext.commands.list = None;
+        }
         Ok(Value::Null)
     }
 
-    /// The ids of all that `$executeCommand` would run now.
-    fn commands_for_extensions(&self) -> Value {
-        let ExtCommands {
-            registered,
-            offered,
-            ..
-        } = &self.ext.commands;
-        let offered = offered.iter().map(|c| &*c.id);
-        let offered = offered.filter(|id| !registered.contains(*id));
-        let ours = ALLOWED.iter().copied();
-        let ours = ours.filter(|id| self.is_allowed(id) && self.may_run_ours().is_ok());
-        let all = registered.iter().map(|id| &**id).chain(offered).chain(ours);
-        all.collect()
+    /// Answers those that wait for the ids of all that `$executeCommand` would run now. Whether some still wait.
+    pub(super) fn list_commands(&mut self) -> bool {
+        for _ in 0..MAX_LISTS {
+            let Some(req) = self.ext.commands.asked.pop_front() else {
+                break;
+            };
+            let ours = ALLOWED.iter().copied();
+            let ours = ours.filter(|id| self.is_allowed(id) && self.may_run_ours().is_ok());
+            let ours: Vec<_> = ours.map(Value::from).collect();
+            let ExtCommands {
+                registered,
+                offered,
+                list,
+                ..
+            } = &mut self.ext.commands;
+            let list = list.get_or_insert_with(|| {
+                let offered = offered.iter().map(|c| &*c.id);
+                let offered = offered.filter(|id| !registered.contains(*id));
+                let all = registered.iter().map(|id| &**id).chain(offered);
+                all.map(Value::from).collect()
+            });
+            let result = Ok([&**list, &*ours].concat().into());
+            self.send_host(ToHost::Answer { req, result });
+        }
+        !self.ext.commands.asked.is_empty()
     }
 
     fn is_allowed(&self, id: &str) -> bool {
@@ -717,6 +745,50 @@ pub(super) mod tests {
         assert!(host.run(&mut f.ide, "_other").is_err());
         let event = host.ask(&mut f.ide, "$fireCommandActivationEvent", id);
         assert_eq!(event, Ok(Value::Null));
+    }
+
+    #[test]
+    fn a_flood_for_the_list_waits() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        let ask = |req, method: &str, args| {
+            let call = FromHost::Call {
+                req,
+                service: COMMANDS,
+                method: method.into(),
+                args,
+            };
+            host.fake.say.send(call).unwrap();
+        };
+        for req in 0..50 {
+            ask(req, "$getCommands", vec![]);
+        }
+        f.ide.pump_ext();
+        let mut got = host.answers();
+        assert_eq!(got.len(), MAX_LISTS);
+        ask(50, "$registerCommand", vec![json!("new")]);
+        for _ in 0..3 {
+            f.ide.pump_ext();
+            got.extend(host.answers().into_iter().filter(|(req, _)| *req < 50));
+        }
+        let all: Vec<_> = got.iter().map(|(req, _)| *req).collect();
+        assert_eq!(all, (0..50).collect::<Vec<_>>());
+        let names = |i: usize| got[i].1.as_ref().unwrap().as_array().unwrap().len();
+        assert_eq!((names(0), names(49)), (1, 2));
+        // More than can wait.
+        let mut got = Vec::new();
+        for req in 0..MAX_WAITING as u32 + 500 {
+            ask(req, "$getCommands", vec![]);
+            if req % 200 == 199 {
+                f.ide.pump_ext();
+                got.extend(host.answers());
+            }
+        }
+        while got.len() < MAX_WAITING + 500 {
+            f.ide.pump_ext();
+            got.extend(host.answers());
+        }
+        assert!(got.iter().any(|(_, result)| result.is_err()));
     }
 
     #[test]

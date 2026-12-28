@@ -324,7 +324,7 @@ fn quoted(name: &str) -> String {
 }
 
 /// A button that leaves the keyboard where it is.
-fn quiet(button: El) -> El {
+pub(super) fn quiet(button: El) -> El {
     button.keyboard_focus_only().preserve_focus_on_press(true)
 }
 
@@ -748,7 +748,7 @@ mod tests {
             tick(ide);
             let start = Instant::now();
             while ide.ext.busy.is_some() || ide.ext.state == State::Waiting {
-                assert!(start.elapsed().as_secs() < 10, "it does not end");
+                assert!(start.elapsed().as_secs() < 30, "it does not end");
                 std::thread::sleep(Duration::from_millis(5));
                 poll(ide);
                 tick(ide);

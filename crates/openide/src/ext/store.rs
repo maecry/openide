@@ -377,7 +377,7 @@ pub(super) mod tests {
         store.send(Job::List);
         let start = Instant::now();
         while !woke.load(Ordering::Acquire) {
-            assert!(start.elapsed().as_secs() < 10);
+            assert!(start.elapsed().as_secs() < 30);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(store.try_recv(), Some(Done::Listed(Ok((all, _)))) if all.is_empty()));

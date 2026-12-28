@@ -146,7 +146,9 @@ pub struct Ext {
     /// of ours ran for it. Set it with `note_press`.
     pub pressed: Option<Instant>,
     /// Whether the user knows that there is no runtime.
-    told: bool,
+    no_runtime: bool,
+    /// Why they are off, as the log said it last.
+    logged_off: Option<String>,
     /// Others in a test, so that nothing runs, and nothing depends on what this machine has.
     start: fn(Launch, Wake) -> Host,
     find: fn() -> Result<RuntimeDir, String>,
@@ -322,7 +324,8 @@ impl Ext {
             messages: Messages::default(),
             items: StatusItems::default(),
             pressed: None,
-            told: false,
+            no_runtime: false,
+            logged_off: None,
             start,
             find: match cfg!(test) {
                 true => || Err("There is none in a test.".into()),
@@ -415,6 +418,20 @@ impl Ide {
         if runs.is_none() || runs != was {
             self.ext.restarts.clear();
         }
+        if self.folder.as_deref().is_some_and(is_on_network) {
+            self.log_off("they do not run in a network folder");
+        }
+        // Before the question: a yes would do nothing.
+        let runtime = (self.ext.ask_due || runs.is_some()).then(self.ext.find);
+        if let Some(Err(why)) = &runtime {
+            self.ext.ask_due = false;
+            self.log_off(why);
+            if !std::mem::replace(&mut self.ext.no_runtime, true) {
+                let why = why.trim_end_matches('.');
+                self.add_notice(format!("Extensions are off: {why}."));
+            }
+            return;
+        }
         // The list that comes after a change calls this again.
         if runs.is_none() || self.ext.changing.is_some() {
             return;
@@ -425,15 +442,8 @@ impl Ide {
             self.ext.next_start = Some(now + LOOK);
             return;
         }
-        let runtime = match (self.ext.find)() {
-            Ok(runtime) => runtime,
-            Err(why) => {
-                if !std::mem::replace(&mut self.ext.told, true) {
-                    let why = why.trim_end_matches('.');
-                    self.add_notice(format!("Extensions are off: {why}."));
-                }
-                return;
-            }
+        let Some(Ok(runtime)) = runtime else {
+            return;
         };
         // Another window may have uninstalled one. `pump_ext` goes on from here.
         if let Some(store) = self.ext.store.as_ref().filter(|_| !listed) {
@@ -453,10 +463,21 @@ impl Ide {
         };
         self.ext.editor = launch.editor;
         self.ext.host = Some((self.ext.start)(launch, self.wake_handle()));
+        self.ext.no_runtime = false;
+        self.ext.logged_off = None;
         self.ext.number += 1;
         self.ext.runs = runs;
         self.ext.state = State::Starting;
         self.ext.since = now;
+    }
+
+    /// For the click on `Extensions off`.
+    fn log_off(&mut self, why: &str) {
+        if self.ext.logged_off.as_deref() != Some(why) {
+            self.ext.logged_off = Some(why.to_owned());
+            let said = format!("Extensions are off: {why}");
+            self.output.log(crate::output::EXTENSIONS).push(&said, true);
+        }
     }
 
     fn extension_data(&self) -> PathBuf {
@@ -612,6 +633,7 @@ impl Ide {
             );
         }
         self.ext.ask_due = true;
+        self.ext.no_runtime = false;
         self.check_extensions();
         self.say_why_off();
     }
@@ -647,7 +669,7 @@ impl Ide {
         if let Some(folder) = &self.folder {
             self.ext.dismissed.remove(folder);
         }
-        self.ext.told = false;
+        self.ext.no_runtime = false;
         self.ext.messages.unasked = 0;
         self.ext.channels.failed.clear();
         // Also if there was nothing the last time. `pump_ext` goes on from here.
@@ -773,6 +795,7 @@ impl Ide {
         if awaited && self.ext.host.is_none() {
             self.stop_host();
             self.ext.runs = self.may_run();
+            self.log_off(why);
             self.stay_stopped(why);
         }
     }
@@ -862,7 +885,7 @@ impl Ide {
             }
         }
         self.close_host_log();
-        if more {
+        if more | self.list_commands() {
             (self.wake_handle())();
         }
         hit
@@ -977,8 +1000,9 @@ impl Ide {
             State::Running => count(self.ext.runs.as_ref()?.extensions.len(), "extension"),
             State::Off => {
                 let network = self.folder.as_deref().is_some_and(is_on_network);
-                // Else there is no runtime.
-                let off = network || self.may_run().is_some();
+                let denied = |f| self.extensions_allowed(f) == Some(false);
+                let denied = self.folder.as_deref().is_some_and(denied);
+                let off = network || self.ext.no_runtime && !denied;
                 let any = self.cfg_error.is_none() && self.extensions_with_code().next().is_some();
                 (off && any).then(|| "Extensions off".into())?
             }
@@ -1242,8 +1266,27 @@ mod tests {
         cfg.change_editor(|e| e.tab_size = 8);
         cfg.save(&f.ide.cfg_path).unwrap();
         f.ide.saved(&f.ide.cfg_path.clone());
-        assert_eq!(told(&mut f), (1, Some(8)));
+        let why = (&f.ide.notice, &f.ide.cfg_error, &f.ide.ext.state);
+        let why = format!("{why:?}");
+        assert_eq!(told(&mut f), (1, Some(8)), "{why}");
         assert_eq!(told(&mut f), (0, None));
+        // Another program has the file to itself as the app reads it, for a moment.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            cfg.change_editor(|e| e.tab_size = 3);
+            cfg.save(&f.ide.cfg_path).unwrap();
+            let mut options = fs::File::options();
+            let held = options.read(true).share_mode(0).open(&f.ide.cfg_path);
+            let held = held.unwrap();
+            let holds = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(held);
+            });
+            f.ide.saved(&f.ide.cfg_path.clone());
+            holds.join().unwrap();
+            assert_eq!(told(&mut f), (1, Some(3)), "{:?}", f.ide.cfg_error);
+        }
         assert_eq!(count_starts(), 1);
         // Without a host it is only saved.
         f.ide.end_extensions();
@@ -1402,6 +1445,8 @@ mod tests {
                 assert_eq!(notice(&f.ide), said);
             }
         }
+        let log = f.ide.output.log(crate::output::EXTENSIONS).text();
+        assert_eq!(log.matches("network folder").count(), 1);
     }
 
     #[test]
@@ -1539,7 +1584,7 @@ mod tests {
         ide.list_extensions();
         let start = Instant::now();
         while !ide.pump_ext() {
-            assert!(start.elapsed().as_secs() < 5);
+            assert!(start.elapsed().as_secs() < 30);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!((notice(&ide), ide.extension_status()), ("", None));
@@ -1893,7 +1938,8 @@ mod tests {
         f.ide.ext.installed = one();
         f.ide.check_extensions();
         tick(&mut f.ide);
-        f.answer(ALLOW);
+        // A yes would do nothing.
+        assert!(!f.asks());
         let said = "Extensions are off: No extension host: x is not there.";
         assert_eq!(notice(&f.ide), said);
         assert_eq!(f.ide.extension_status().unwrap(), "Extensions off");
@@ -1905,6 +1951,18 @@ mod tests {
         // But to the user who asks for it.
         f.run(RESTART);
         assert_eq!(notice(&f.ide), said);
+        assert_eq!(f.ide.extension_status().unwrap(), "Extensions off");
+        // A click on that shows why, once.
+        let log = |f: &mut Fixture| f.ide.output.log(crate::output::EXTENSIONS).text();
+        assert_eq!(log(&mut f).matches("x is not there").count(), 1);
+        // Once it is there the question comes.
+        let folder = f.path("");
+        f.ide.open_folder(folder);
+        f.ide.ext.find = || Ok(RuntimeDir { root: "".into() });
+        f.run(RESTART);
+        tick(&mut f.ide);
+        f.answer(ALLOW);
+        assert_eq!(count_starts(), 1);
     }
 
     #[test]

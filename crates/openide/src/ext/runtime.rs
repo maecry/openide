@@ -29,10 +29,9 @@ impl RuntimeDir {
         self.root.join("out-exthost").join("bootstrap-exthost.js")
     }
 
-    /// What Bun runs before it. A folder that was made before there was this file has none.
-    #[cfg_attr(not(feature = "extensions"), allow(dead_code))]
-    pub fn preload(&self) -> Option<PathBuf> {
-        Some(self.root.join("bun-gaps.js")).filter(|file| file.is_file())
+    /// What Bun runs before it.
+    pub fn preload(&self) -> PathBuf {
+        self.root.join("bun-gaps.js")
     }
 }
 
@@ -53,21 +52,37 @@ pub fn find(set: Option<OsString>, exe: &Path) -> Result<RuntimeDir, String> {
     let place = there.or(places.last()).cloned().unwrap_or_default();
     // The host gets another working directory than ours.
     let root = std::path::absolute(&place).unwrap_or(place);
-    check(&root).map_err(|wrong| {
-        let root = root.display();
-        format!("No extension host: {root} {wrong}. Run tools/exthost.py to make it.")
-    })?;
+    check(&root).map_err(|wrong| advice(&root, wrong, cfg!(debug_assertions)))?;
     Ok(RuntimeDir { root })
 }
 
+/// `wrong` is what `check` says. Whoever has a `release` build may have no sources to run a script of.
+fn advice(root: &Path, wrong: &str, is_debug: bool) -> String {
+    let dir = root.display();
+    match (is_debug, root.is_dir()) {
+        (true, false) => {
+            format!("No extension host: {dir} {wrong}. Run tools/exthost.py to make it.")
+        }
+        (true, true) => format!("No extension host: {dir} {wrong}. Run tools/exthost.py again."),
+        (false, false) => format!(
+            "This build of OpenIDE comes without the extension runtime, which belongs in {dir}. \
+             See \"Build and run\" in the manual."
+        ),
+        (false, true) => {
+            format!("The extension runtime in {dir} {wrong}. See \"Build and run\" in the manual.")
+        }
+    }
+}
+
 /// What is wrong with the folder, as the end of a sentence.
-fn check(root: &Path) -> Result<(), String> {
+fn check(root: &Path) -> Result<(), &'static str> {
     let dir = RuntimeDir { root: root.into() };
     if !root.is_dir() {
-        return Err("is not there".into());
+        return Err("is not there");
     }
-    if !dir.bun().is_file() || !dir.entry().is_file() || !root.join("node_modules").is_dir() {
-        return Err("is not complete".into());
+    let files = [dir.bun(), dir.entry(), dir.preload()];
+    if !files.iter().all(|file| file.is_file()) || !root.join("node_modules").is_dir() {
+        return Err("is not complete");
     }
     let mut text = String::new();
     let read = File::open(root.join("exthost.json"))
@@ -75,11 +90,11 @@ fn check(root: &Path) -> Result<(), String> {
     let whole = read.is_ok() && text.len() as u64 <= MAX_ABOUT;
     let about = whole.then(|| serde_json::from_str::<Value>(&text).ok());
     let Some(about) = about.flatten() else {
-        return Err("has no exthost.json that can be read".into());
+        return Err("has no exthost.json that can be read");
     };
     let ours = [("vscode", VSCODE), ("rscode", RSCODE), ("bun", BUN)];
     if ours.iter().any(|(name, version)| about[*name] != *version) {
-        return Err("is of another version".into());
+        return Err("is of another version");
     }
     Ok(())
 }
@@ -98,6 +113,7 @@ mod tests {
         fs::create_dir_all(root.join("node_modules")).unwrap();
         fs::write(root.join("bun.exe"), "").unwrap();
         fs::write(root.join("out-exthost/bootstrap-exthost.js"), "").unwrap();
+        fs::write(root.join("bun-gaps.js"), "").unwrap();
         let about = json!({"source": "built", "vscode": VSCODE, "rscode": rscode, "bun": BUN});
         fs::write(root.join("exthost.json"), about.to_string()).unwrap();
     }
@@ -168,6 +184,7 @@ mod tests {
             "bun.exe",
             "out-exthost/bootstrap-exthost.js",
             "node_modules",
+            "bun-gaps.js",
             "exthost.json",
         ] {
             let dir = TempDir::new().unwrap();
@@ -182,6 +199,22 @@ mod tests {
             .unwrap();
             let error = find(None, &dir.path().join("openide.exe")).unwrap_err();
             assert!(error.contains(root.to_str().unwrap()), "{missing}: {error}");
+            assert!(
+                error.ends_with("Run tools/exthost.py again."),
+                "{missing}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_build_speaks_of_no_script() {
+        let dir = TempDir::new().unwrap();
+        for root in [dir.path().join("none"), dir.path().into()] {
+            let said = advice(&root, "is not complete", false);
+            assert!(
+                !said.contains("exthost.py") && said.contains("in the manual"),
+                "{said}"
+            );
         }
     }
 

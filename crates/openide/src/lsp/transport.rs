@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::agent_panel::visible;
 use crate::app::Wake;
-use crate::output::without_logins;
+use crate::output::{without_codes, without_logins};
 
 /// Of one message, in bytes.
 // shortcut: 64 MB of small values (`[0,0,..]`) take about 1.1 GB once parsed; read into types, or
@@ -486,9 +486,7 @@ fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
 /// What of a server's stderr may be shown: the last line that is not empty, without colours and
 /// control characters, the home folder as `~`, at most 200 bytes.
 pub fn filter_stderr(text: &str) -> String {
-    let escapes = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\n]*(?:\x07|\x1b\\)?|.)?";
-    let escapes = Regex::new(escapes).expect("a valid pattern");
-    let text = escapes.replace_all(text, "");
+    let text = without_codes(text);
     let lines = text.split(['\n', '\r']).rev().map(|line| {
         let line = line.replace('\t', " ").replace(char::is_control, "");
         line.trim().to_owned()

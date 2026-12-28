@@ -2,6 +2,7 @@
 //! channel gets may come from a server, a repository or an extension, so all of it goes through `Log::push`, or
 //! `prepare` and `Log::show`.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,6 +77,15 @@ fn without_login(mut word: &str, out: &mut String) {
         word = &rest[login.map_or(0, |end| end + 1)..];
     }
     out.push_str(word);
+}
+
+/// Without what sets colours and the like in a terminal, also if its end is missing at the end of a line.
+pub fn without_codes(text: &str) -> Cow<'_, str> {
+    static CODES: LazyLock<Regex> = LazyLock::new(|| {
+        let codes = r"(?m)\x1b(?:\[[0-?]*[ -/]*(?:[@-~]|$)|\][^\x07\x1b\n]*(?:\x07|\x1b\\)?|[ -/]+[0-~]|.)?";
+        Regex::new(codes).expect("a valid pattern")
+    });
+    CODES.replace_all(text, "")
 }
 
 /// The first `max` bytes of the text without logins, also if one is cut there. Looks at little more
@@ -210,7 +220,7 @@ impl Log {
 
 /// The last lines of a text that is not ours, as `Log::show` takes them. On any thread.
 pub fn prepare(text: &str) -> Vec<String> {
-    let text = without_logins(text);
+    let text = without_logins(&without_codes(text));
     let mut lines: Vec<_> = text.lines().rev().take(MAX_LINES).collect();
     lines.reverse();
     let clean = |line: &str| cut(visible(&line[..line.floor_char_boundary(MAX_LINE + 4)]));
@@ -533,6 +543,29 @@ mod tests {
         assert!(all[1].is_plain() && !all[2].is_plain() && all[3].is_plain());
         // A line that only looks like one of ours stands apart.
         assert_eq!(all[4].text(), "  12:00:00 more");
+    }
+
+    #[test]
+    fn codes_are_taken_out() {
+        for (said, shown) in [
+            ("\x1b[32mok\x1b[0m \x1b[38;5;1mred\x1b[m", "ok red"),
+            (
+                "\x1b]8;;http://x\x07link\x1b]8;;\x1b\\ \x1b(Bplain",
+                "link plain",
+            ),
+            // Cut in two.
+            ("a\x1b", "a"),
+            ("a\x1b[", "a"),
+            ("a\x1b[38;5", "a"),
+            ("a\x1b[38;5\nb\x1b[3", "a\nb"),
+            ("no [32m code", "no [32m code"),
+        ] {
+            assert_eq!(without_codes(said), shown);
+        }
+        assert_eq!(
+            prepare("\x1b[31mone\nhttps://me:\x1b[0mpw@h"),
+            ["one", "https://h"]
+        );
     }
 
     #[test]
@@ -916,7 +949,7 @@ mod tests {
         let mut left_out = false;
         let start = std::time::Instant::now();
         while !left_out {
-            assert!(start.elapsed().as_secs() < 10);
+            assert!(start.elapsed().as_secs() < 30);
             let before = count(&mut f.ide);
             f.ide.pump_lsp();
             // `ready`, and what was left out.

@@ -33,6 +33,8 @@ const MAX_NAMED: usize = 3;
 const MAX_ERROR: usize = 4 * 1024;
 /// Begins the id of each channel, before its number.
 const ID: &str = "ext-output-";
+/// Of a text for the log, in bytes: with what a terminal would take for colours.
+const MAX_SEEN: usize = 128 * 1024;
 /// Characters of a channel's name.
 const MAX_NAME: usize = 100;
 /// From the news of a text until it is read: more may follow, and it may not be in the file yet.
@@ -145,7 +147,14 @@ impl Ide {
     /// Adds to the channel of the extension host, as long as this pump has room. `who` begins the first line and is
     /// fit to be shown.
     pub fn log_host(&mut self, who: &str, said: &str, error: bool) {
-        if let Some(said) = self.ext.channels.room.take("", said) {
+        let start = &said[..said.floor_char_boundary(MAX_SEEN)];
+        let mut text = output::without_codes(start);
+        if start.len() < said.len() && text.len() < MAX_SEEN / 2 {
+            // Else the room would not see that it was cut, maybe in a login.
+            let words = text.rfind(char::is_whitespace).unwrap_or(0);
+            text.to_mut().truncate(words);
+        }
+        if let Some(said) = self.ext.channels.room.take("", &text) {
             let log = self.output.log(EXTENSIONS);
             log.push_clean(who, &said, error);
         }
@@ -849,11 +858,7 @@ mod tests {
         let text = "one\n\u{1b}[31mzwei \u{fc}\nhttps://me:pw@h/\n";
         fs::write(&file, [text.as_bytes(), b"x\xc3"].concat()).unwrap();
         update(&mut f.ide, json!([id, 1]));
-        shows(
-            &mut f.ide,
-            &id,
-            "one\n\u{241b}[31mzwei \u{fc}\nhttps://h/\nx",
-        );
+        shows(&mut f.ide, &id, "one\nzwei \u{fc}\nhttps://h/\nx");
 
         // Cleared up to the middle of the character.
         let inside = text.find('\u{fc}').unwrap() + 1;
@@ -1169,7 +1174,7 @@ mod tests {
             "$onDidActivateExtension",
             json!([id, 1, 1.6, 0, {}]),
         );
-        let error = json!({ "$isError": true, "message": "Activating extension 'me.first' failed: no \u{1b}[31m port.\nat all", "stack": "Error: no port\n  at x" });
+        let error = json!({ "$isError": true, "message": "Activating extension 'me.first' failed: no \u{1b}[31m port.\nat all", "stack": "\u{1b}[31mError: no port\u{1b}[39m\n  at x" });
         for _ in 0..2 {
             let failed = json!([id, error, null]);
             host.saw(&mut f.ide, "$onExtensionActivationError", failed);

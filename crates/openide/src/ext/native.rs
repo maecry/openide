@@ -254,10 +254,8 @@ fn begin(
     init.fields["consoleForward"]["includeStack"] = json!(true);
 
     // Else Bun fetches a missing package from the network and runs it.
-    let mut extra_args = vec!["--no-install".to_owned()];
-    if let Some(file) = launch.runtime.preload() {
-        extra_args.push(format!("--preload={}", file.display()));
-    }
+    let preload = format!("--preload={}", launch.runtime.preload().display());
+    let extra_args = vec!["--no-install".to_owned(), preload];
     let options = HostOptions {
         program: Some(program),
         runtime: Runtime::Bun,
@@ -798,6 +796,10 @@ mod tests {
         let args = start["args"].as_array().unwrap();
         assert!(args.contains(&json!("--no-install")), "{args:?}");
         assert!(args.contains(&json!("--no-env-file")), "{args:?}");
+        let gaps = t.dir.path().join("exthost").join("bun-gaps.js");
+        let preload = json!(format!("--preload={}", gaps.display()));
+        // It has to come before the script.
+        assert!(args[..args.len() - 2].contains(&preload), "{args:?}");
         let init = t.logged("init", |_| true);
         let about = [
             &init["version"],
