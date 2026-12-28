@@ -605,6 +605,7 @@ impl Ide {
                 self.cfg.language_server_folders = disk.language_server_folders;
                 self.cfg.extension_folders = disk.extension_folders;
                 self.check_servers();
+                self.ext.file_says(&self.cfg.extension_folders);
                 self.check_extension_folder();
                 self.cfg.save_changes(&self.cfg_was, &self.cfg_path)
             }
@@ -618,6 +619,8 @@ impl Ide {
             return false;
         }
         self.cfg_was = self.cfg.clone();
+        // The file could not be read the last time, and that stopped the host. Not before the change is in it.
+        self.check_extensions();
         true
     }
 
@@ -1836,6 +1839,8 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sent.take().is_some_and(|sent| sent == *ev) {
         return false;
     }
+    let escape = ev.key == Key::Escape;
+    (s.ext.care).note_key(escape, tx.key_repeat(), Instant::now());
     s.forget_jump();
     // `typing::on_key` has Escape for the card in the editor, after a list and a hint.
     if ev.key != Key::Escape || !tx.focus_within(s.editor_key(EDITOR)) {
@@ -2109,6 +2114,9 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     typing::view(s, cx, k, &mut layer);
     jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
+        if ext::is_question(c) {
+            s.ext.care.note_shown(Instant::now());
+        }
         confirm(c, k, &mut layer);
     }
     quick_open::view(s, k, &mut layer);
@@ -2237,7 +2245,16 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
 
 fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
     let focus = c.focus;
+    let careful = ext::is_question(c);
     let answer = move |s: &mut Ide, id: &str, tx: &mut Tx| {
+        let closes = id == "openide.confirm.cancel";
+        if careful && !(s.ext.care).takes(closes, tx.press_clicks(), Instant::now()) {
+            // The press has moved it.
+            if tx.press_clicks() > 0 {
+                tx.focus(ext::SAFE, false);
+            }
+            return;
+        }
         s.overlay = Overlay::None;
         s.effects.push(Effect::Focus(focus));
         s.keyboard = focus;

@@ -186,17 +186,25 @@ impl Ide {
                 }
             }
             Done::Listed(got) => {
+                let mut changed = false;
                 if std::mem::take(&mut self.ext.list_ends) {
                     self.ext.busy = None;
-                    self.ext.changing = None;
+                    changed = self.ext.changing.take().is_some();
                 }
-                self.ext.no_list = None;
                 match got {
-                    Ok(list) => (self.ext.installed, self.ext.left_out) = list,
-                    // What was known before still counts.
-                    Err(why) => self.ext.no_list = Some(why),
+                    Ok(list) => {
+                        (self.ext.installed, self.ext.left_out) = list;
+                        self.ext.no_list = None;
+                        self.check_extensions_at(Instant::now(), true);
+                        if self.ext.changing.is_none() && std::mem::take(&mut self.ext.restarting) {
+                            self.say_why_off();
+                        }
+                    }
+                    Err(why) => {
+                        self.list_failed(&why, changed);
+                        self.ext.no_list = Some(why);
+                    }
                 }
-                self.check_extensions();
             }
         }
     }
@@ -380,8 +388,8 @@ mod tests {
 
     use rune::Runtime;
 
-    use super::super::State;
-    use super::super::tests::{ALLOW, extension, prepare, saved, starts, tick, with};
+    use super::super::tests::{extension, prepare, saved, starts, tick, with};
+    use super::super::{ALLOW, State};
     use super::*;
     use crate::app::Side;
     use crate::commands::Commands;
@@ -623,7 +631,7 @@ mod tests {
 
         use super::super::super::store::tests::package;
         use super::*;
-        use crate::testing::poll_until;
+        use crate::app::poll;
 
         const INSTALLED: &str = "openide.extensions.install";
         const REMOVED: &str = "openide.extensions.confirmUninstall";
@@ -645,8 +653,13 @@ mod tests {
         /// Until the store has nothing to do, and what follows from that is done.
         fn settled(ide: &mut Ide) {
             tick(ide);
-            poll_until(ide, |s| s.ext.busy.is_none() && s.ext.job.is_none());
-            tick(ide);
+            let start = Instant::now();
+            while ide.ext.busy.is_some() || ide.ext.state == State::Waiting {
+                assert!(start.elapsed().as_secs() < 10, "it does not end");
+                std::thread::sleep(Duration::from_millis(5));
+                poll(ide);
+                tick(ide);
+            }
         }
 
         fn pick(f: &mut Fixture, more: Value) {
@@ -662,6 +675,7 @@ mod tests {
             settled(&mut f.ide);
             if matches!(&f.ide.overlay, Overlay::Confirm(c) if c.buttons[0].1 == ALLOW) {
                 f.answer(ALLOW);
+                settled(&mut f.ide);
             }
         }
 
@@ -699,6 +713,7 @@ mod tests {
             assert_eq!(f.ide.ext.installed[0].name, "Live Server");
             // Now the folder's question.
             f.answer(ALLOW);
+            settled(&mut f.ide);
             assert_eq!(starts(), (1, vec!["me.first".to_owned()]));
 
             // One that is there already, whichever version.
@@ -764,6 +779,53 @@ mod tests {
             let said = f.ide.notice.take().unwrap();
             assert!(said.contains("not changed. Another window"), "{said}");
             assert_eq!((f.ide.ext.installed.len(), starts().0), (1, 2));
+        }
+
+        /// Restart asks for a list by itself.
+        #[test]
+        fn a_list_for_a_restart_does_not_end_a_change() {
+            let mut f = fixture();
+            install(&mut f, json!({}));
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let old = std::thread::spawn(move || ended.recv().unwrap_or_default());
+            f.ide.ext.ending.push(old);
+            f.ide.ext.target = Some("me.first".into());
+            f.run(REMOVED);
+            f.run("workbench.action.restartExtensionHost");
+            crate::testing::poll_until(&mut f.ide, |s| s.ext.state == State::Off);
+            assert!(f.ide.ext.busy.is_some() && f.ide.ext.job.is_some());
+            f.ide.check_extensions();
+            assert!(f.ide.ext.state == State::Off && starts().0 == 1);
+            end.send(()).unwrap();
+            settled(&mut f.ide);
+            assert!(f.ide.ext.installed.is_empty() && starts().0 == 1);
+            assert_eq!(f.ide.notice.as_deref(), Some("No extension is installed."));
+        }
+
+        #[test]
+        fn no_list_after_a_change_keeps_what_was_known() {
+            let mut f = fixture();
+            install(&mut f, json!({}));
+            let list = f.ide.cfg_path.with_file_name("extensions/extensions.json");
+            let text = fs::read(&list).unwrap();
+            fs::write(&list, "{half").unwrap();
+            f.ide.ext.target = Some("me.first".into());
+            f.run(REMOVED);
+            settled(&mut f.ide);
+            assert!(f.ide.ext.installed.len() == 1 && f.ide.ext.no_list.is_some());
+            assert!(matches!(f.ide.ext.state, State::Stopped(_)) && !f.ide.unfinished());
+            fs::write(&list, text).unwrap();
+            f.run("workbench.action.restartExtensionHost");
+            settled(&mut f.ide);
+            assert!(f.ide.ext.no_list.is_none() && starts().0 == 2);
+            // This one can be read, and has nothing in it that can be used.
+            fs::write(&list, r#"[{"identifier": {"id": "me.first"}}]"#).unwrap();
+            f.ide.notice = None;
+            f.run("workbench.action.restartExtensionHost");
+            settled(&mut f.ide);
+            assert!(f.ide.ext.installed.is_empty() && f.ide.ext.state == State::Off);
+            let why = "No extension is installed that can be used. me.first: ";
+            assert!(f.ide.notice.as_ref().unwrap().starts_with(why));
         }
 
         #[test]

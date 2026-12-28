@@ -434,7 +434,7 @@ impl Ide {
         }
         self.following.set_wrap(self.cfg.editor.word_wrap);
         self.scm.diff.set_wrap(self.cfg.editor.word_wrap);
-        self.ext.file_says(&self.cfg.extension_folders);
+        self.ext.user_says(&self.cfg.extension_folders);
         self.check_servers();
     }
 

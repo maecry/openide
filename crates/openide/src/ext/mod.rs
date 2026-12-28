@@ -19,6 +19,7 @@ mod store;
 mod store_native;
 pub mod view;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -61,6 +62,10 @@ const RESTART_TIME: Duration = Duration::from_secs(180);
 const LOOK: Duration = Duration::from_millis(100);
 /// What is taken from the host in one poll.
 const MOST: usize = 200;
+/// The question takes no answer before it was on screen for so long, nor so soon after a key: the user was typing.
+const CALM: Duration = Duration::from_millis(500);
+const ALLOW: &str = "openide.extensions.allow";
+const DENY: &str = "openide.extensions.deny";
 
 /// For a build without the feature `extensions`.
 const NO_SUPPORT: &str = "This build of OpenIDE has no extension support.";
@@ -98,11 +103,18 @@ pub struct Ext {
     ask_due: bool,
     /// Folders whose question was closed without an answer.
     dismissed: HashSet<PathBuf>,
-    /// Answers that could not be saved. They hold until the app ends.
-    unsaved: HashMap<PathBuf, bool>,
+    /// Answers that could not be saved, and what the file said of the folder then. They hold until it says
+    /// something else, or the app ends.
+    unsaved: HashMap<PathBuf, (bool, Option<bool>)>,
+    pub care: Care,
+    /// The user ran Restart Extension Host, and the list for that is on its way.
+    restarting: bool,
     /// When a host stopped by itself.
     restarts: Vec<Instant>,
+    /// With `State::Waiting`. `None` while the store lists what is installed.
     next_start: Option<Instant>,
+    /// How many hosts there were.
+    number: u64,
     /// When the host was started.
     since: Instant,
     /// Threads that end a host. Each new one waits for them: both would use the same stored state.
@@ -127,6 +139,50 @@ pub enum State {
     Waiting,
     /// For good. Why.
     Stopped(String),
+}
+
+/// What tells an answer to our question from a key or a click that was meant for something else.
+#[derive(Default)]
+pub struct Care {
+    /// When the question was first drawn.
+    shown: Cell<Option<Instant>>,
+    /// The last key.
+    key: Option<Instant>,
+    /// Whether that key itself may answer.
+    counts: bool,
+    /// It was Escape, while the question was open.
+    escape: bool,
+}
+
+impl Care {
+    /// Each key, before anything else sees it. One that is held down gives no answer.
+    pub fn note_key(&mut self, escape: bool, repeat: bool, now: Instant) {
+        self.counts = !repeat && self.is_calm(now);
+        self.escape = escape && !repeat;
+        self.key = Some(now);
+    }
+
+    pub fn note_shown(&self, now: Instant) {
+        self.shown.set(self.shown.get().or(Some(now)));
+    }
+
+    fn is_calm(&self, now: Instant) -> bool {
+        let long_ago = |at: Instant| now.saturating_duration_since(at) >= CALM;
+        self.shown.get().is_some_and(long_ago) && self.key.is_none_or(long_ago)
+    }
+
+    /// Whether a press counts. `clicks` is 0 for one by a key. Escape closes the question at any time.
+    pub fn takes(&self, closes: bool, clicks: u32, now: Instant) -> bool {
+        self.is_calm(now) || clicks == 0 && (self.counts || closes && self.escape)
+    }
+}
+
+/// The button that has the keyboard: a Space that was meant for something else must not allow it.
+pub const SAFE: &str = "confirm/openide.extensions.deny";
+
+/// Whether this is the question about the folder.
+pub fn is_question(c: &Confirm) -> bool {
+    c.buttons.iter().any(|(_, id)| *id == ALLOW)
 }
 
 #[derive(PartialEq)]
@@ -161,8 +217,11 @@ impl Ext {
             ask_due: false,
             dismissed: HashSet::new(),
             unsaved: HashMap::new(),
+            care: Care::default(),
+            restarting: false,
             restarts: Vec::new(),
             next_start: None,
+            number: 0,
             since: Instant::now(),
             ending: Vec::new(),
             last_id: 0,
@@ -181,11 +240,20 @@ impl Ext {
         self.ask_due |= self.asked.take().is_some();
     }
 
-    /// The user edited the settings file, which so has the last word about these folders.
+    /// What the settings file says now. If that is something else than as an answer was given, it is newer.
     pub fn file_says(&mut self, folders: &BTreeMap<String, bool>) {
-        let says = |f: &Path| f.to_str().is_some_and(|f| folders.contains_key(f));
-        self.unsaved.retain(|f, _| !says(f));
+        self.unsaved.retain(|f, (_, was)| says(folders, f) == *was);
     }
+
+    /// The same as the user saved the file as a text: a yes that is not in it was seen not to be.
+    pub fn user_says(&mut self, folders: &BTreeMap<String, bool>) {
+        self.unsaved.retain(|_, (allowed, _)| !*allowed);
+        self.file_says(folders);
+    }
+}
+
+fn says(folders: &BTreeMap<String, bool>, folder: &Path) -> Option<bool> {
+    folder.to_str().and_then(|f| folders.get(f)).copied()
 }
 
 impl Ide {
@@ -200,36 +268,40 @@ impl Ide {
     /// Starts the host, stops it, or sees to it that the user is asked: whatever fits now. Nothing else starts one.
     /// Never call it for what an agent, a search or a language server did.
     pub fn check_extensions(&mut self) {
-        self.check_extensions_at(Instant::now());
+        self.check_extensions_at(Instant::now(), false);
     }
 
-    fn check_extensions_at(&mut self, now: Instant) {
+    /// `listed`: the store has just read what is installed.
+    fn check_extensions_at(&mut self, now: Instant, listed: bool) {
         // Without the settings nobody knows which extensions are disabled.
         if self.cfg_error.is_some() || !self.ext.installed.iter().any(|e| e.has_code) {
             self.stop_host();
             self.ext.ask_due = false;
             return;
         }
-        let runs = self.may_run();
+        let mut runs = self.may_run();
         let due = self.ext.state == State::Waiting && self.ext.next_start.is_none();
         if runs.is_some() && runs == self.ext.runs && !due {
             return;
         }
         let was = self.ext.runs.take();
         self.stop_host();
-        if !self.read_extension_settings() {
-            return;
+        self.ext.ending.retain(|t| !t.is_finished());
+        // Not each time that it looks whether the old host is gone.
+        if runs.is_none() || self.ext.ending.is_empty() {
+            if !self.read_extension_settings() {
+                return;
+            }
+            runs = self.may_run();
+            self.ext.ask_due = self.must_ask();
         }
-        let runs = self.may_run();
         if runs.is_none() || runs != was {
             self.ext.restarts.clear();
         }
-        self.ext.ask_due = self.must_ask();
         // The list that comes after a change calls this again.
         if runs.is_none() || self.ext.changing.is_some() {
             return;
         }
-        self.ext.ending.retain(|t| !t.is_finished());
         if !self.ext.ending.is_empty() {
             self.ext.runs = runs;
             self.ext.state = State::Waiting;
@@ -246,6 +318,13 @@ impl Ide {
                 return;
             }
         };
+        // Another window may have uninstalled one. `pump_ext` goes on from here.
+        if let Some(store) = self.ext.store.as_ref().filter(|_| !listed) {
+            store.send(Job::List);
+            self.ext.runs = runs;
+            self.ext.state = State::Waiting;
+            return;
+        }
         let data = self.cfg_path.with_file_name(DATA);
         let launch = Launch {
             runtime,
@@ -257,6 +336,7 @@ impl Ide {
             scrub_env: self.key_envs(),
         };
         self.ext.host = Some((self.ext.start)(launch, self.wake_handle()));
+        self.ext.number += 1;
         self.ext.runs = runs;
         self.ext.state = State::Starting;
         self.ext.since = now;
@@ -279,6 +359,7 @@ impl Ide {
         self.cfg_was.disabled_extensions = disk.disabled_extensions;
         self.cfg_was.extension_folders = disk.extension_folders.clone();
         self.cfg.extension_folders = disk.extension_folders;
+        self.ext.file_says(&self.cfg.extension_folders);
         true
     }
 
@@ -323,27 +404,30 @@ impl Ide {
 
     /// `None` if the user was not asked, or did not answer. `folder` is the real path.
     fn extensions_allowed(&self, folder: &Path) -> Option<bool> {
-        let saved = &self.cfg.extension_folders;
-        let saved = || folder.to_str().and_then(|f| saved.get(f));
         // This answer is newer than what is saved.
-        self.ext.unsaved.get(folder).or_else(saved).copied()
+        let unsaved = self.ext.unsaved.get(folder).map(|(allowed, _)| *allowed);
+        unsaved.or_else(|| says(&self.cfg.extension_folders, folder))
+    }
+
+    fn shows_question(&self) -> bool {
+        matches!(&self.overlay, Overlay::Confirm(c) if is_question(c))
     }
 
     fn ask_extensions(&mut self) {
         self.ext.ask_due = false;
         self.ext.asked.clone_from(&self.folder);
+        self.ext.care.shown.set(None);
+        self.ext.care.escape = false;
         self.overlay = Overlay::Confirm(Confirm {
             message: "Run extensions in this folder? They can read and change your files and start programs.".into(),
             buttons: vec![
-                ("Run Extensions", "openide.extensions.allow"),
-                ("Not in This Folder", "openide.extensions.deny"),
+                ("Run Extensions", ALLOW),
+                ("Not in This Folder", DENY),
             ],
             // It comes by itself, wherever the user is.
             focus: self.back,
         });
-        // A Space that was meant for something else must not allow it.
-        self.effects
-            .push(Effect::Focus("confirm/openide.extensions.deny"));
+        self.effects.push(Effect::Focus(SAFE));
     }
 
     pub fn answer_extensions(&mut self, allow: bool) {
@@ -354,7 +438,13 @@ impl Ide {
             if self.remember_answer(&folder, allow, |c| &mut c.extension_folders) {
                 self.ext.unsaved.remove(&folder);
             } else {
-                self.ext.unsaved.insert(folder, allow);
+                let disk = Config::load(&self.cfg_path);
+                let disk = disk.map(|c| c.extension_folders);
+                let was = says(
+                    disk.as_ref().unwrap_or(&self.cfg.extension_folders),
+                    &folder,
+                );
+                self.ext.unsaved.insert(folder, (allow, was));
             }
             self.check_extensions();
         }
@@ -373,8 +463,43 @@ impl Ide {
 
     /// Asks again about the open folder. Until there is an answer nothing runs.
     pub fn ask_about_extensions(&mut self) {
+        if self.folder.is_none() {
+            return self.add_notice(
+                "No folder is open. Without one extensions run, and there is nothing to ask."
+                    .into(),
+            );
+        }
         self.ext.ask_due = true;
         self.check_extensions();
+        self.say_why_off();
+    }
+
+    /// After a command of the user that can do nothing.
+    fn say_why_off(&mut self) {
+        if self.ext.state != State::Off || self.ext.ask_due {
+            return;
+        }
+        let folder = self.folder.as_deref();
+        let why = if let Some(why) = &self.cfg_error {
+            why.clone()
+        } else if self.ext.installed.is_empty() {
+            match self.ext.left_out.first() {
+                Some(why) => format!("No extension is installed that can be used. {why}"),
+                None => "No extension is installed.".into(),
+            }
+        } else if self.extensions_with_code().next().is_none() {
+            "No extension that is installed and enabled has anything to run.".into()
+        } else if folder.is_some_and(is_on_network) {
+            "Extensions do not run in a network folder.".into()
+        } else if folder.is_some_and(|f| self.extensions_allowed(f) == Some(false)) {
+            "Extensions may not run in this folder. Run \"Change Extension Permission for This Folder\" to change that.".into()
+        } else {
+            // There is no runtime, which `check_extensions` said.
+            return;
+        };
+        if !self.notice.as_ref().is_some_and(|said| said.contains(&why)) {
+            self.add_notice(why);
+        }
     }
 
     pub fn restart_extensions(&mut self) {
@@ -382,7 +507,16 @@ impl Ide {
         if let Some(folder) = &self.folder {
             self.ext.dismissed.remove(folder);
         }
+        self.ext.told = false;
+        // Also if there was nothing the last time. `pump_ext` goes on from here.
+        if let Some(store) = &self.ext.store {
+            store.send(Job::List);
+            self.ext.restarting = true;
+            self.ext.state = State::Waiting;
+            return;
+        }
         self.check_extensions();
+        self.say_why_off();
     }
 
     /// After `extension_folders` changed: the user may have taken the folder out. Starts nothing.
@@ -397,7 +531,7 @@ impl Ide {
     pub fn leave_extensions(&mut self) {
         self.stop_host();
         self.ext.ask_due = false;
-        if self.ext.asked.take().is_some() {
+        if self.ext.asked.take().is_some() && self.shows_question() {
             self.overlay = Overlay::None;
         }
     }
@@ -447,12 +581,40 @@ impl Ide {
             self.ext.state = State::Waiting;
             return;
         }
+        self.stay_stopped(why);
+    }
+
+    /// Until the user tries again, or something changes.
+    fn stay_stopped(&mut self, why: &str) {
         let why = short(why);
         let why = why.trim_end_matches('.');
         self.ext.state = State::Stopped(why.into());
         self.add_notice(format!(
             "Extensions stopped: {why}. Run \"Restart Extension Host\" to try again."
         ));
+    }
+
+    /// What was known to be installed stays, and nothing starts. A host that runs goes on.
+    /// `changed`: it was to be the end of a change.
+    fn list_failed(&mut self, why: &str, changed: bool) {
+        let restarting = std::mem::take(&mut self.ext.restarting);
+        // A build without extensions has no other list, which is news only to who asks.
+        if cfg!(not(feature = "extensions")) {
+            self.stop_host();
+            if restarting {
+                self.add_notice(why.into());
+            }
+            return;
+        }
+        let awaited = restarting
+            || self.ext.state == State::Waiting
+            || self.ext.installed.is_empty()
+            || changed && self.may_run().is_some();
+        if awaited && self.ext.host.is_none() {
+            self.stop_host();
+            self.ext.runs = self.may_run();
+            self.stay_stopped(why);
+        }
     }
 
     /// Takes in what the store and the host sent.
@@ -467,9 +629,10 @@ impl Ide {
             return hit;
         };
         let (said, more) = host.take(MOST);
+        let number = self.ext.number;
         for m in said {
-            // Stopped by one before this: the rest does not count.
-            if self.ext.host.is_none() {
+            // Stopped by one before this, and maybe another started: the rest does not count.
+            if self.ext.host.is_none() || self.ext.number != number {
                 break;
             }
             match m {
@@ -541,13 +704,17 @@ impl Ide {
     pub fn tick_ext(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let mut hit = false;
         if self.ext.next_start.take_if(|at| *at <= now).is_some() {
-            self.check_extensions_at(now);
+            self.check_extensions_at(now, false);
             hit = true;
         }
         let late = self.ext.since + START_TIME;
         if self.ext.state == State::Starting && late <= now {
             self.host_closed("it did not start in time", now);
             hit = true;
+        }
+        // Another question or a list took its place.
+        if self.ext.asked.is_some() && !self.shows_question() {
+            self.ext.ask_again();
         }
         // One at a time. As the other closes, this runs again.
         if self.ext.ask_due && !self.has_overlay() {
@@ -591,6 +758,7 @@ impl Ide {
         self.ext.installed = extensions;
         let (host, fake) = Host::fake();
         self.ext.host = Some(host);
+        self.ext.number += 1;
         self.ext.runs = self.may_run();
         assert!(self.ext.runs.is_some(), "nothing in them to run");
         self.ext.state = State::Starting;
@@ -624,10 +792,9 @@ mod tests {
     use super::*;
     use crate::app::on_close_request;
     use crate::commands::{Commands, PLACES};
-    use crate::testing::{Fixture, live_window, window};
+    use crate::testing::{Fixture, click, live_window, window};
 
-    pub(super) const ALLOW: &str = "openide.extensions.allow";
-    const DENY: &str = "openide.extensions.deny";
+    const CHANGE: &str = "openide.extensions.changeFolder";
     const CANCEL: &str = "openide.confirm.cancel";
     const RESTART: &str = "workbench.action.restartExtensionHost";
 
@@ -678,6 +845,8 @@ mod tests {
         ide.ext.start = fake_start;
         ide.ext.find = || Ok(RuntimeDir { root: "".into() });
         ide.ext.installed = extensions;
+        // It would list what is there.
+        ide.ext.store = None;
         ide.check_extensions();
         tick(ide);
     }
@@ -779,11 +948,19 @@ mod tests {
     fn an_app_without_extensions_is_as_before() {
         for extensions in [vec![], vec![extension("me.theme", false)]] {
             let mut f = with(extensions);
-            for id in ["openide.extensions.changeFolder", RESTART] {
+            assert!(!f.asks() && f.ide.notice.is_none() && count_starts() == 0);
+            let none = f.ide.ext.installed.is_empty();
+            for id in [CHANGE, RESTART] {
+                f.ide.notice = None;
                 f.run(id);
                 tick(&mut f.ide);
+                let said = match none {
+                    true => "No extension is installed.",
+                    false => "No extension that is installed and enabled has anything to run.",
+                };
+                assert_eq!(notice(&f.ide), said);
             }
-            assert!(!f.asks() && f.ide.notice.is_none() && count_starts() == 0);
+            assert!(!f.asks() && count_starts() == 0);
             assert_eq!(f.ide.extension_status(), None);
             assert_eq!(f.ide.tick_ext(Instant::now()), (false, None));
         }
@@ -802,8 +979,8 @@ mod tests {
             // Another program did it: seen at the next start of a host.
             fs::write(&f.ide.cfg_path, "{").unwrap();
             f.run(RESTART);
-            assert!(notice(&f.ide).contains("Could not read"));
             tick(&mut f.ide);
+            assert!(notice(&f.ide).contains("Could not read"));
             assert!(f.ide.ext.host.is_none() && f.ide.ext.state == State::Off);
             assert!(!f.asks() && f.ide.extension_status().is_none());
             fs::write(&f.ide.cfg_path, "{}").unwrap();
@@ -839,19 +1016,32 @@ mod tests {
             tick(&mut f.ide);
             assert!(!f.asks() && count_starts() == 0);
             assert_eq!(f.ide.extension_status(), None);
+            assert!(notice(&f.ide).contains("Change Extension Permission for This Folder"));
         }
         // Until the user wants to be asked.
-        f.run("openide.extensions.changeFolder");
+        f.run(CHANGE);
         tick(&mut f.ide);
         f.answer(ALLOW);
         assert_eq!(count_starts(), 1);
     }
 
     #[test]
+    fn a_good_save_starts_a_host_that_a_failed_read_stopped() {
+        let mut f = running();
+        let good = fs::read(&f.ide.cfg_path).unwrap();
+        fs::write(&f.ide.cfg_path, "{").unwrap();
+        assert!(!f.ide.save_cfg() && f.ide.ext.host.is_none());
+        fs::write(&f.ide.cfg_path, good).unwrap();
+        assert!(f.ide.save_cfg());
+        tick(&mut f.ide);
+        assert_eq!(count_starts(), 2);
+    }
+
+    #[test]
     fn asking_again_stops_the_host() {
         let mut f = running();
         for (answer, runs) in [(CANCEL, true), (DENY, false)] {
-            f.run("openide.extensions.changeFolder");
+            f.run(CHANGE);
             assert!(f.ide.ext.host.is_none());
             tick(&mut f.ide);
             f.ide.check_extensions();
@@ -919,10 +1109,12 @@ mod tests {
                     cfg.save(&f.ide.cfg_path).unwrap();
                 }
                 prepare(&mut f.ide, one());
-                f.run("openide.extensions.changeFolder");
+                f.run(CHANGE);
                 tick(&mut f.ide);
                 assert!(!f.asks() && count_starts() == 0);
                 assert_eq!(f.ide.extension_status().unwrap(), "Extensions off");
+                let said = "Extensions do not run in a network folder.";
+                assert_eq!(notice(&f.ide), said);
             }
         }
     }
@@ -957,14 +1149,164 @@ mod tests {
         let at = std::cell::Cell::new(false);
         rt.update(|_, tx| at.set(tx.focus_within("confirm/openide.extensions.deny")));
         assert!(at.get());
-        rt.key(KeyEvent {
+        let now = Instant::now();
+        rt.state.ext.care.shown.set(Some(now));
+        let space = || KeyEvent {
             key: Key::Text(" ".into()),
+            mods: Mods::NONE,
+        };
+        rt.key(space());
+        rt.frame(0.3);
+        click(&mut rt, "confirm/openide.extensions.allow");
+        assert_eq!(count_starts(), 0);
+        let folders = Config::load(&rt.state.cfg_path).unwrap().extension_folders;
+        assert!(folders.is_empty() && matches!(rt.state.overlay, Overlay::Confirm(_)));
+        // Once the user has seen it.
+        let before = now.checked_sub(CALM).unwrap();
+        rt.state.ext.care.shown.set(Some(before));
+        rt.state.ext.care.key = Some(before);
+        rt.key(space());
+        rt.frame(0.3);
+        assert!(matches!(rt.state.overlay, Overlay::None));
+        let folders = Config::load(&rt.state.cfg_path).unwrap().extension_folders;
+        assert!(folders.len() == 1 && folders.values().all(|allowed| !allowed));
+        // Escape needs no time.
+        rt.update(|s, _| {
+            s.ask_about_extensions();
+            tick(s);
+        });
+        rt.frame(0.3);
+        assert!(matches!(rt.state.overlay, Overlay::Confirm(_)));
+        let key = Key::Escape;
+        rt.key(KeyEvent {
+            key,
             mods: Mods::NONE,
         });
         rt.frame(0.3);
-        assert_eq!(count_starts(), 0);
-        let folders = Config::load(&rt.state.cfg_path).unwrap().extension_folders;
-        assert!(folders.values().all(|allowed| !allowed));
+        assert!(matches!(rt.state.overlay, Overlay::None) && count_starts() == 0);
+    }
+
+    #[test]
+    fn an_answer_counts_once_the_user_can_have_read_the_question() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // One that is not drawn yet takes none.
+        let mut care = Care::default();
+        assert!(!care.takes(false, 1, at(9000)));
+        care.note_shown(at(1000));
+        care.note_shown(at(1400)); // each frame
+        assert!(!care.takes(false, 1, at(1499)) && care.takes(false, 1, at(1500)));
+
+        // A key that comes long enough after the one before it, and is no repeat.
+        let mut key = |ms, repeat| {
+            care.note_key(false, repeat, at(ms));
+            care.takes(false, 0, at(ms))
+        };
+        assert!(!key(1300, false) && !key(1500, false) && !key(1999, false));
+        assert!(key(2499, false) && !key(2600, false) && !key(9000, true));
+        // Nor does a click so soon after a key.
+        assert!(!care.takes(false, 1, at(9499)) && care.takes(false, 1, at(9500)));
+
+        // Escape closes it at once, and only that.
+        let mut care = Care::default();
+        care.note_shown(at(0));
+        care.note_key(true, false, at(1));
+        assert!(care.takes(true, 0, at(1)) && !care.takes(false, 0, at(1)));
+        assert!(!care.takes(true, 1, at(1)));
+        care.note_key(false, false, at(2));
+        assert!(!care.takes(true, 0, at(2)));
+        // Held down since it closed something else.
+        care.note_key(true, true, at(3));
+        assert!(!care.takes(true, 0, at(3)));
+    }
+
+    /// What another window uninstalled does not start here.
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn a_start_lists_what_is_installed_again() {
+        let mut f = with(vec![]);
+        let dir = f.ide.cfg_path.with_file_name("extensions");
+        let installed = crate::testing::install_hello(&dir);
+        f.ide.list_extensions();
+        crate::testing::poll_until(&mut f.ide, |s| !s.ext.installed.is_empty());
+        assert_eq!(f.ide.ext.installed[0].id, installed[0].id);
+        tick(&mut f.ide);
+        f.answer(ALLOW);
+        assert_eq!((count_starts(), &f.ide.ext.state), (0, &State::Waiting));
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(starts(), (1, vec!["openide.hello".to_owned()]));
+        fs::write(dir.join("extensions.json"), "[]").unwrap();
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.installed.is_empty());
+        tick(&mut f.ide);
+        assert!(count_starts() == 1 && f.ide.ext.state == State::Off);
+        // Installed again there: the user can start it without starting the app again.
+        crate::testing::install_hello(&dir);
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(starts(), (2, vec!["openide.hello".to_owned()]));
+    }
+
+    #[cfg(not(feature = "extensions"))]
+    #[test]
+    fn a_build_without_extensions_says_so_only_when_asked() {
+        let mut ide = Fixture::new(&[]).ide;
+        ide.list_extensions();
+        let start = Instant::now();
+        while !ide.pump_ext() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((notice(&ide), ide.extension_status()), ("", None));
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.notice.is_some());
+        assert!(notice(&ide).contains("has no extension support"));
+        assert_eq!(ide.extension_status(), None);
+    }
+
+    #[cfg(feature = "extensions")]
+    #[test]
+    fn a_list_that_cannot_be_read_once_does_not_turn_extensions_off() {
+        let mut f = with(vec![]);
+        let dir = f.ide.cfg_path.with_file_name("extensions");
+        crate::testing::install_hello(&dir);
+        f.ide.list_extensions();
+        crate::testing::poll_until(&mut f.ide, |s| !s.ext.installed.is_empty());
+        tick(&mut f.ide);
+        f.answer(ALLOW);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        let list = dir.join("extensions.json");
+        let good = fs::read(&list).unwrap();
+        fs::write(&list, "{").unwrap();
+        f.run(RESTART);
+        let stopped = |s: &Ide| matches!(s.ext.state, State::Stopped(_));
+        crate::testing::poll_until(&mut f.ide, stopped);
+        assert_eq!(
+            notice(&f.ide),
+            "Extensions stopped: The list of extensions, extensions.json, cannot be read. Run \"Restart Extension Host\" to try again."
+        );
+        assert_eq!(f.ide.extension_status().unwrap(), "Extensions stopped");
+        assert_eq!(f.ide.ext.installed.len(), 1);
+        // Nothing but the user tries again.
+        assert!(f.ide.save_cfg());
+        tick(&mut f.ide);
+        assert!(stopped(&f.ide) && count_starts() == 1);
+        fs::write(&list, &good).unwrap();
+        f.run(RESTART);
+        crate::testing::poll_until(&mut f.ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 2);
+
+        // The same for the first list of the app.
+        fs::write(&list, "{").unwrap();
+        let mut ide = Ide::new(f.ide.cfg_path.clone());
+        ide.ext.start = fake_start;
+        ide.ext.find = f.ide.ext.find;
+        ide.open_start(None);
+        crate::testing::poll_until(&mut ide, stopped);
+        fs::write(&list, &good).unwrap();
+        assert!(Commands::run(&mut ide, RESTART));
+        crate::testing::poll_until(&mut ide, |s| s.ext.host.is_some());
+        assert_eq!(count_starts(), 3);
     }
 
     #[test]
@@ -1094,7 +1436,7 @@ mod tests {
             f.ide.overlay = Overlay::None;
             cfg.save(&f.ide.cfg_path).unwrap();
             f.ide.load_cfg();
-            f.run("openide.extensions.changeFolder");
+            f.run(CHANGE);
             tick(&mut f.ide);
             STARTED.take();
             // Settings are written there first.
@@ -1106,10 +1448,10 @@ mod tests {
             f.run(RESTART);
             tick(&mut f.ide);
             assert!(!f.asks() && count_starts() == 2 * runs);
-            // What the user writes in the file comes later.
+            // The user saves the file as it is: a no stays, and a yes that is not in it goes.
             f.ide.load_cfg();
             tick(&mut f.ide);
-            assert_eq!(f.ide.ext.host.is_some(), runs == 0);
+            assert!(!f.asks() && f.ide.ext.host.is_none());
         }
     }
 
@@ -1195,12 +1537,17 @@ mod tests {
         let old = std::thread::spawn(move || ended.recv().unwrap_or_default());
         f.ide.ext.ending.push(old);
         f.run(RESTART);
+        // Nor does it read the settings for that.
+        let good = fs::read(&f.ide.cfg_path).unwrap();
+        fs::write(&f.ide.cfg_path, "{").unwrap();
         for seconds in 1..4 {
             let now = Instant::now() + Duration::from_secs(seconds);
             let (_, next) = f.ide.tick_ext(now);
             assert_eq!(next, Some(now + LOOK));
             assert_eq!((count_starts(), &f.ide.ext.state), (1, &State::Waiting));
         }
+        assert_eq!(f.ide.cfg_error, None);
+        fs::write(&f.ide.cfg_path, good).unwrap();
         end.send(()).unwrap();
         tick_at(&mut f.ide, Duration::from_secs(5));
         assert_eq!(count_starts(), 2);
@@ -1249,10 +1596,12 @@ mod tests {
         assert_eq!(f.ide.extension_status().unwrap(), "Extensions off");
         f.ide.notice = None;
         f.ide.check_extensions();
-        f.run(RESTART);
         f.ide.close_folder();
         tick(&mut f.ide);
         assert!(f.ide.notice.is_none() && count_starts() == 0);
+        // But to the user who asks for it.
+        f.run(RESTART);
+        assert_eq!(notice(&f.ide), said);
     }
 
     #[test]
@@ -1336,5 +1685,116 @@ mod tests {
         rt.update(|s, _| drop(s.attach_fake_host(one())));
         rt.frame(0.3);
         assert_eq!(shown(&rt).as_deref(), Some("Extensions starting"));
+    }
+
+    /// Whether the settings file can be written: settings are written there first.
+    fn writable(f: &Fixture, on: bool) {
+        let temp = f.ide.cfg_path.with_extension("json.tmp");
+        if on {
+            fs::remove_dir(temp).unwrap();
+        } else {
+            fs::create_dir(temp).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_later_no_in_the_file_beats_a_yes_that_was_not_saved() {
+        // As the next start and as we save something.
+        for restart in [true, false] {
+            let mut f = with(one());
+            writable(&f, false);
+            f.answer(ALLOW);
+            assert!(f.ide.ext.host.is_some());
+            writable(&f, true);
+            // The file goes on saying nothing.
+            f.run(RESTART);
+            tick(&mut f.ide);
+            assert!(f.ide.ext.host.is_some());
+            // Another window.
+            let mut other = saved(&f);
+            other.extension_folders.insert(folder(&f), false);
+            other.save(&f.ide.cfg_path).unwrap();
+            if restart {
+                f.run(RESTART);
+            } else {
+                assert!(f.ide.save_cfg());
+            }
+            tick(&mut f.ide);
+            assert!(f.ide.ext.host.is_none() && !f.asks(), "{restart}");
+            assert_eq!(saved(&f).extension_folders, [(folder(&f), false)].into());
+        }
+    }
+
+    #[test]
+    fn the_user_takes_a_yes_away_that_was_not_saved() {
+        let mut f = with(one());
+        writable(&f, false);
+        f.answer(ALLOW);
+        assert!(f.ide.ext.host.is_some());
+        writable(&f, true);
+        fs::write(&f.ide.cfg_path, "{}").unwrap();
+        f.ide.load_cfg();
+        tick(&mut f.ide);
+        assert!(f.ide.ext.host.is_none() && f.asks());
+    }
+
+    #[test]
+    fn without_a_folder_there_is_no_permission_to_change() {
+        let mut f = running();
+        f.ide.close_folder();
+        tick(&mut f.ide);
+        f.run(CHANGE);
+        tick(&mut f.ide);
+        assert!(!f.asks() && f.ide.ext.host.is_some());
+        assert!(notice(&f.ide).contains("No folder is open"));
+    }
+
+    #[test]
+    fn a_question_that_another_took_the_place_of_comes_again() {
+        let mut f = with(one());
+        let other = || {
+            Overlay::Confirm(Confirm {
+                message: "Other?".into(),
+                buttons: vec![("Cancel", CANCEL)],
+                focus: crate::app::EDITOR,
+            })
+        };
+        f.ide.overlay = other();
+        tick(&mut f.ide);
+        // The answer to that one is none to ours.
+        f.answer(CANCEL);
+        tick(&mut f.ide);
+        assert!(f.ide.ext.dismissed.is_empty());
+        f.answer(ALLOW);
+        assert_eq!(count_starts(), 1);
+
+        // Nor does another folder take away what is not ours.
+        let mut f = with(one());
+        f.ide.overlay = other();
+        let next = f.dir.path().join("other");
+        fs::create_dir(&next).unwrap();
+        f.ide.open_folder(next);
+        assert!(f.asks() && f.ide.ext.asked.is_none());
+    }
+
+    #[test]
+    fn the_end_of_an_old_host_does_not_stop_the_new_one() {
+        let mut f = running();
+        let restart = |s: &mut Ide, _: Result<Value, String>| {
+            s.restart_extensions();
+            tick(s);
+            assert_eq!(count_starts(), 2);
+        };
+        assert!(
+            f.ide
+                .call_host("ExtHostCommands", "$x", vec![], Box::new(restart))
+        );
+        let result = Ok(Value::Null);
+        say(FromHost::Reply { id: 1, result });
+        say(FromHost::Ready);
+        say(FromHost::Closed("old".into()));
+        f.ide.pump_ext();
+        assert_eq!(f.ide.ext.state, State::Starting);
+        assert!(f.ide.ext.host.is_some() && f.ide.ext.restarts.is_empty());
     }
 }
