@@ -30,6 +30,8 @@ const KEY_DROPPED: &str = "Key not saved: correct the base URL first, then paste
 
 const SAVING: &str = "Saving what was typed in Settings.";
 const SAVED: &str = "What was typed in Settings is saved. Close the window again.";
+const KEY_WAITS: &str = "Waiting for the change to the stored key.";
+const KEY_DONE: &str = "The change to the stored key is done.";
 const NOT_ADDED: &str =
     "This provider is not added yet. Press Add, or close the window again to drop it.";
 const NO_ANSWER: &str = "The system's credential store does not answer, so what was changed about a \
@@ -79,7 +81,7 @@ pub struct Settings {
     /// How many jobs that change the credential store have not answered yet.
     writing: usize,
     /// The window closes once they have, or stays after this time. And whether the user has already
-    /// said not to save the documents.
+    /// said not to save the documents, and has neither edited nor saved one since.
     pub closing: Option<(Instant, bool)>,
     /// They took too long: the next close does not wait.
     given_up: bool,
@@ -514,12 +516,24 @@ impl Ide {
         for doc in &mut self.docs {
             doc.edited = None;
         }
-        self.notice = Some(SAVING.into());
+        self.notice = Some(KEY_WAITS.into());
         true
+    }
+
+    /// The user saves after all, which may fail or ask something: the documents are asked about again
+    /// before the window closes.
+    pub fn wants_saved(&mut self) {
+        if let Some((_, said_no)) = &mut self.settings.closing {
+            *said_no = false;
+        }
     }
 
     /// Ends that wait if it was too long. Whether it did, and when it will.
     pub fn end_key_wait(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        // Now, as auto save clears it.
+        if self.docs.iter().any(|d| d.edited.is_some()) {
+            self.wants_saved();
+        }
         let s = &mut self.settings;
         match s.closing {
             Some((until, _)) if until <= now => {
@@ -534,19 +548,20 @@ impl Ide {
 
     /// The key thread has written all it was to write.
     fn keys_written(&mut self) {
-        if let Some(said) = &mut self.notice
-            && [SAVING, NO_ANSWER].contains(&said.as_str())
-        {
-            *said = SAVED.into();
+        match self.notice.as_deref() {
+            Some(SAVING) => self.notice = Some(SAVED.into()),
+            Some(KEY_WAITS | NO_ANSWER) => self.notice = Some(KEY_DONE.into()),
+            _ => {}
         }
-        let Some((_, unsaved)) = self.settings.closing.take() else {
+        let Some((_, said_no)) = self.settings.closing.take() else {
             return;
         };
-        // What was typed since, in Settings or in a file, is a reason to stay.
-        if self.typed_in_settings() {
+        // What the user has begun since is a reason to stay. In Settings only what is typed is.
+        let free = matches!(self.overlay, Overlay::None | Overlay::Settings);
+        if !free || self.typed_in_settings() || self.refuse_unfinished() {
             return;
         }
-        if unsaved && self.docs.iter().all(|d| d.edited.is_none()) {
+        if said_no && self.docs.iter().all(|d| d.edited.is_none()) {
             self.effects.push(Effect::CloseWindow);
         } else {
             self.close_window();
@@ -1616,11 +1631,90 @@ mod tests {
         let go = type_key(&mut ide);
         assert!(!closes(&mut ide));
         run(&mut ide, "openide.quit.discard");
+        ide.overlay = Overlay::None;
         ide.run_effects(&mut Tx::default());
         assert!(ide.effects.is_empty());
         drop(go);
         drain_keys(&mut ide);
         assert!(ide.effects.contains(&Effect::CloseWindow));
+    }
+
+    #[test]
+    fn a_closing_window_waits_for_what_the_user_does_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = two();
+        cfg.providers[0].name = "busy close".into();
+        // Closed with an unsaved document and Don't Save, then `act`, then the key is there.
+        let after = |act: &dyn Fn(&mut Ide)| {
+            let mut ide = ide(dir.path(), &cfg);
+            ide.new_untitled();
+            ide.docs[0].text.insert("new");
+            ide.docs[0].edited = Some(Instant::now());
+            ide.open_settings();
+            let go = hold_keys(&ide);
+            ide.forget_key();
+            ide.close_settings();
+            assert!(!closes(&mut ide));
+            ide.overlay = Overlay::None;
+            ide.effects = vec![Effect::CloseWindow];
+            ide.run_effects(&mut Tx::default());
+            // Nothing was typed in Settings.
+            assert_eq!(ide.notice.as_deref(), Some(KEY_WAITS));
+            act(&mut ide);
+            ide.effects.clear();
+            drop(go);
+            drain_keys(&mut ide);
+            ide
+        };
+        let closed = |ide: &Ide| ide.effects.contains(&Effect::CloseWindow);
+        assert!(closed(&after(&|_| ())));
+        // The dialog for its name is open: no question comes under that.
+        let ide = after(&|s| s.save(0, crate::save::Then::Stay));
+        assert!(!closed(&ide) && matches!(ide.overlay, Overlay::None));
+        assert!(ide.docs[0].dirty());
+        let asks = |ide: &Ide, what: &str| match &ide.overlay {
+            Overlay::Confirm(c) => c.message.contains(what),
+            _ => false,
+        };
+        // A save that fails, and one that asks first. That question stays.
+        let sub = dir.path().join("sub");
+        for (fails, what) in [(true, "before closing"), (false, "changed on disk")] {
+            let ide = after(&|s| {
+                std::fs::create_dir(&sub).unwrap();
+                std::fs::write(sub.join("a.txt"), "text").unwrap();
+                s.open_file(&sub.join("a.txt"));
+                s.docs[1].text.insert("new");
+                if fails {
+                    std::fs::remove_dir_all(&sub).unwrap();
+                    std::fs::write(&sub, "").unwrap();
+                } else {
+                    std::fs::write(sub.join("a.txt"), "by another program").unwrap();
+                }
+                s.save_active();
+                assert_eq!(matches!(s.overlay, Overlay::None), fails);
+            });
+            assert!(!closed(&ide) && ide.docs[1].dirty(), "{what}");
+            assert!(asks(&ide, what), "{what}");
+            _ = std::fs::remove_file(&sub);
+        }
+        // Typing, also once auto save has tried to save it.
+        for tried in [false, true] {
+            let ide = after(&|s| {
+                s.docs[0].text.insert("er");
+                s.docs[0].edited = Some(Instant::now());
+                if tried {
+                    s.tick(Instant::now());
+                    s.docs[0].edited = None;
+                }
+            });
+            assert!(!closed(&ide) && asks(&ide, "before closing"), "{tried}");
+        }
+        // A question or a menu stays.
+        let ide = after(&|s| s.overlay = Overlay::Menu("menu/file"));
+        assert!(!closed(&ide) && matches!(ide.overlay, Overlay::Menu(_)));
+        // So does the window while a commit runs.
+        let ide = after(&|s| s.scm.busy = Some("commit"));
+        assert!(!closed(&ide) && matches!(ide.overlay, Overlay::None));
     }
 
     #[test]
@@ -1643,7 +1737,7 @@ mod tests {
         // Late is not never.
         drop(go);
         drain_keys(&mut ide);
-        assert!(ide.notice.as_ref().unwrap().contains("is saved"));
+        assert_eq!(ide.notice.as_deref(), Some(KEY_DONE));
         assert!(!ide.effects.contains(&Effect::CloseWindow));
     }
 

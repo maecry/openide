@@ -1053,6 +1053,7 @@ impl Ide {
     /// Saves, or asks first: where to, if there is no file yet, or whether to at all, if the file
     /// changed on disk since it was read. `then` is what follows once it is known where to.
     pub fn save(&mut self, i: usize, then: Then) {
+        self.wants_saved();
         let doc = &self.docs[i];
         if doc.untitled {
             self.ask_save_as(i, then);

@@ -160,6 +160,7 @@ impl Ide {
     /// Saves every document, and closes them with `close`. Asks about the first that needs it: for an
     /// untitled one its answer goes on with the rest.
     pub fn save_all(&mut self, close: bool) {
+        self.wants_saved();
         if self.refuse_saving() {
             return;
         }
@@ -204,6 +205,8 @@ impl Ide {
         if self.refuse_saving() {
             return;
         }
+        // The window must not close, or ask, under the dialog.
+        self.settings.closing = None;
         let doc = self.docs[i].path.clone();
         // Agents go on while the dialog is open.
         self.following.keep(&doc);
