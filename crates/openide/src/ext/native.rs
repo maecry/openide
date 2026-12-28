@@ -491,6 +491,10 @@ impl MainThread for Link {
     /// In the order in which the app sent them.
     fn flush(&mut self, session: &mut Session) {
         for m in self.sent.try_iter() {
+            // It reads nothing any more, and all that waits can take seconds to write.
+            if session.host.terminated() {
+                return;
+            }
             match m {
                 ToHost::Answer { req, result } => {
                     session.reply(req, result.map_err(|why| error(&why)));
@@ -1120,7 +1124,8 @@ mod tests {
             id: 1,
             service: "ExtHostCommands",
             method: "$executeContributedCommand",
-            args: vec![json!("x".repeat(100_000))],
+            // Slow to write as JSON: what waits when the host is ended must not be written any more.
+            args: vec![json!("\u{1}".repeat(100_000))],
         };
         let mut sent = 0;
         while t.host().send(big()) {
