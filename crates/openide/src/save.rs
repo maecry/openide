@@ -258,7 +258,7 @@ impl Ide {
         let at = self.effects.len();
         match then {
             Then::Stay => {}
-            Then::CloseTab => self.remove_tab(i),
+            Then::CloseTab => self.close_asked(i),
             Then::All { close } => self.save_all(close),
             Then::Quit => self.go_on_quitting(),
         }

@@ -103,6 +103,9 @@ pub struct Ide {
     pub groups: Groups,
     /// The document a tab command or an open question is about, if not the active one.
     pub target: Option<PathBuf>,
+    /// What was in front in the group of a tab that `close_tab` brought up to ask about, and then the
+    /// document the user was in. Both come back once that tab is closed.
+    came_from: Vec<PathBuf>,
     /// What goes on once the question about a file that changed on disk is answered: `Then::All` or
     /// `Then::Quit`.
     pub saving_all: Option<Then>,
@@ -305,6 +308,7 @@ impl Ide {
             active: None,
             groups: Groups::new(),
             target: None,
+            came_from: Vec::new(),
             saving_all: None,
             notice: cfg_error.clone(),
             key_problems: None,
@@ -1168,8 +1172,11 @@ impl Ide {
     /// Closes tab `i`, or shows it and asks first if it has unsaved changes.
     pub fn close_tab(&mut self, i: usize) {
         if self.docs[i].dirty() {
+            self.came_from.clear();
             // The question is about what the user sees.
             if self.active != Some(i) {
+                let fronts = [self.front_of(self.docs[i].group), self.active_doc()];
+                self.came_from = fronts.iter().flatten().map(|d| d.path.clone()).collect();
                 self.unfocus_docs();
                 self.show_tab(i);
             }
@@ -1201,6 +1208,16 @@ impl Ide {
         self.close_if_empty(doc.group);
         if !doc.untitled && !self.following.is_preview(&doc.path) {
             self.closed.push(doc.path);
+        }
+    }
+
+    /// Closes tab `i`, which `close_tab` asked about, and goes back to where the user was.
+    pub fn close_asked(&mut self, i: usize) {
+        self.remove_tab(i);
+        for path in std::mem::take(&mut self.came_from) {
+            if let Some(i) = self.docs.iter().position(|d| d.path == path) {
+                self.bring_to_front(i);
+            }
         }
     }
 
@@ -1314,14 +1331,14 @@ impl Ide {
         self.save(i, Then::CloseTab);
         // Still unsaved after an error, a conflict or without a file, all of which show now.
         if !self.docs[i].dirty() {
-            self.remove_tab(i);
+            self.close_asked(i);
             self.next_wants_server();
         }
     }
 
     pub fn discard_and_close(&mut self) {
         if let Some(i) = self.take_target() {
-            self.remove_tab(i);
+            self.close_asked(i);
             self.next_wants_server();
         }
     }

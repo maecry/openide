@@ -871,6 +871,74 @@ mod tests {
     }
 
     #[test]
+    fn closing_an_unsaved_tab_behind_leaves_the_user_where_they_were() {
+        for how in ["openide.close.save", "openide.close.discard"] {
+            // In the same group: `c` was in front, not `b`, the neighbour of `a`.
+            let mut f = Fixture::new(&["a.txt", "b.txt", "c.txt"]);
+            for file in ["a.txt", "b.txt", "c.txt"] {
+                f.open(file);
+            }
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "b *c", "{how}");
+
+            // In the other group, which shows again what it did.
+            let mut f = two();
+            f.ide.move_to_group(2, 0, None);
+            f.ide.go_to_group(1);
+            assert_eq!(shown(&f.ide), "a b *c | [*d]");
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            assert_eq!(shown(&f.ide), "[*a b c] | *d");
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "b *c | [*d]", "{how}");
+
+            // The last of its group, which closes.
+            let mut f = Fixture::new(&["a.txt", "b.txt"]);
+            f.open("a.txt");
+            f.open("b.txt");
+            f.run(SPLIT);
+            type_into(&mut f, 0);
+            f.ide.close_tab(0);
+            assert_eq!(shown(&f.ide), "[*a] | *b");
+            f.answer(how);
+            assert_eq!(shown(&f.ide), "*b", "{how}");
+        }
+        // One without a file, which a dialog gives a name.
+        let mut f = Fixture::new(&["a.txt", "b.txt"]);
+        f.run("workbench.action.files.newUntitledFile");
+        f.open("a.txt");
+        f.open("b.txt");
+        type_into(&mut f, 0);
+        let doc = f.ide.docs[0].path.clone();
+        f.ide.close_tab(0);
+        f.answer("openide.close.save");
+        let to = f.path("n.txt");
+        f.ide.save_as(&doc, &to, crate::save::Then::CloseTab);
+        assert_eq!(shown(&f.ide), "a *b");
+    }
+
+    #[test]
+    fn typing_goes_on_after_an_unsaved_tab_behind_closed() {
+        let mut f = two();
+        type_into(&mut f, 0);
+        let mut rt = live_window(f.ide);
+        ctrl(&mut rt, '2');
+        assert!(in_group(&mut rt, 1));
+        rt.update(|s, tx| {
+            s.target = Some(s.docs[0].path.clone());
+            run_command(s, CLOSE, tx);
+        });
+        rt.frame(0.3);
+        click(&mut rt, "confirm/openide.close.discard");
+        assert!(in_group(&mut rt, 1));
+        assert_eq!(shown(&rt.state), "*b | [c *d]");
+        typed(&mut rt, "x");
+        assert_eq!(texts(&rt), ["", "", "x"]);
+    }
+
+    #[test]
     fn what_goes_to_the_recycle_bin_closes_in_its_group_only() {
         let mut f = two();
         type_into(&mut f, 1);
