@@ -722,6 +722,10 @@ impl Ide {
                     // That one makes a notice.
                     hit |= method == "$onExtensionActivationError" || self.shows_output();
                 }
+                FromHost::Kept(said) => {
+                    self.kept.push(said);
+                    hit = true;
+                }
                 FromHost::Log(line) => {
                     self.log_host("", &line, false);
                     hit |= self.shows_output();

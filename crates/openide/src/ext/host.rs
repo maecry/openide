@@ -49,6 +49,8 @@ pub enum FromHost {
         result: Result<Value, String>,
     },
     Log(String),
+    /// From the session itself: a file that a write left beside the settings, for the user.
+    Kept(String),
     /// The last one. Why, for the user: what follows "Extensions stopped: ", without a full stop.
     Closed(String),
 }

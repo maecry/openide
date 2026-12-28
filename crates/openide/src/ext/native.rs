@@ -269,9 +269,8 @@ fn begin(
     let mut missing = Missing::default();
     let send = move |call| forward(call, &to_app, &reply, &mut missing);
     session.forward(path, send, replies);
-    let mut settings = UserSettings::new(&launch.data, &extensions);
-    let (_, wrong) = settings.read(&launch.editor);
-    wrong
+    let (settings, lines) = UserSettings::new(&launch.data, &extensions, &launch.editor);
+    lines
         .into_iter()
         .for_each(|line| ui.say(FromHost::Log(line)));
     let shared = settings.shared();
@@ -511,7 +510,11 @@ impl Link {
             return Err("The value of the setting is too large, or not one that JSON has".into());
         }
         // The extension may look at the setting as soon as it has the answer.
-        if let Some(change) = self.settings.update(method, args)? {
+        let done = self.settings.update(method, args);
+        for said in self.settings.kept.drain(..) {
+            self.ui.say(FromHost::Kept(said));
+        }
+        if let Some(change) = done? {
             tell_settings(session, change);
         }
         Ok(Reply::Empty)
@@ -1389,13 +1392,18 @@ mod tests {
     #[test]
     fn a_death_during_an_update_is_seen() {
         let calls = json!([update(2, "fake.port", json!(1))]);
-        let t = with_settings(None, json!({ "exit_on_ack": true, "calls": calls }));
+        let t = with_settings(None, json!({ "exit_on": CHANGED, "calls": calls }));
         t.ready();
         assert_eq!(t.closed(), "it ended by itself");
-        // The file is as it was, or whole.
-        if let Ok(text) = fs::read_to_string(settings_file(&t)) {
-            assert!(serde_json::from_str::<Value>(&text).is_ok(), "{text}");
-        }
+        // The update had arrived, and its answer was still to come.
+        assert_eq!(t.request(CHANGED)[1]["keys"], json!(["fake.port"]));
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert!(!log.contains("{\"reply\":"));
+        let text = fs::read_to_string(settings_file(&t)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "fake.port": 1 })
+        );
     }
 
     #[test]
