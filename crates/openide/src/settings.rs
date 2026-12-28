@@ -30,6 +30,8 @@ const KEY_DROPPED: &str = "Key not saved: correct the base URL first, then paste
 
 const SAVING: &str = "Saving what was typed in Settings.";
 const SAVED: &str = "What was typed in Settings is saved. Close the window again.";
+const NOT_ADDED: &str =
+    "This provider is not added yet. Press Add, or close the window again to drop it.";
 const NO_ANSWER: &str = "The system's credential store does not answer, so what was changed about a \
     key may not be saved. Close the window again to close it all the same.";
 
@@ -221,14 +223,10 @@ impl Ide {
         self.effects.push(Effect::Focus("settings/preset-trigger"));
     }
 
-    fn pick_preset(&mut self, preset: &str) {
-        let (name, url) = PRESETS
-            .iter()
-            .find(|p| p.0 == preset)
-            .copied()
-            .unwrap_or_default();
+    fn pick_preset(&mut self, chosen: &str) {
+        let (name, url) = preset(chosen);
         let s = &mut self.settings;
-        s.preset = preset.to_owned();
+        s.preset = chosen.to_owned();
         s.name = TextEdit::new(name);
         s.url = TextEdit::new(url);
         s.error = None;
@@ -373,8 +371,14 @@ impl Ide {
     }
 
     /// The window is to close. If something that is not saved yet is typed for a provider, this closes
-    /// the page in place of the window, which saves it or says why not.
+    /// the page in place of the window, which saves it or says why not. A form for a new provider,
+    /// which only Add saves, stays and says so, once.
     pub fn typed_in_settings(&mut self) -> bool {
+        if matches!(self.overlay, Overlay::Settings) && self.half_added() {
+            self.show_settings_page(Page::Models);
+            self.settings.error = Some(NOT_ADDED.into());
+            return true;
+        }
         let s = &self.settings;
         let differs = |p: &Provider| {
             let env = p.key_env.as_deref().unwrap_or_default();
@@ -392,6 +396,15 @@ impl Ide {
         };
         self.notice.get_or_insert_with(|| said.into());
         true
+    }
+
+    /// Whether the form for a new provider holds more than its preset, and `NOT_ADDED` was not said
+    /// since the last edit.
+    fn half_added(&self) -> bool {
+        let s = &self.settings;
+        let (name, url) = preset(&s.preset);
+        let typed = s.name.text != name || s.url.text != url;
+        s.adding && typed && s.error.as_deref() != Some(NOT_ADDED)
     }
 
     fn field_error(&self) -> Option<String> {
@@ -495,7 +508,8 @@ impl Ide {
             return false;
         }
         let unsaved = self.docs.iter().any(Doc::dirty);
-        s.closing.get_or_insert((Instant::now() + KEY_WAIT, unsaved));
+        s.closing
+            .get_or_insert((Instant::now() + KEY_WAIT, unsaved));
         // The user chose not to save these, so auto save must not either.
         for doc in &mut self.docs {
             doc.edited = None;
@@ -736,6 +750,12 @@ impl Ide {
             active.model.clone(),
         ))
     }
+}
+
+/// The name and URL that a new provider starts with, both empty for `CUSTOM`.
+fn preset(chosen: &str) -> (&'static str, &'static str) {
+    let found = PRESETS.iter().find(|p| p.0 == chosen);
+    found.copied().unwrap_or_default()
 }
 
 /// `keys::delete_key`, as a job.
@@ -1508,6 +1528,31 @@ mod tests {
     fn closes(ide: &mut Ide) -> bool {
         let answer = crate::app::on_close_request(ide, &mut Tx::default());
         matches!(answer, rune::CloseResponse::Close)
+    }
+
+    #[test]
+    fn a_half_filled_form_keeps_the_window_open_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ide = ide(dir.path(), &two());
+        ide.open_settings();
+        ide.start_add();
+        // Nothing typed is no reason to stay.
+        assert!(closes(&mut ide));
+        let fields: [fn(&mut Settings) -> &mut TextEdit; 2] = [|s| &mut s.name, |s| &mut s.url];
+        for field in fields {
+            ide.start_add();
+            field(&mut ide.settings).replace_text("half");
+            // It shows, wherever the user is in Settings.
+            ide.show_settings_page(Page::Editor);
+            assert!(!closes(&mut ide));
+            assert!(matches!(ide.overlay, Overlay::Settings) && ide.settings.adding);
+            assert_eq!(ide.settings.page, Page::Models);
+            assert_eq!(field(&mut ide.settings).text, "half");
+            assert_eq!(ide.settings.error.as_deref(), Some(NOT_ADDED));
+            // The user was told.
+            assert!(closes(&mut ide));
+        }
+        assert_eq!(saved(dir.path()).providers, two().providers);
     }
 
     /// Keeps the key thread busy until something is sent, or this is dropped.
