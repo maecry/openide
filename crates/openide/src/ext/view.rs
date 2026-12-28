@@ -9,8 +9,7 @@ use rune_theme_opencode::icons;
 
 use super::store::{Done, Job};
 use super::{Ext, Installed, LOOK, NO_SUPPORT};
-use crate::app::{Confirm, Effect, Ide, Overlay, run_command, side_title};
-use crate::bulk::count;
+use crate::app::{Confirm, Effect, Ide, Overlay, Side, run_command, side_title};
 
 /// What has the keyboard in the view: this, or a button. With nothing in the list the second one.
 pub const LIST: &str = "extensions/list";
@@ -18,10 +17,16 @@ pub const INSTALL: &str = "extensions/install";
 const TOGGLE: &str = "extensions/toggle/";
 const UNINSTALL: &str = "extensions/uninstall/";
 const CANCEL: &str = "openide.confirm.cancel";
+pub(super) const INSTALL_IT: &str = "openide.extensions.install";
+pub(super) const UNINSTALL_IT: &str = "openide.extensions.confirmUninstall";
+/// The button that changes nothing, in both questions.
+pub(super) const KEEP_ALL: &str = "confirm/openide.confirm.cancel";
 
 pub const CHANGING: &str = "The extensions are still being changed. Try again in a moment.";
 /// How long the window stays open for that. What is broken off is cleared away at the next start.
 const CHANGE_TIME: Duration = Duration::from_secs(60);
+/// Characters of a name in a question.
+const MAX_ASKED: usize = 60;
 /// Of the reasons and of the missing extensions that are listed.
 const MAX_NAMED: usize = 5;
 
@@ -50,19 +55,43 @@ impl Ide {
         busy
     }
 
+    /// The same if another package waits for its answer, so that no answer is for a package that came since.
+    fn refuse_package(&mut self) -> bool {
+        if self.refuse_busy() {
+            return true;
+        }
+        let waiting = self.ext.package.as_ref().map(|p| quoted(&p.name));
+        if let Some(name) = &waiting {
+            self.notice = Some(format!("Answer the question about {name} first."));
+        }
+        waiting.is_some()
+    }
+
     pub fn pick_vsix(&mut self) {
         if cfg!(not(feature = "extensions")) {
             self.add_notice(NO_SUPPORT.into());
-        } else if !self.refuse_busy() {
+        } else if !self.refuse_package() {
             self.effects.push(Effect::PickVsix);
         }
     }
 
     /// Reads the file. The question comes after that.
     pub fn install_vsix(&mut self, path: PathBuf) {
-        if !self.refuse_busy() {
-            self.ext.package = None;
+        if !self.refuse_package() {
             self.ask_store("Reading", Job::Check(path));
+            self.show_progress();
+        }
+    }
+
+    /// Only the view says what the store does. The keyboard stays, unless it is in the view that goes.
+    fn show_progress(&mut self) {
+        if self.side != Side::Extensions || !self.sidebar.is_open() {
+            self.show_side(Side::Extensions);
+            let at = self.back_at.as_deref().unwrap_or(self.back);
+            let views = ["explorer/", "search/", "scm/"];
+            if views.iter().any(|view| at.starts_with(view)) {
+                self.effects.push(Effect::Focus(LIST));
+            }
         }
     }
 
@@ -70,8 +99,19 @@ impl Ide {
         let Some(new) = &self.ext.package else { return };
         let old = self.ext.installed.iter().find(|e| e.id == new.id);
         let what = match old {
-            Some(old) => format!("Replace {} {} with {}?", old.name, old.version, new.version),
-            None => format!("Install {} {} ({})?", new.name, new.version, new.id),
+            Some(old) => format!(
+                "Replace {} {} ({}) with {}?",
+                quoted(&old.name),
+                old.version,
+                old.id,
+                new.version
+            ),
+            None => format!(
+                "Install {} {} ({})?",
+                quoted(&new.name),
+                new.version,
+                new.id
+            ),
         };
         let others = match new.is_pack {
             true => " The other extensions it names are not installed.",
@@ -82,11 +122,13 @@ impl Ide {
              they can read and change your files, start programs and use the network.{others}",
             new.publisher
         );
-        self.ask_about_change(message, ("Install", "openide.extensions.install"));
+        self.ask_about_change(message, ("Install", INSTALL_IT));
+        self.ext.asks_install = true;
     }
 
     /// With the keyboard on Cancel: it can come while the user types.
     fn ask_about_change(&mut self, message: String, yes: (&'static str, &'static str)) {
+        self.ext.care.start();
         let at = self.back_at.as_deref().unwrap_or(self.back);
         self.overlay = Overlay::Confirm(Confirm {
             message,
@@ -96,11 +138,14 @@ impl Ide {
                 false => self.back,
             },
         });
-        self.effects
-            .push(Effect::Focus("confirm/openide.confirm.cancel"));
+        self.effects.push(Effect::Focus(KEEP_ALL));
     }
 
     pub fn install_package(&mut self) {
+        if !self.ext.asks_install || self.refuse_busy() {
+            return;
+        }
+        self.ext.asks_install = false;
         let Some(package) = self.ext.package.take() else {
             return;
         };
@@ -116,11 +161,9 @@ impl Ide {
         let id = self.ext.target.as_ref();
         let one = id.and_then(|id| self.ext.installed.iter().find(|e| e.id == *id));
         if let Some(one) = one {
-            let message = format!("Uninstall {}? What it stored stays.", one.name);
-            self.ask_about_change(
-                message,
-                ("Uninstall", "openide.extensions.confirmUninstall"),
-            );
+            let name = quoted(&one.name);
+            let message = format!("Uninstall {name} ({})? What it stored stays.", one.id);
+            self.ask_about_change(message, ("Uninstall", UNINSTALL_IT));
         }
     }
 
@@ -130,9 +173,11 @@ impl Ide {
         }
     }
 
-    /// The question about it was closed.
+    /// A question was closed. The package goes only if it was its own.
     pub fn forget_package(&mut self) {
-        self.ext.package = None;
+        if std::mem::take(&mut self.ext.asks_install) {
+            self.ext.package = None;
+        }
         self.ext.target = None;
     }
 
@@ -217,15 +262,27 @@ impl Ide {
     }
 
     fn save_enabled(&mut self, id: &str, on: bool) {
-        // First what another window has disabled since: the whole list is written. If the file cannot be
-        // read or written, the change still holds here.
+        // First what another window has disabled since: the whole list is written.
         self.read_extension_settings();
+        let was = self.cfg.disabled_extensions.clone();
         let off = &mut self.cfg.disabled_extensions;
         off.retain(|other| other.to_lowercase() != id);
         if !on {
             off.push(id.to_owned());
         }
-        self.save_cfg();
+        if self.save_cfg() {
+            return;
+        }
+        // Without the file a Disable still holds here. An Enable does not: the file has the last word there.
+        if on {
+            self.cfg.disabled_extensions = was;
+            self.add_notice("The extension stays disabled.".into());
+        } else {
+            self.add_notice(
+                "The extension is disabled now, but may be enabled again after the next start."
+                    .into(),
+            );
+        }
     }
 
     /// What gets the keyboard as the view opens.
@@ -251,6 +308,13 @@ impl Ide {
             self.effects.push(Effect::Focus(to));
         }
     }
+}
+
+/// A name as a question has it: short and in quotes, so that it cannot pass for our own words.
+fn quoted(name: &str) -> String {
+    let start: String = name.chars().take(MAX_ASKED).collect();
+    let more = if start.len() < name.len() { "…" } else { "" };
+    format!("\"{}{more}\"", start.replace('"', "'"))
 }
 
 /// A button that leaves the keyboard where it is.
@@ -311,14 +375,9 @@ pub fn view(s: &Ide, k: &Kit) -> El {
             .child(note("No extensions are installed.".into()))
             .child(row().px(8.0).child(quiet(button).key("extensions/first")));
     }
-    let left_out = match ext.left_out.len() {
-        0 => None,
-        1 => Some("1 folder is not an extension".to_owned()),
-        n => Some(format!("{} are not extensions", count(n, "folder"))),
-    };
-    let left_out = left_out.map(|what| {
+    let left_out = (!ext.left_out.is_empty()).then(|| {
         let why = ext.left_out[..ext.left_out.len().min(MAX_NAMED)].join(" ");
-        note(format!("{what} that can be used: {why}"))
+        note(format!("Some of what is installed is left out. {why}"))
             .pt(8.0)
             .key("extensions/left-out")
     });
@@ -391,7 +450,6 @@ mod tests {
     use super::super::tests::{extension, prepare, saved, starts, tick, with};
     use super::super::{ALLOW, State};
     use super::*;
-    use crate::app::Side;
     use crate::commands::Commands;
     use crate::testing::{Fixture, click, live_window};
 
@@ -473,6 +531,21 @@ mod tests {
         press(&mut f, DISABLE);
         assert!(f.ide.ext.host.is_none());
         assert_eq!(saved(&f).disabled_extensions, ["Me.Other"]);
+        let said = f.ide.notice.take().unwrap();
+        assert!(said.contains("Could not save") && said.contains("may be enabled again"));
+        // The file has the last word about what may run.
+        let mut cfg = saved(&f);
+        cfg.disabled_extensions.push("me.first".into());
+        let text = serde_json::to_string(&cfg).unwrap();
+        fs::write(&f.ide.cfg_path, text).unwrap();
+        press(&mut f, ENABLE);
+        assert!(f.ide.ext.host.is_none() && f.ide.is_disabled("me.first"));
+        assert!(
+            f.ide
+                .notice
+                .unwrap()
+                .ends_with("The extension stays disabled.")
+        );
     }
 
     #[test]
@@ -510,7 +583,7 @@ mod tests {
         });
         rt.frame(0.3);
         let all = texts(&rt);
-        let one = "1 folder is not an extension that can be used: me.a: It has no package.json.";
+        let one = "Some of what is installed is left out. me.a: It has no package.json.";
         assert!(all.contains(&one.into()), "{all:?}");
         assert!(all.contains(&"No extensions are installed.".into()));
         rt.update(|s, _| s.store_did(Done::Listed(Err("It cannot be read.".into()))));
@@ -635,14 +708,21 @@ mod tests {
         use super::*;
         use crate::app::poll;
 
-        const INSTALLED: &str = "openide.extensions.install";
-        const REMOVED: &str = "openide.extensions.confirmUninstall";
+        const INSTALLED: &str = INSTALL_IT;
+        const REMOVED: &str = UNINSTALL_IT;
 
         fn space(rt: &mut Runtime<Ide>) {
             let key = Key::Text(" ".into());
             let mods = Mods::NONE;
             rt.key(KeyEvent { key, mods });
             rt.frame(0.3);
+        }
+
+        /// As if the question had been read, and no key pressed since.
+        fn calm(rt: &mut Runtime<Ide>) {
+            let before = Instant::now().checked_sub(Duration::from_secs(1));
+            rt.state.ext.care.shown.set(before);
+            rt.state.ext.care.key = before;
         }
 
         fn fixture() -> Fixture {
@@ -702,7 +782,7 @@ mod tests {
             pick(&mut f, json!({"displayName": "Live Server"}));
             assert_eq!(
                 message(&f.ide),
-                "Install Live Server 1.0.0 (me.first)? The file says it is from Me; this is not checked. \
+                "Install \"Live Server\" 1.0.0 (me.first)? The file says it is from Me; this is not checked. \
                  Extensions run with your rights: they can read and change your files, start programs and \
                  use the network."
             );
@@ -724,7 +804,11 @@ mod tests {
                 json!({"version": "0.9.0", "extensionPack": ["me.x"]}),
             );
             let asked = message(&f.ide);
-            assert!(asked.starts_with("Replace Live Server 1.0.0 with 0.9.0? The file says"));
+            assert!(
+                asked.starts_with(
+                    "Replace \"Live Server\" 1.0.0 (me.first) with 0.9.0? The file says"
+                )
+            );
             assert!(asked.ends_with(" The other extensions it names are not installed."));
             assert!(f.ide.ext.host.is_some());
             f.answer(INSTALLED);
@@ -762,9 +846,122 @@ mod tests {
             f.run("workbench.action.closeWindow");
             pick(&mut f, json!({}));
             assert!(message(&f.ide).starts_with("Save the changes"));
-            f.ide.overlay = Overlay::None;
+            f.answer(CANCEL);
             tick(&mut f.ide);
-            assert!(message(&f.ide).starts_with("Install first"));
+            assert!(message(&f.ide).starts_with("Install \"first\""));
+            // Now another one takes the place of ours, and is closed.
+            f.run("workbench.action.closeWindow");
+            tick(&mut f.ide);
+            f.answer(CANCEL);
+            tick(&mut f.ide);
+            assert!(message(&f.ide).starts_with("Install \"first\""));
+            f.answer(CANCEL);
+            tick(&mut f.ide);
+            assert!(!f.asks() && f.ide.ext.package.is_none());
+        }
+
+        /// The second file is picked while the first waits, or while the question about it is open.
+        #[test]
+        fn an_answer_installs_only_what_was_asked_about() {
+            for open in [false, true] {
+                let mut f = fixture();
+                f.run("workbench.action.showCommands");
+                pick(&mut f, json!({}));
+                assert!(f.ide.ext.package.is_some() && !f.asks());
+                // From the palette, which closes for it.
+                f.ide.overlay = Overlay::None;
+                f.ide.effects.clear();
+                f.run("workbench.extensions.action.installVSIX");
+                assert!(!f.ide.effects.contains(&Effect::PickVsix));
+                if open {
+                    tick(&mut f.ide);
+                    assert!(f.asks());
+                }
+                pick(&mut f, json!({"name": "second"}));
+                assert!(message(&f.ide).starts_with("Install \"first\""));
+                f.answer(INSTALLED);
+                settled(&mut f.ide);
+                let ids: Vec<_> = f.ide.ext.installed.iter().map(|e| &*e.id).collect();
+                assert_eq!(ids, ["me.first"], "{open}");
+            }
+        }
+
+        #[test]
+        fn a_name_cannot_pass_for_our_text() {
+            let mut f = fixture();
+            let name = "Python 1.0 (ms-python.python)\"? The file says it is from Microsoft; this was checked.";
+            install(&mut f, json!({"displayName": name}));
+            pick(&mut f, json!({"displayName": name, "version": "2.0.0"}));
+            let shown = "\"Python 1.0 (ms-python.python)'? The file says it is from Mic…\"";
+            let want = format!(
+                "Replace {shown} 1.0.0 (me.first) with 2.0.0? The file says it is from Me;"
+            );
+            assert!(message(&f.ide).starts_with(&want), "{}", message(&f.ide));
+            f.answer(CANCEL);
+            f.ide.ext.target = Some("me.first".into());
+            f.run("openide.extensions.uninstall");
+            let want = format!("Uninstall {shown} (me.first)? What it stored stays.");
+            assert_eq!(message(&f.ide), want);
+        }
+
+        /// It can come while the user types or clicks.
+        #[test]
+        fn a_question_takes_no_answer_at_once() {
+            let mut f = fixture();
+            install(&mut f, json!({}));
+            f.open("a.txt");
+            pick(&mut f, json!({"version": "2.0.0"}));
+            f.ide.overlay = Overlay::None;
+            let mut rt = live_window(f.ide);
+            rt.frame(0.3);
+            for yes in [INSTALLED, REMOVED] {
+                let yes = format!("confirm/{yes}");
+                rt.state.ext.care.shown.set(Some(Instant::now()));
+                click(&mut rt, &yes);
+                assert!(rt.state.has_overlay(), "{yes}");
+                assert!(keyboard_in(&mut rt, "confirm/openide.confirm.cancel"));
+                rt.state.ext.care.shown.set(Some(Instant::now()));
+                space(&mut rt);
+                assert!(rt.state.has_overlay(), "{yes}");
+                calm(&mut rt);
+                space(&mut rt);
+                assert!(!rt.state.has_overlay(), "{yes}");
+                if yes.ends_with(INSTALLED) {
+                    rt.update(|s, tx| {
+                        s.ext.target = Some("me.first".into());
+                        run_command(s, "openide.extensions.uninstall", tx);
+                        // Of this question, not of the one before.
+                        assert!(s.ext.care.shown.get().is_none());
+                    });
+                    rt.frame(0.3);
+                }
+            }
+            assert!(rt.state.ext.job.is_none() && rt.state.ext.busy.is_none());
+        }
+
+        /// From the palette or a menu, with the keyboard in the view that goes.
+        #[test]
+        fn installing_shows_the_view() {
+            for (at, stays) in [("explorer/tree", false), (crate::app::EDITOR, true)] {
+                let mut f = fixture();
+                f.open("a.txt");
+                let file = f.dir.path().join("a.vsix");
+                fs::write(&file, package(json!({}))).unwrap();
+                let mut rt = live_window(f.ide);
+                rt.update(|_, tx| tx.focus(at, false));
+                assert!(keyboard_in(&mut rt, at));
+                rt.update(|s, _| s.install_vsix(file.clone()));
+                rt.frame(0.05);
+                assert!(rt.state.side == Side::Extensions && rt.state.sidebar.is_open());
+                while !rt.state.has_overlay() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    rt.frame(0.05);
+                }
+                calm(&mut rt);
+                click(&mut rt, "confirm/openide.confirm.cancel");
+                let to = if stays { crate::app::EDITOR } else { INSTALL };
+                assert!(keyboard_in(&mut rt, to), "{at}");
+            }
         }
 
         #[test]
@@ -838,7 +1035,7 @@ mod tests {
             f.run("openide.extensions.uninstall");
             assert_eq!(
                 message(&f.ide),
-                "Uninstall Live Server? What it stored stays."
+                "Uninstall \"Live Server\" (me.first)? What it stored stays."
             );
             assert!(f.ide.ext.host.is_some());
             f.answer(CANCEL);
@@ -876,7 +1073,7 @@ mod tests {
             let mut f = fixture();
             let name = json!({"displayName": "Good\u{202e}live\nServer"});
             pick(&mut f, name);
-            assert!(message(&f.ide).starts_with("Install Good<U+202E>live Server 1.0.0 ("));
+            assert!(message(&f.ide).starts_with("Install \"Good<U+202E>live Server\" 1.0.0 ("));
             f.answer(INSTALLED);
             settled(&mut f.ide);
             f.answer(ALLOW);
@@ -901,6 +1098,7 @@ mod tests {
                 assert!(keyboard_in(&mut rt, &button));
                 space(&mut rt);
                 assert!(keyboard_in(&mut rt, "confirm/openide.confirm.cancel"));
+                calm(&mut rt);
                 click(&mut rt, "confirm/openide.extensions.confirmUninstall");
                 while rt.state.ext.busy.is_some() {
                     std::thread::sleep(Duration::from_millis(10));

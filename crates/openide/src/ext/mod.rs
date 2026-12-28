@@ -91,6 +91,8 @@ pub struct Ext {
     job: Option<Job>,
     /// The package that the user is asked about, or will be once no overlay is open.
     package: Option<Box<Package>>,
+    /// The open question is about that package.
+    asks_install: bool,
     /// The extension that a button, and then the question, is about.
     target: Option<String>,
     /// Why others in the list are left out.
@@ -155,6 +157,12 @@ pub struct Care {
 }
 
 impl Care {
+    /// For a new question.
+    fn start(&mut self) {
+        self.shown.set(None);
+        self.escape = false;
+    }
+
     /// Each key, before anything else sees it. One that is held down gives no answer.
     pub fn note_key(&mut self, escape: bool, repeat: bool, now: Instant) {
         self.counts = !repeat && self.is_calm(now);
@@ -177,12 +185,28 @@ impl Care {
     }
 }
 
-/// The button that has the keyboard: a Space that was meant for something else must not allow it.
-pub const SAFE: &str = "confirm/openide.extensions.deny";
+/// The button of the folder's question that has the keyboard: a Space that was meant for something else must
+/// not allow it.
+const SAFE: &str = "confirm/openide.extensions.deny";
+
+fn has_button(c: &Confirm, id: &str) -> bool {
+    c.buttons.iter().any(|button| button.1 == id)
+}
 
 /// Whether this is the question about the folder.
-pub fn is_question(c: &Confirm) -> bool {
-    c.buttons.iter().any(|(_, id)| *id == ALLOW)
+fn is_question(c: &Confirm) -> bool {
+    has_button(c, ALLOW)
+}
+
+/// For a question that takes no answer at once, see `Care`: the button that has the keyboard.
+pub fn safe_button(c: &Confirm) -> Option<&'static str> {
+    if is_question(c) {
+        Some(SAFE)
+    } else {
+        let ours = [view::INSTALL_IT, view::UNINSTALL_IT];
+        let ours = ours.iter().any(|id| has_button(c, id));
+        ours.then_some(view::KEEP_ALL)
+    }
 }
 
 #[derive(PartialEq)]
@@ -210,6 +234,7 @@ impl Ext {
             changing: None,
             job: None,
             package: None,
+            asks_install: false,
             target: None,
             left_out: Vec::new(),
             no_list: None,
@@ -416,8 +441,7 @@ impl Ide {
     fn ask_extensions(&mut self) {
         self.ext.ask_due = false;
         self.ext.asked.clone_from(&self.folder);
-        self.ext.care.shown.set(None);
-        self.ext.care.escape = false;
+        self.ext.care.start();
         self.overlay = Overlay::Confirm(Confirm {
             message: "Run extensions in this folder? They can read and change your files and start programs.".into(),
             buttons: vec![
@@ -497,9 +521,7 @@ impl Ide {
             // There is no runtime, which `check_extensions` said.
             return;
         };
-        if !self.notice.as_ref().is_some_and(|said| said.contains(&why)) {
-            self.add_notice(why);
-        }
+        self.add_notice(why);
     }
 
     pub fn restart_extensions(&mut self) {
@@ -721,7 +743,10 @@ impl Ide {
             self.ask_extensions();
             hit = true;
         }
-        if self.ext.package.is_some() && !self.has_overlay() {
+        // The same for the question about a package.
+        self.ext.asks_install &=
+            matches!(&self.overlay, Overlay::Confirm(c) if has_button(c, view::INSTALL_IT));
+        if self.ext.package.is_some() && self.ext.busy.is_none() && !self.has_overlay() {
             self.ask_install();
             hit = true;
         }
@@ -1581,6 +1606,15 @@ mod tests {
             answered += fake.sent.try_iter().count();
         }
         rest.join().unwrap();
+    }
+
+    #[test]
+    fn a_notice_says_a_thing_once() {
+        let mut f = Fixture::new(&[]);
+        for said in ["One.", "One. Two.", "a\nb", "One.", "a\nb", "Two."] {
+            f.ide.add_notice(said.into());
+        }
+        assert_eq!(notice(&f.ide), "One.\nOne. Two.\na\nb\nTwo.");
     }
 
     #[test]

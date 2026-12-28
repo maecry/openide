@@ -2114,7 +2114,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     typing::view(s, cx, k, &mut layer);
     jump::view(s, cx, k, &mut layer);
     if let Overlay::Confirm(c) = &s.overlay {
-        if ext::is_question(c) {
+        if ext::safe_button(c).is_some() {
             s.ext.care.note_shown(Instant::now());
         }
         confirm(c, k, &mut layer);
@@ -2245,13 +2245,15 @@ fn activity_bar(s: &Ide, k: &Kit) -> El {
 
 fn confirm(c: &Confirm, k: &Kit, layer: &mut Vec<El>) {
     let focus = c.focus;
-    let careful = ext::is_question(c);
+    let safe = ext::safe_button(c);
     let answer = move |s: &mut Ide, id: &str, tx: &mut Tx| {
         let closes = id == "openide.confirm.cancel";
-        if careful && !(s.ext.care).takes(closes, tx.press_clicks(), Instant::now()) {
+        if let Some(safe) = safe
+            && !(s.ext.care).takes(closes, tx.press_clicks(), Instant::now())
+        {
             // The press has moved it.
             if tx.press_clicks() > 0 {
-                tx.focus(ext::SAFE, false);
+                tx.focus(safe, false);
             }
             return;
         }
