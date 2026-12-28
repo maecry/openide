@@ -280,6 +280,7 @@ fn begin(
         waiting: Vec::new(),
         ids: extensions.iter().map(|e| e.id.clone()).collect(),
         settings,
+        kept: launch.kept,
     }));
     // The session sends it only if it serves files. Without it the host takes `C:\A` and `c:\a` for two.
     let disk = json!({ "$mid": 1, "scheme": "file", "path": "/dummy" });
@@ -492,6 +493,7 @@ struct Link {
     /// Of the extensions that run.
     ids: HashSet<String>,
     settings: UserSettings,
+    kept: Sender<String>,
 }
 
 impl Link {
@@ -512,7 +514,8 @@ impl Link {
         // The extension may look at the setting as soon as it has the answer.
         let done = self.settings.update(method, args);
         for said in self.settings.kept.drain(..) {
-            self.ui.say(FromHost::Kept(said));
+            self.kept.send(said).ok();
+            (self.ui.wake)();
         }
         if let Some(change) = done? {
             tell_settings(session, change);
@@ -776,6 +779,7 @@ mod tests {
             extensions: testing::install_hello(&dir.path().join("extensions")),
             editor: EditorConfig::default(),
             scrub_env: Vec::new(),
+            kept: channel().0,
         }
     }
 

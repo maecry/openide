@@ -1,7 +1,7 @@
 //! The thread of the extension host as the app sees it: plain values both ways. `native.rs` runs it.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 
 use openide_agent::config::EditorConfig;
@@ -24,6 +24,8 @@ pub struct Launch {
     pub editor: EditorConfig,
     /// Variables that hold API keys.
     pub scrub_env: Vec<String>,
+    /// For what the user must hear of a settings file. Not `FromHost`: of a host that was stopped nobody reads that.
+    pub kept: Sender<String>,
 }
 
 /// Its texts come from the host and are not fit to be shown yet.
@@ -49,8 +51,6 @@ pub enum FromHost {
         result: Result<Value, String>,
     },
     Log(String),
-    /// From the session itself: a file that a write left beside the settings, for the user.
-    Kept(String),
     /// The last one. Why, for the user: what follows "Extensions stopped: ", without a full stop.
     Closed(String),
 }

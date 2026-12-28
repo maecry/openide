@@ -23,6 +23,7 @@ pub mod view;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,8 @@ const RESTART_TIME: Duration = Duration::from_secs(180);
 const LOOK: Duration = Duration::from_millis(100);
 /// What is taken from the host in one poll.
 const MOST: usize = 200;
+/// Of the lines in `Ide::kept`, from the host.
+const MOST_KEPT: usize = 20;
 /// The question takes no answer before it was on screen for so long, nor so soon after a key: the user was typing.
 const CALM: Duration = Duration::from_millis(500);
 const ALLOW: &str = "openide.extensions.allow";
@@ -128,6 +131,8 @@ pub struct Ext {
     since: Instant,
     /// Threads that end a host. Each new one waits for them: both would use the same stored state.
     pub ending: Vec<JoinHandle<()>>,
+    /// See `Launch::kept`. One for all hosts.
+    kept: (Sender<String>, Receiver<String>),
     /// The number of the last call.
     last_id: u64,
     waiting: HashMap<u64, Then>,
@@ -274,6 +279,7 @@ impl Ext {
             number: 0,
             since: Instant::now(),
             ending: Vec::new(),
+            kept: channel(),
             last_id: 0,
             waiting: HashMap::new(),
             channels: Channels::default(),
@@ -386,6 +392,7 @@ impl Ide {
             extensions: self.extensions_with_code().cloned().collect(),
             editor: self.cfg.editor,
             scrub_env: self.key_envs(),
+            kept: self.ext.kept.0.clone(),
         };
         self.ext.editor = launch.editor;
         self.ext.host = Some((self.ext.start)(launch, self.wake_handle()));
@@ -711,10 +718,26 @@ impl Ide {
         }
     }
 
+    /// What hosts, also ones that were stopped, said of their settings file. The user has to take these lines away.
+    fn pump_kept(&mut self) -> bool {
+        let said: Vec<_> = self.ext.kept.1.try_iter().collect();
+        for said in &said {
+            if self.kept.contains(said) {
+                continue;
+            }
+            if self.kept.len() < MOST_KEPT {
+                self.kept.push(said.clone());
+            } else {
+                self.output.log(crate::output::EXTENSIONS).push(said, true);
+            }
+        }
+        !said.is_empty()
+    }
+
     /// Takes in what the store and the host sent.
     pub fn pump_ext(&mut self) -> bool {
         self.ext.ending.retain(|t| !t.is_finished());
-        let mut hit = self.pump_channels();
+        let mut hit = self.pump_channels() | self.pump_kept();
         while let Some(done) = self.ext.store.as_ref().and_then(Store::try_recv) {
             hit = true;
             self.store_did(done);
@@ -757,10 +780,6 @@ impl Ide {
                     self.take_seen(service, &method, &args);
                     // That one makes a notice.
                     hit |= method == "$onExtensionActivationError" || self.shows_output();
-                }
-                FromHost::Kept(said) => {
-                    self.kept.push(said);
-                    hit = true;
                 }
                 FromHost::Log(line) => {
                     self.log_host("", &line, false);
@@ -1849,6 +1868,30 @@ mod tests {
         assert_eq!((&f.ide.ext.state, count_starts()), (&State::Starting, 2));
         assert!(f.ide.ext.restarts.is_empty() && f.ide.ext.waiting.is_empty());
         STARTED.with_borrow(|all| assert!(all[0].1.say.send(FromHost::Ready).is_err()));
+    }
+
+    #[test]
+    fn the_user_hears_what_became_of_the_settings_file() {
+        let mut f = Fixture::new(&[]);
+        let _fake = f.ide.attach_fake_host(one());
+        let say = f.ide.ext.kept.0.clone();
+        // It was on its way as the host was stopped.
+        f.ide.stop_host();
+        for said in ["OpenIDE left a copy", "OpenIDE left a copy", "damaged now"] {
+            say.send(said.into()).unwrap();
+        }
+        let mut rt = live_window(f.ide);
+        rt.update(|_, _| ());
+        rt.frame(0.3);
+        assert_eq!(rt.state.kept, ["OpenIDE left a copy", "damaged now"]);
+        assert!(rt.find("notice/kept").is_some());
+        for i in 0..100 {
+            say.send(format!("copy {i}")).unwrap();
+        }
+        rt.state.pump_ext();
+        assert_eq!(rt.state.kept.len(), MOST_KEPT);
+        let log = rt.state.output.log(crate::output::EXTENSIONS).text();
+        assert!(log.contains("copy 99") && !log.contains("damaged"));
     }
 
     #[test]

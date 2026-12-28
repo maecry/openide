@@ -101,7 +101,7 @@ pub struct UserSettings {
     file: PathBuf,
     /// What was wrong with the file as it was last read.
     wrong: Option<String>,
-    /// What a write left beside the file, for the user.
+    /// What a write left beside the file, or did to it, for the user.
     pub kept: Vec<String>,
     system: System,
 }
@@ -208,7 +208,7 @@ impl UserSettings {
             true => vec![key],
             false => vec![&language, key],
         };
-        let mut tries = 0;
+        let (mut tries, mut is_made) = (0, false);
         let user = loop {
             tries += 1;
             // Before the reading: what another window writes after this must not be lost.
@@ -228,11 +228,13 @@ impl UserSettings {
                     &mut self.kept,
                 ),
                 // An empty one is as good as none, and has a stamp.
+                None if is_made => Err(std::io::Error::other("it is gone again")),
                 None => {
                     let folder = self.file.parent().unwrap_or(Path::new(""));
                     let made = fs::create_dir_all(folder);
                     match made.and_then(|()| File::create_new(&self.file)) {
                         Ok(_) => {
+                            is_made = true;
                             tries -= 1;
                             continue;
                         }
@@ -246,7 +248,13 @@ impl UserSettings {
                 Err(e)
                     if tries == 1 && damage(&e).is_none() && stamp_of(&self.file).ok() != stamp => {
                 }
-                Err(e) => return Err(failed(e.to_string())),
+                Err(e) => {
+                    if damage(&e).is_some() {
+                        let file = self.file.display();
+                        self.kept.push(format!("Could not write {file}: {e}."));
+                    }
+                    return Err(failed(e.to_string()));
+                }
             }
         };
         self.wrong = None;
@@ -715,6 +723,26 @@ mod tests {
     }
 
     #[test]
+    fn the_user_hears_of_a_damaged_file() {
+        let (_dir, mut s) = settings();
+        put(&s, "{}");
+        s.system = System {
+            copy_rights: |_, _| Err(ErrorKind::PermissionDenied.into()),
+            fill: |file, bytes| {
+                std::io::Write::write_all(file, &bytes[..1])?;
+                Err(ErrorKind::StorageFull.into())
+            },
+            ..SYSTEM
+        };
+        let why = update(&mut s, "a.b", json!(2)).unwrap_err();
+        assert!(why.contains("may be damaged now"), "{why}");
+        assert_eq!(on_disk(&s), "{");
+        assert_eq!(s.kept.len(), 1);
+        let file = s.file.display().to_string();
+        assert!(s.kept[0].contains(&file) && s.kept[0].ends_with("may be damaged now."));
+    }
+
+    #[test]
     fn a_manifest_gives_no_more_than_a_thousand() {
         let set = |n: usize| json!({ "type": "number", "default": n, "description": "x" });
         let some = |from: usize, to: usize| {
@@ -753,10 +781,12 @@ mod tests {
         );
     }
 
-    /// The most there may be: 200 extensions with 1,000 settings each. `--nocapture` tells the times.
+    /// The most there may be: 200 extensions with 1,000 settings each. `--nocapture` tells the times. Fewer in a debug
+    /// build, where it would take the time of tests that have a limit.
     #[test]
     fn many_settings_take_little_time() {
         let (dir, _) = settings();
+        let count = if cfg!(debug_assertions) { 20 } else { 200 };
         let one = |e: usize| {
             let all =
                 (0..1000).map(|i| (format!("e{e}.group{}.n{i}", i % 9), json!({ "default": i })));
@@ -769,12 +799,13 @@ mod tests {
                 ),
             }
         };
-        let all: Vec<_> = (0..200).map(one).collect();
+        let all: Vec<_> = (0..count).map(one).collect();
         let begin = std::time::Instant::now();
         let (mut s, lines) = UserSettings::new(dir.path(), &all, &EditorConfig::default());
         let told = s.shared().configuration_data();
         println!("start: {} ms", begin.elapsed().as_millis());
-        assert!(lines.is_empty() && told["defaults"]["contents"]["e199"]["group0"]["n999"] == 999);
+        let last = &told["defaults"]["contents"][format!("e{}", count - 1)];
+        assert!(lines.is_empty() && last["group0"]["n999"] == 999);
         let editor = EditorConfig {
             tab_size: 7,
             ..EditorConfig::default()

@@ -44,6 +44,7 @@ mod tests {
             extensions: Vec::new(),
             editor: EditorConfig::default(),
             scrub_env: Vec::new(),
+            kept: std::sync::mpsc::channel().0,
         };
         let host = start(launch, Arc::new(|| ()));
         let (said, _) = host.take(200);
