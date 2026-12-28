@@ -458,6 +458,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
   session (256), then the crate's reader (256 messages or 64 MB), then the host.
 - `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever. `services::SERVICES` says which calls the session answers itself.
 - What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
+- A message, and what goes into one, is also bounded by what it takes in memory: `rpc::MAX_MARKS`, `session::MAX_RESTORED`, and `fits` in `native.rs`. A `serde_json::Value` is 72 bytes, so 1 MB of `[0],[0]` was 90 MB.
+- The end of the process is seen also while another program holds the host's pipe, but only on Windows (`watch` in the crate). Elsewhere such a crash shows once that program ends.
 - The host gets only the variables in `native::PASSED`. One more goes in there, if it can hold no secret.
 - The fake host is the example `fake_exthost`, which a test puts in the place of `bun.exe` (its script is described there). `testing::exthost()` is the real one, if it was made, and `testing::install_hello` installs `tests/hello`.
 - `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.

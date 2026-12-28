@@ -1,3 +1,4 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! RPC messages of src/vs/workbench/services/extensions/common/rpcProtocol.ts.
 //! Every message: type u8, request id u32 BE, then a body that depends on the type.
 
@@ -163,7 +164,7 @@ pub fn encode(message: &Message) -> Vec<u8> {
 }
 
 pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
-    let mut r = Reader { bytes, offset: 0 };
+    let mut r = Reader { bytes, offset: 0, marks: 0 };
     let kind = r.u8()?;
     let req = r.u32()?;
     Ok(match kind {
@@ -172,7 +173,7 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
             let method_len = r.u8()? as usize;
             let method = String::from_utf8(r.take(method_len)?.to_vec())?;
             let args = if kind <= 2 {
-                let values: Vec<Value> = serde_json::from_slice(r.long()?)?;
+                let values: Vec<Value> = r.json()?;
                 values.into_iter().map(Arg::Json).collect()
             } else {
                 read_mixed_args(&mut r)?
@@ -184,10 +185,10 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
         6 => Message::Cancel { req },
         7 => Message::ReplyOk { req, value: Reply::Empty },
         8 => Message::ReplyOk { req, value: Reply::Buffer(r.long()?.to_vec()) },
-        9 => Message::ReplyOk { req, value: Reply::Json(serde_json::from_slice(r.long()?)?) },
+        9 => Message::ReplyOk { req, value: Reply::Json(r.json()?) },
         10 => {
             let count = r.u32()?;
-            let mut json = serde_json::from_slice(r.long()?)?;
+            let mut json = r.json()?;
             drop_undefined_refs(&mut json);
             let mut buffers = Vec::new();
             for _ in 0..count {
@@ -195,7 +196,7 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
             }
             Message::ReplyOk { req, value: Reply::JsonWithBuffers { json, buffers } }
         }
-        11 => Message::ReplyErr { req, error: Some(serde_json::from_slice(r.long()?)?) },
+        11 => Message::ReplyErr { req, error: Some(r.json()?) },
         12 => Message::ReplyErr { req, error: None },
         other => anyhow::bail!("unknown rpc message type {other}"),
     })
@@ -262,11 +263,11 @@ fn read_mixed_args(r: &mut Reader) -> anyhow::Result<Vec<Arg>> {
     let mut args = Vec::with_capacity(count as usize);
     for _ in 0..count {
         args.push(match r.u8()? {
-            ARG_STRING => Arg::Json(serde_json::from_slice(r.long()?)?),
+            ARG_STRING => Arg::Json(r.json()?),
             ARG_VSBUFFER => Arg::Buffer(r.long()?.to_vec()),
             ARG_SERIALIZED_OBJECT_WITH_BUFFERS => {
                 let buffer_count = r.u32()?;
-                let mut json = serde_json::from_slice(r.long()?)?;
+                let mut json = r.json()?;
                 drop_undefined_refs(&mut json);
                 let mut buffers = Vec::new();
                 for _ in 0..buffer_count {
@@ -284,6 +285,26 @@ fn read_mixed_args(r: &mut Reader) -> anyhow::Result<Vec<Arg>> {
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
+    /// Of the JSON read so far.
+    marks: usize,
+}
+
+/// The most of `,`, `:`, `[` and `{` in the JSON of one message. A value takes 72 bytes, and an array or an object
+/// some hundred more, however short its text is.
+const MAX_MARKS: usize = 1_000_000;
+
+fn marks(json: &[u8]) -> usize {
+    let (mut count, mut quoted, mut escaped) = (0, false, false);
+    for byte in json {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' | b':' | b'[' | b'{' if !quoted => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 impl<'a> Reader<'a> {
@@ -301,6 +322,13 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> anyhow::Result<u32> {
         Ok(u32::from_be_bytes(self.take(4)?.try_into()?))
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&mut self) -> anyhow::Result<T> {
+        let text = self.long()?;
+        self.marks += marks(text);
+        anyhow::ensure!(self.marks <= MAX_MARKS, "a message of more than {MAX_MARKS} values");
+        Ok(serde_json::from_slice(text)?)
     }
 
     fn long(&mut self) -> anyhow::Result<&'a [u8]> {
@@ -353,6 +381,24 @@ mod tests {
         let message = Message::Request { req: 1, rpc_id: 2, method: "$m".into(), args: vec![Arg::JsonWithBuffers { json, buffers: vec![vec![1]] }], cancellable: false };
         let Message::Request { args, .. } = decode(&encode(&message)).unwrap() else { panic!("request expected") };
         assert_eq!(args[0], Arg::JsonWithBuffers { json: json!({ "newResource": {"path": "/a"}, "list": [null, {"$$ref$$": 0}] }), buffers: vec![vec![1]] });
+    }
+
+    #[test]
+    fn values_are_counted_before_they_are_read() {
+        assert_eq!(marks(br#"[{"a,[\"":[1,2]},"\\",":"]"#), 7);
+        let many = Value::Array(vec![json!(0); MAX_MARKS / 2 + 1]);
+        let request = |args| Message::Request { req: 1, rpc_id: 2, method: "$m".into(), args, cancellable: false };
+        assert!(decode(&encode(&request(vec![Arg::Json(many.clone())]))).is_ok());
+        for message in [
+            request(vec![Arg::Json(many.clone()), Arg::Json(many.clone())]),
+            // In each argument by itself, too.
+            request(vec![Arg::Undefined, Arg::Json(many.clone()), Arg::Json(many.clone())]),
+            Message::ReplyOk { req: 1, value: Reply::Json(json!([many, many])) },
+            Message::ReplyOk { req: 1, value: Reply::JsonWithBuffers { json: json!([many, many]), buffers: vec![] } },
+            Message::ReplyErr { req: 1, error: Some(json!([many, many])) },
+        ] {
+            assert!(decode(&encode(&message)).unwrap_err().to_string().contains("values"));
+        }
     }
 
     #[test]

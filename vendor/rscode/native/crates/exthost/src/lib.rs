@@ -640,6 +640,7 @@ struct HandshakeProcess {
 impl HandshakeProcess {
     fn cancel(&mut self) {
         let _ = self.child.kill();
+        self.job.ended(false);
         let _ = self.incoming.send(Incoming::Closed);
     }
 }
@@ -751,6 +752,8 @@ struct RunningHost {
 
 impl RunningHost {
     fn new(window: Arc<WindowSession>, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
+        #[cfg(windows)]
+        watch(&child, window.clone());
         let resources = Some(ExitResources { job, _lifetime: lifetime });
         Arc::new(Self { window, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
     }
@@ -1052,6 +1055,27 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, window: Arc
         .expect("spawn exthost reader thread");
 }
 
+/// Tells the session of the end of the process: the pipe stays open while another program holds it too.
+#[cfg(windows)]
+fn watch(child: &Child, window: Arc<WindowSession>) {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+    let Ok(process) = child.as_handle().try_clone_to_owned() else { return };
+    std::thread::Builder::new()
+        .name("exthost-watch".into())
+        .spawn(move || {
+            // SAFETY: the handle is ours and open.
+            unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+            // The reader takes the last messages meanwhile, and tells it itself if nobody else holds the pipe.
+            std::thread::sleep(Duration::from_millis(500));
+            if !window.pipe_ended.swap(true, Ordering::AcqRel) {
+                let _ = window.sender.send(Incoming::Closed);
+            }
+        })
+        .expect("spawn exthost watch thread");
+}
+
 fn write_frame(stream: &mut Stream, frame: &Frame) {
     let mut bytes = Vec::with_capacity(frame::HEADER_LENGTH + frame.data.len());
     encode_frame(frame, &mut bytes);
@@ -1209,6 +1233,15 @@ mod tests {
         // Asked again, it is still closed.
         assert!(matches!(host.recv_timeout(Duration::MAX), Some(Incoming::Closed)));
         assert!(matches!(host.try_recv(), Some(Incoming::Closed)));
+    }
+
+    /// A program that the host started may hold the pipe too, and go on after a crash of the host.
+    #[cfg(windows)]
+    #[test]
+    fn the_end_of_the_process_ends_the_connection() {
+        let (host, _peer) = ExtensionHost::silent(Inbox::default());
+        host.process.child.lock().unwrap().child.kill().unwrap();
+        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Closed)));
     }
 
     #[test]

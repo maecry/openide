@@ -364,7 +364,7 @@ index 8302ce8..d0735bc 100644
      fn an_unknown_frame_type_does_not_wedge_the_reader() {
          // A full 13-byte header whose type byte is 4, the one value below ten that is no frame type, with no data.
 diff --git a/native/crates/exthost/src/lib.rs b/native/crates/exthost/src/lib.rs
-index 225ce3e..ce61c59 100644
+index 225ce3e..0a22f64 100644
 --- a/native/crates/exthost/src/lib.rs
 +++ b/native/crates/exthost/src/lib.rs
 @@ -1,3 +1,4 @@
@@ -572,7 +572,15 @@ index 225ce3e..ce61c59 100644
  }
  
  #[derive(Default)]
-@@ -552,8 +651,16 @@ struct StartingHost {
+@@ -541,6 +640,7 @@ struct HandshakeProcess {
+ impl HandshakeProcess {
+     fn cancel(&mut self) {
+         let _ = self.child.kill();
++        self.job.ended(false);
+         let _ = self.incoming.send(Incoming::Closed);
+     }
+ }
+@@ -552,8 +652,16 @@ struct StartingHost {
  }
  
  impl StartingHost {
@@ -591,7 +599,7 @@ index 225ce3e..ce61c59 100644
          let session = inbox.shutdown.0.id;
          let mut hosts = HOSTS.0.lock().unwrap();
          if hosts.shutting_down || inbox.shutdown.is_closed() {
-@@ -570,7 +677,7 @@ impl StartingHost {
+@@ -570,7 +678,7 @@ impl StartingHost {
          anyhow::ensure!(!hosts.shutting_down && !shutdown.is_closed(), "extension hosts are shutting down");
          let session = self.session.take().expect("pending handshake");
          let host = hosts.starting.remove(&session).expect("registered starting child");
@@ -600,7 +608,7 @@ index 225ce3e..ce61c59 100644
          hosts.running.insert(session, process.clone());
          Ok(process)
      }
-@@ -613,7 +720,7 @@ pub fn wait_for_exits() {
+@@ -613,7 +721,7 @@ pub fn wait_for_exits() {
              drop(hosts);
              for process in remaining {
                  kill_and_wait(&mut process.child.lock().unwrap().child);
@@ -609,7 +617,7 @@ index 225ce3e..ce61c59 100644
              }
              return;
          }
-@@ -623,7 +730,7 @@ pub fn wait_for_exits() {
+@@ -623,7 +731,7 @@ pub fn wait_for_exits() {
  
  /// Retain the Windows job through reaping. Close its handle before notifying quit and the spawning thread.
  struct ExitResources {
@@ -618,7 +626,7 @@ index 225ce3e..ce61c59 100644
      _lifetime: Option<HostLifetime>,
  }
  
-@@ -635,7 +742,7 @@ struct ManagedChild {
+@@ -635,7 +743,7 @@ struct ManagedChild {
  /// The session and app shutdown share ownership after INITIALIZED. Neither needs the other thread
  /// to make progress to start the shutdown timer. All waits and signals use the same child handle.
  struct RunningHost {
@@ -627,7 +635,7 @@ index 225ce3e..ce61c59 100644
      child: Mutex<ManagedChild>,
      writer: Arc<Mutex<WriterState>>,
      stopping: AtomicBool,
-@@ -643,9 +750,9 @@ struct RunningHost {
+@@ -643,9 +751,11 @@ struct RunningHost {
  }
  
  impl RunningHost {
@@ -635,12 +643,14 @@ index 225ce3e..ce61c59 100644
 -        let resources = Some(ExitResources { _job: job, _lifetime: lifetime });
 -        Arc::new(Self { session, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
 +    fn new(window: Arc<WindowSession>, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
++        #[cfg(windows)]
++        watch(&child, window.clone());
 +        let resources = Some(ExitResources { job, _lifetime: lifetime });
 +        Arc::new(Self { window, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
      }
  
      fn stop(self: &Arc<Self>) {
-@@ -655,14 +762,16 @@ impl RunningHost {
+@@ -655,14 +765,16 @@ impl RunningHost {
          if self.grace.is_zero() {
              // The test-only silent host has no protocol consumer.
              kill_and_wait(&mut self.child.lock().unwrap().child);
@@ -660,7 +670,7 @@ index 225ce3e..ce61c59 100644
          }).expect("spawn exthost exit thread");
          let writer = self.writer.clone();
          std::thread::Builder::new().name("exthost-terminate".into()).spawn(move || {
-@@ -670,11 +779,13 @@ impl RunningHost {
+@@ -670,11 +782,13 @@ impl RunningHost {
          }).expect("spawn exthost terminate thread");
      }
  
@@ -677,7 +687,7 @@ index 225ce3e..ce61c59 100644
      }
  
      fn exited_by(&self, deadline: Instant) -> bool {
-@@ -690,9 +801,10 @@ impl RunningHost {
+@@ -690,9 +804,10 @@ impl RunningHost {
          }
      }
  
@@ -690,7 +700,7 @@ index 225ce3e..ce61c59 100644
          }
          #[cfg(unix)]
          {
-@@ -704,14 +816,26 @@ impl RunningHost {
+@@ -704,14 +819,26 @@ impl RunningHost {
              }
              drop(child);
              if self.exited_by(deadline + KILL_WAIT) {
@@ -718,7 +728,7 @@ index 225ce3e..ce61c59 100644
      pub runtime: Runtime,
      /// out-exthost/bootstrap-exthost.js
      pub entry: &'a Path,
-@@ -724,7 +848,13 @@ impl ExtensionHost {
+@@ -724,7 +851,13 @@ impl ExtensionHost {
      /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
      pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
          anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
@@ -733,7 +743,7 @@ index 225ce3e..ce61c59 100644
          let mut lifetime = Some(HostLifetime::register()?);
          #[cfg(unix)]
          let socket_path = std::env::temp_dir().join(format!("vscode-gpui-exthost-{}-{}.sock", std::process::id(), unique()));
-@@ -735,7 +865,7 @@ impl ExtensionHost {
+@@ -735,7 +868,7 @@ impl ExtensionHost {
          let socket_path = PathBuf::from(pipe::random_ipc_handle());
          let mut listener = Listener::bind(&socket_path)?;
  
@@ -742,7 +752,7 @@ index 225ce3e..ce61c59 100644
          match std::env::current_exe() {
              Ok(path) => command.env("VSCODE_EXEC_PATH", path),
              Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
-@@ -752,27 +882,27 @@ impl ExtensionHost {
+@@ -752,27 +885,27 @@ impl ExtensionHost {
              .env("DO_NOT_TRACK", "1")
              .envs(options.extra_env);
          hide_console(&mut command);
@@ -775,7 +785,7 @@ index 225ce3e..ce61c59 100644
          let deadline = Instant::now() + Duration::from_secs(30);
          loop {
              match incoming.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
-@@ -795,7 +925,12 @@ impl ExtensionHost {
+@@ -795,7 +928,12 @@ impl ExtensionHost {
      }
  
      pub fn try_recv(&self) -> Option<Incoming> {
@@ -789,7 +799,7 @@ index 225ce3e..ce61c59 100644
      }
  
      /// `MessageType.Terminate`: the host deactivates its extensions (at most 5 s) and exits.
-@@ -830,14 +965,14 @@ impl ExtensionHost {
+@@ -830,14 +968,14 @@ impl ExtensionHost {
          let (stream, peer) = Stream::pair().unwrap();
          let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
          let Inbox { shutdown, receiver: incoming } = inbox;
@@ -806,7 +816,7 @@ index 225ce3e..ce61c59 100644
      }
  }
  
-@@ -847,9 +982,9 @@ impl ExtensionHost {
+@@ -847,9 +985,9 @@ impl ExtensionHost {
      fn fake(child: Child, stream: Stream, inbox: Inbox, grace: Duration) -> Self {
          let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
          let Inbox { shutdown, receiver: incoming } = inbox;
@@ -818,7 +828,7 @@ index 225ce3e..ce61c59 100644
      }
  }
  
-@@ -866,20 +1001,28 @@ fn send_regular(writer: &Mutex<WriterState>, data: Vec<u8>) {
+@@ -866,20 +1004,28 @@ fn send_regular(writer: &Mutex<WriterState>, data: Vec<u8>) {
      write_frame(&mut writer.stream, &frame);
  }
  
@@ -850,7 +860,7 @@ index 225ce3e..ce61c59 100644
                      if frame.kind != FrameType::Regular {
                          continue;
                      }
-@@ -890,8 +1033,10 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
+@@ -890,8 +1036,10 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
                      state.incoming_id = frame.id;
                      drop(state);
                      received_regular = true;
@@ -863,7 +873,7 @@ index 225ce3e..ce61c59 100644
                      }
                  }
                  // Upstream acks within 2 s; on a local socket an immediate ack per read costs nothing.
-@@ -901,7 +1046,8 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
+@@ -901,11 +1049,33 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
                      write_frame(&mut state.stream, &ack);
                  }
              }
@@ -873,7 +883,32 @@ index 225ce3e..ce61c59 100644
          })
          .expect("spawn exthost reader thread");
  }
-@@ -913,11 +1059,23 @@ fn write_frame(stream: &mut Stream, frame: &Frame) {
+ 
++/// Tells the session of the end of the process: the pipe stays open while another program holds it too.
++#[cfg(windows)]
++fn watch(child: &Child, window: Arc<WindowSession>) {
++    use std::os::windows::io::{AsHandle, AsRawHandle};
++    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
++
++    let Ok(process) = child.as_handle().try_clone_to_owned() else { return };
++    std::thread::Builder::new()
++        .name("exthost-watch".into())
++        .spawn(move || {
++            // SAFETY: the handle is ours and open.
++            unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
++            // The reader takes the last messages meanwhile, and tells it itself if nobody else holds the pipe.
++            std::thread::sleep(Duration::from_millis(500));
++            if !window.pipe_ended.swap(true, Ordering::AcqRel) {
++                let _ = window.sender.send(Incoming::Closed);
++            }
++        })
++        .expect("spawn exthost watch thread");
++}
++
+ fn write_frame(stream: &mut Stream, frame: &Frame) {
+     let mut bytes = Vec::with_capacity(frame::HEADER_LENGTH + frame.data.len());
+     encode_frame(frame, &mut bytes);
+@@ -913,11 +1083,23 @@ fn write_frame(stream: &mut Stream, frame: &Frame) {
      let _ = stream.write_all(&bytes);
  }
  
@@ -898,7 +933,7 @@ index 225ce3e..ce61c59 100644
          let left = deadline.saturating_duration_since(Instant::now());
          anyhow::ensure!(!left.is_zero(), "extension host did not connect within {timeout:?}");
          match listener.accept(Some(left.min(Duration::from_millis(50)))) {
-@@ -932,7 +1090,7 @@ fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &Ho
+@@ -932,7 +1114,7 @@ fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &Ho
      listener.set_nonblocking(true)?;
      let deadline = std::time::Instant::now() + timeout;
      loop {
@@ -907,7 +942,7 @@ index 225ce3e..ce61c59 100644
          match listener.accept() {
              Ok((stream, _)) => {
                  stream.set_nonblocking(false)?;
-@@ -1012,6 +1170,57 @@ mod linux_tests {
+@@ -1012,6 +1194,66 @@ mod linux_tests {
  mod tests {
      use super::*;
  
@@ -952,6 +987,15 @@ index 225ce3e..ce61c59 100644
 +        assert!(matches!(host.try_recv(), Some(Incoming::Closed)));
 +    }
 +
++    /// A program that the host started may hold the pipe too, and go on after a crash of the host.
++    #[cfg(windows)]
++    #[test]
++    fn the_end_of_the_process_ends_the_connection() {
++        let (host, _peer) = ExtensionHost::silent(Inbox::default());
++        host.process.child.lock().unwrap().child.kill().unwrap();
++        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Closed)));
++    }
++
 +    #[test]
 +    fn what_is_no_frame_ends_the_connection() {
 +        let (host, mut peer) = ExtensionHost::silent(Inbox::default());
@@ -965,7 +1009,7 @@ index 225ce3e..ce61c59 100644
      /// `bun --version` output and the gate the extension host start applies to it. The packaged app bundles
      /// 1.4.5; an older Bun on PATH (a development run) must be refused by name, not by a missing native module.
      #[test]
-@@ -1026,7 +1235,7 @@ mod tests {
+@@ -1026,7 +1268,7 @@ mod tests {
      }
  
      /// rscode#1086: a Bun killed by SIGILL on a CPU older than its build falls back to a Node that runs, and names
@@ -974,7 +1018,7 @@ index 225ce3e..ce61c59 100644
      #[cfg(unix)]
      #[test]
      fn a_bun_that_cannot_run_falls_back_to_node() {
-@@ -1053,9 +1262,9 @@ mod tests {
+@@ -1053,9 +1295,9 @@ mod tests {
          std::fs::remove_dir_all(&dir).unwrap();
          assert_eq!(picked.unwrap(), Runtime::Node);
          assert!(rejected.is_err(), "{rejected:?}");
@@ -987,7 +1031,7 @@ index 225ce3e..ce61c59 100644
          assert_eq!(pick_runtime(Runtime::Node, &missing, &missing).unwrap(), Runtime::Node);
      }
  
-@@ -1072,15 +1281,15 @@ mod tests {
+@@ -1072,15 +1314,15 @@ mod tests {
      /// still keeps bun beside rscode must keep working.
      #[test]
      fn a_bundled_runtime_is_found_in_resources_before_macos() {
@@ -1025,8 +1069,137 @@ index 612bfa9..0069cfe 100644
      // SAFETY: a session without a proxy of its own; the handle lives for the process.
      let session = *SESSION.get_or_init(|| unsafe { WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0) } as usize);
      if session == 0 {
+diff --git a/native/crates/exthost/src/rpc.rs b/native/crates/exthost/src/rpc.rs
+index 180af6a..994bff6 100644
+--- a/native/crates/exthost/src/rpc.rs
++++ b/native/crates/exthost/src/rpc.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! RPC messages of src/vs/workbench/services/extensions/common/rpcProtocol.ts.
+ //! Every message: type u8, request id u32 BE, then a body that depends on the type.
+ 
+@@ -163,7 +164,7 @@ pub fn encode(message: &Message) -> Vec<u8> {
+ }
+ 
+ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
+-    let mut r = Reader { bytes, offset: 0 };
++    let mut r = Reader { bytes, offset: 0, marks: 0 };
+     let kind = r.u8()?;
+     let req = r.u32()?;
+     Ok(match kind {
+@@ -172,7 +173,7 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
+             let method_len = r.u8()? as usize;
+             let method = String::from_utf8(r.take(method_len)?.to_vec())?;
+             let args = if kind <= 2 {
+-                let values: Vec<Value> = serde_json::from_slice(r.long()?)?;
++                let values: Vec<Value> = r.json()?;
+                 values.into_iter().map(Arg::Json).collect()
+             } else {
+                 read_mixed_args(&mut r)?
+@@ -184,10 +185,10 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
+         6 => Message::Cancel { req },
+         7 => Message::ReplyOk { req, value: Reply::Empty },
+         8 => Message::ReplyOk { req, value: Reply::Buffer(r.long()?.to_vec()) },
+-        9 => Message::ReplyOk { req, value: Reply::Json(serde_json::from_slice(r.long()?)?) },
++        9 => Message::ReplyOk { req, value: Reply::Json(r.json()?) },
+         10 => {
+             let count = r.u32()?;
+-            let mut json = serde_json::from_slice(r.long()?)?;
++            let mut json = r.json()?;
+             drop_undefined_refs(&mut json);
+             let mut buffers = Vec::new();
+             for _ in 0..count {
+@@ -195,7 +196,7 @@ pub fn decode(bytes: &[u8]) -> anyhow::Result<Message> {
+             }
+             Message::ReplyOk { req, value: Reply::JsonWithBuffers { json, buffers } }
+         }
+-        11 => Message::ReplyErr { req, error: Some(serde_json::from_slice(r.long()?)?) },
++        11 => Message::ReplyErr { req, error: Some(r.json()?) },
+         12 => Message::ReplyErr { req, error: None },
+         other => anyhow::bail!("unknown rpc message type {other}"),
+     })
+@@ -262,11 +263,11 @@ fn read_mixed_args(r: &mut Reader) -> anyhow::Result<Vec<Arg>> {
+     let mut args = Vec::with_capacity(count as usize);
+     for _ in 0..count {
+         args.push(match r.u8()? {
+-            ARG_STRING => Arg::Json(serde_json::from_slice(r.long()?)?),
++            ARG_STRING => Arg::Json(r.json()?),
+             ARG_VSBUFFER => Arg::Buffer(r.long()?.to_vec()),
+             ARG_SERIALIZED_OBJECT_WITH_BUFFERS => {
+                 let buffer_count = r.u32()?;
+-                let mut json = serde_json::from_slice(r.long()?)?;
++                let mut json = r.json()?;
+                 drop_undefined_refs(&mut json);
+                 let mut buffers = Vec::new();
+                 for _ in 0..buffer_count {
+@@ -284,6 +285,26 @@ fn read_mixed_args(r: &mut Reader) -> anyhow::Result<Vec<Arg>> {
+ struct Reader<'a> {
+     bytes: &'a [u8],
+     offset: usize,
++    /// Of the JSON read so far.
++    marks: usize,
++}
++
++/// The most of `,`, `:`, `[` and `{` in the JSON of one message. A value takes 72 bytes, and an array or an object
++/// some hundred more, however short its text is.
++const MAX_MARKS: usize = 1_000_000;
++
++fn marks(json: &[u8]) -> usize {
++    let (mut count, mut quoted, mut escaped) = (0, false, false);
++    for byte in json {
++        match byte {
++            _ if escaped => escaped = false,
++            b'\\' if quoted => escaped = true,
++            b'"' => quoted = !quoted,
++            b',' | b':' | b'[' | b'{' if !quoted => count += 1,
++            _ => {}
++        }
++    }
++    count
+ }
+ 
+ impl<'a> Reader<'a> {
+@@ -303,6 +324,13 @@ impl<'a> Reader<'a> {
+         Ok(u32::from_be_bytes(self.take(4)?.try_into()?))
+     }
+ 
++    fn json<T: serde::de::DeserializeOwned>(&mut self) -> anyhow::Result<T> {
++        let text = self.long()?;
++        self.marks += marks(text);
++        anyhow::ensure!(self.marks <= MAX_MARKS, "a message of more than {MAX_MARKS} values");
++        Ok(serde_json::from_slice(text)?)
++    }
++
+     fn long(&mut self) -> anyhow::Result<&'a [u8]> {
+         let len = self.u32()? as usize;
+         self.take(len)
+@@ -355,6 +383,24 @@ mod tests {
+         assert_eq!(args[0], Arg::JsonWithBuffers { json: json!({ "newResource": {"path": "/a"}, "list": [null, {"$$ref$$": 0}] }), buffers: vec![vec![1]] });
+     }
+ 
++    #[test]
++    fn values_are_counted_before_they_are_read() {
++        assert_eq!(marks(br#"[{"a,[\"":[1,2]},"\\",":"]"#), 7);
++        let many = Value::Array(vec![json!(0); MAX_MARKS / 2 + 1]);
++        let request = |args| Message::Request { req: 1, rpc_id: 2, method: "$m".into(), args, cancellable: false };
++        assert!(decode(&encode(&request(vec![Arg::Json(many.clone())]))).is_ok());
++        for message in [
++            request(vec![Arg::Json(many.clone()), Arg::Json(many.clone())]),
++            // In each argument by itself, too.
++            request(vec![Arg::Undefined, Arg::Json(many.clone()), Arg::Json(many.clone())]),
++            Message::ReplyOk { req: 1, value: Reply::Json(json!([many, many])) },
++            Message::ReplyOk { req: 1, value: Reply::JsonWithBuffers { json: json!([many, many]), buffers: vec![] } },
++            Message::ReplyErr { req: 1, error: Some(json!([many, many])) },
++        ] {
++            assert!(decode(&encode(&message)).unwrap_err().to_string().contains("values"));
++        }
++    }
++
+     #[test]
+     fn an_undefined_argument_is_sent_as_undefined() {
+         assert_eq!(Arg::from_value(undefined()), Arg::Undefined);
 diff --git a/native/crates/exthost/src/session.rs b/native/crates/exthost/src/session.rs
-index a06e183..3576cef 100644
+index a06e183..b489fa6 100644
 --- a/native/crates/exthost/src/session.rs
 +++ b/native/crates/exthost/src/session.rs
 @@ -1,3 +1,4 @@
@@ -1167,7 +1340,7 @@ index a06e183..3576cef 100644
                  self.workspace.as_mut().expect("checked by the match guard").start(req, &method, &args);
              }
              Message::Request { req, rpc_id, method, args, .. } => {
-@@ -710,7 +736,7 @@ impl Session {
+@@ -710,16 +736,16 @@ impl Session {
                  };
                  match (forward.path_of)(proxy, &method) {
                      Some(main_thread::Path::Forwarded) => {
@@ -1176,6 +1349,17 @@ index a06e183..3576cef 100644
                          if std::env::var_os("EXTHOST_TRACE").is_some() {
                              eprintln!("forward> {proxy}.{method} {args:?}");
                          }
+-                        let args = args.into_iter().map(forwarded_arg).collect();
++                        let args = forwarded_args(args);
+                         (forward.send)(ForwardedRequest { req, proxy, method, args });
+                         return Ok(true);
+                     }
+                     Some(main_thread::Path::Observed) => {
+-                        let args = args.iter().cloned().map(forwarded_arg).collect();
++                        let args = forwarded_args(args.clone());
+                         (forward.send)(ForwardedRequest { req: OBSERVED_REQ, proxy, method: method.clone(), args });
+                     }
+                     Some(main_thread::Path::Blocking) | None => {}
 @@ -727,12 +753,12 @@ impl Session {
                  self.serve(req, rpc_id, method, args);
              }
@@ -1264,13 +1448,27 @@ index a06e183..3576cef 100644
  
  /// urlService.ts `NativeURLService.create`: the uri with the product's scheme.
  pub fn app_uri(uri: &Value) -> Value {
-@@ -911,14 +954,24 @@ fn arg_value(arg: Arg) -> Value {
+@@ -899,11 +942,11 @@ pub fn app_uri(uri: &Value) -> Value {
+ }
+ 
+ /// A forwarded argument as JSON: a `VSBuffer` becomes the array of its bytes, also where a `{"$$ref$$": i}` stands for one.
+-fn arg_value(arg: Arg) -> Value {
++fn arg_value(arg: Arg, room: &mut usize) -> Value {
+     match arg {
+         Arg::Json(value) => value,
+         Arg::JsonWithBuffers { mut json, buffers } => {
+-            restore_buffer_refs(&mut json, &buffers);
++            restore_within(&mut json, &buffers, room);
+             json
+         }
+         Arg::Buffer(buffer) => json!(buffer),
+@@ -911,24 +954,40 @@ fn arg_value(arg: Arg) -> Value {
      }
  }
  
-+/// The most bytes of buffers that go into one JSON, where each takes the room of a `Value`: a host can refer to one
-+/// buffer many times. OpenIDE refuses a call whose JSON is that long.
-+const MAX_RESTORED: usize = 1024 * 1024;
++/// The most bytes of buffers that go into the JSON of one message: 8 MB, as each byte becomes a `Value`. A host can
++/// refer to one buffer many times. What is cut here is over what OpenIDE takes in one call, so it is refused.
++const MAX_RESTORED: usize = 8 * 1024 * 1024 / size_of::<Value>();
 +
  pub fn restore_buffer_refs(value: &mut Value, buffers: &[Vec<u8>]) {
 +    restore_within(value, buffers, &mut { MAX_RESTORED });
@@ -1292,7 +1490,34 @@ index a06e183..3576cef 100644
          _ => {}
      }
  }
-@@ -985,7 +1038,7 @@ mod tests {
+ 
++/// One `MAX_RESTORED` for all of them.
++fn forwarded_args(args: Vec<Arg>) -> Vec<Value> {
++    let mut room = MAX_RESTORED;
++    args.into_iter().map(|arg| forwarded_arg(arg, &mut room)).collect()
++}
++
+ /// A forwarded request's argument; a `VSBuffer` (mainThreadWebviews.ts `$postMessage` buffers) travels as
+ /// `{"$vsbuffer": <base64>}` in the JSON the app reads.
+-fn forwarded_arg(arg: Arg) -> Value {
++fn forwarded_arg(arg: Arg, room: &mut usize) -> Value {
+     match arg {
+         Arg::Buffer(bytes) => json!({ VSBUFFER_KEY: STANDARD.encode(bytes) }),
+-        arg => arg_value(arg),
++        arg => arg_value(arg, room),
+     }
+ }
+ 
+@@ -978,14 +1037,14 @@ mod tests {
+     #[test]
+     fn forwarded_buffers_become_byte_arrays() {
+         let arg = Arg::JsonWithBuffers { json: json!([{ "type": "output", "output": {"$$ref$$": 0} }]), buffers: vec![vec![104, 105]] };
+-        assert_eq!(arg_value(arg), json!([{ "type": "output", "output": [104, 105] }]));
+-        assert_eq!(arg_value(Arg::Buffer(vec![1])), json!([1]));
++        assert_eq!(arg_value(arg, &mut { MAX_RESTORED }), json!([{ "type": "output", "output": [104, 105] }]));
++        assert_eq!(arg_value(Arg::Buffer(vec![1]), &mut { MAX_RESTORED }), json!([1]));
+     }
+ 
      #[test]
      fn app_uris_take_the_product_scheme() {
          let uri = json!({ "scheme": "vscode", "authority": "pub.ext", "path": "callback", "query": "a=1" });
@@ -1301,7 +1526,7 @@ index a06e183..3576cef 100644
      }
  
      /// 1.150.0 mainThreadWorkspace.ts: `$initializeWorkspace(data, mode, trusted)`, the mode always `WorkbenchMode.Editor`.
-@@ -1029,7 +1082,7 @@ mod tests {
+@@ -1029,7 +1088,7 @@ mod tests {
          let workspace = Workspace::from_file(file.clone());
          let paths = SessionPaths { app_root: Path::new("/app"), user_data: Path::new("/user"), workspace: Some(&workspace) };
          let init = init_data(&paths, &[], "1.147.0");
@@ -1310,7 +1535,7 @@ index a06e183..3576cef 100644
          let name = format!("session-test-{} (Workspace)", std::process::id());
          assert_eq!(init.fields["workspace"]["name"], name);
          assert_eq!(init.fields["workspace"]["configuration"], file_uri(&file));
-@@ -1106,6 +1159,22 @@ mod tests {
+@@ -1106,6 +1165,29 @@ mod tests {
          assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(5)).expect("ask_workbench hung"), Some(Ok(json!("answered"))));
      }
  
@@ -1325,15 +1550,22 @@ index a06e183..3576cef 100644
 +        assert_eq!((log.host_calls.len(), log.host_calls["MainThreadX.$1"]), (4096, 2));
 +        assert_eq!((log.console.len(), log.console[0].len()), (1000, 4096));
 +        let mut json = json!([{ "$$ref$$": 0 }, { "$$ref$$": 0 }, { "$$ref$$": 0 }]);
-+        restore_buffer_refs(&mut json, &[vec![1; 700 * 1024]]);
++        let long = MAX_RESTORED / 2 + 1;
++        restore_buffer_refs(&mut json, &[vec![1; long]]);
 +        let sizes: Vec<usize> = json.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).collect();
-+        assert_eq!(sizes, [700 * 1024, 324 * 1024, 0]);
++        assert_eq!(sizes, [long, MAX_RESTORED - long, 0]);
++        // All arguments of a call share the limit.
++        let refs = json!(vec![json!({ "$$ref$$": 0 }); 256]);
++        let args = vec![Arg::JsonWithBuffers { json: refs, buffers: vec![vec![1; 4096]] }; 8];
++        let all = forwarded_args(args);
++        let bytes = |arg: &Value| arg.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).sum::<usize>();
++        assert_eq!(all.iter().map(bytes).sum::<usize>(), MAX_RESTORED);
 +    }
 +
      // Issue 116: the reply to every model change the workbench sent stayed in `results`.
      #[test]
      fn replies_nobody_takes_are_dropped() {
-@@ -1115,7 +1184,8 @@ mod tests {
+@@ -1115,7 +1197,8 @@ mod tests {
          let forgotten = session.send_request("ExtHostDocuments", "$acceptModelSaved", Vec::new());
          session.forget_result(forgotten);
          let taken = session.send_request("ExtHostCommands", "$executeContributedCommand", Vec::new());

@@ -1,7 +1,7 @@
 //! Speaks the extension host's side of the protocol, for tests. It takes the place of `bun.exe`: the last argument but
 //! one is its script, JSON:
 //!
-//! - `log`: a file. A line of JSON for each thing that happens: `start` (`pid`, `cwd`, `args`, the names of the
+//! - `log`: a file. A line of JSON for each thing that happens: `start` (`pid`, `cwd`, `args`, the
 //!   variables in `env`), `child` (its process id), `init` (what it is told at first), `request` (service, method,
 //!   arguments), `reply` (the number of a call of ours, from 1, and its value), `error` (the same), `sent` (how many of
 //!   the flood are written).
@@ -9,6 +9,7 @@
 //! - `answers`: by method, a value or `{"error": "text"}`. Others get `undefined`.
 //! - `silent`: methods that get no answer.
 //! - `raw`: bytes to write after `$startExtensionHost`, and `messages`: contents of whole frames.
+//! - `values`: n, a call with the arguments `[0]`, n times.
 //! - `flood`: `[n, m]`, n calls with m bytes each.
 //! - `stderr`: a text to write there at the start.
 //! - `start_child`, `never_connect`, `ignore_terminate`, `deaf` (reads nothing after the start), `exit_after_ready`
@@ -42,9 +43,11 @@ fn main() {
     let script: Value = serde_json::from_slice(&script).expect("JSON");
     let log = script["log"].as_str().expect("a log");
     let log = File::options().append(true).create(true).open(log).unwrap();
-    let names = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    let text = |part: std::ffi::OsString| part.to_string_lossy().into_owned();
+    let env = std::env::vars_os().map(|(name, value)| (text(name), json!(text(value))));
+    let env: serde_json::Map<_, _> = env.collect();
     let cwd = std::env::current_dir().unwrap();
-    let start = json!({ "pid": std::process::id(), "cwd": cwd, "args": &args[1..], "env": names.collect::<Vec<_>>() });
+    let start = json!({ "pid": std::process::id(), "cwd": cwd, "args": &args[1..], "env": env });
     note(&log, "start", start);
     if let Some(text) = script["stderr"].as_str() {
         eprint!("{text}");
@@ -183,6 +186,22 @@ impl Host {
         }
         for bytes in self.script["messages"].as_array().into_iter().flatten() {
             self.send(serde_json::from_value(bytes.clone()).unwrap());
+        }
+        if let Some(count) = self.script["values"].as_u64() {
+            let args = format!("[{}[0]]", "[0],".repeat(count as usize - 1));
+            let len = (args.len() as u32).to_be_bytes();
+            let head = [
+                1,
+                0,
+                0,
+                0,
+                200,
+                proxy_id("MainThreadCommands"),
+                2,
+                b'$',
+                b'v',
+            ];
+            self.send([&head[..], &len, args.as_bytes()].concat());
         }
         if let Ok(raw) = serde_json::from_value::<Vec<u8>>(self.script["raw"].clone()) {
             self.out.lock().unwrap().0.write_all(&raw).ok();
