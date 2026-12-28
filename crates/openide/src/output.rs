@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use rune::{El, Key, KeyEvent, LocalTime, Mods, TextStyle, Tx, col, text};
 use rune_kit::{AnsiLog, ControlSize, Kit, LogView, Select, SelectOption, SelectState};
 
@@ -27,24 +27,52 @@ const MAX_LINE: usize = 4 * 1024;
 /// The text without logins in addresses, without the values of `token=` and `password=`, and
 /// without what follows `Authorization:`. Other secrets stay. For a text that was cut before see
 /// `clean_start`.
-// shortcut: an address with a port and a later `@` (`h:80/@x`) loses all up to that: it looks like a
-// password with a `/` in it. Read the port if such addresses matter.
+// shortcut: a password of digits and a `/` (`me:12/x@host`) stays, as it looks like a port. Know the
+// hosts if that matters.
 pub fn without_logins(text: &str) -> String {
-    static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
-        let address = r#"(://)(?:[^\s'"/:@]*:[^\s'"]*|[^\s'"/]*)@"#;
-        let value = r#"((?:token|password)=)["']?[^\s&"'#]+"#;
-        let header = r#"(authorization["']?[ \t]*[:=][ \t]*)[^\r\n]+"#;
-        let all = format!("(?i){address}|{value}|{header}");
-        Regex::new(&all).expect("a valid pattern")
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        let value = r#"(?i)((?:token|password)=)["']?[^\s&"'#]+"#;
+        Regex::new(value).expect("a valid pattern")
     });
-    let shown = |found: &Captures| match found.get(1) {
-        Some(_) => "://".to_owned(),
-        None => {
-            let name = found.get(2).or(found.get(3));
-            format!("{}***", name.map_or("", |name| name.as_str()))
-        }
-    };
-    LOGIN.replace_all(text, shown).into_owned()
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        let header = r#"(?i)(authorization["']?[ \t]*[:=][ \t]*)[^\r\n]+"#;
+        Regex::new(header).expect("a valid pattern")
+    });
+    // One after the other: together they look at the rest of a long word again for each match.
+    let mut out = String::with_capacity(text.len());
+    let ends = |c: char| c.is_whitespace() || c == '\'' || c == '"';
+    for word in text.split_inclusive(ends) {
+        without_login(word, &mut out);
+    }
+    let out = VALUE.replace_all(&out, "${1}***");
+    HEADER.replace_all(&out, "${1}***").into_owned()
+}
+
+/// Adds the word without the logins in its addresses. Goes through it once, however many it has.
+fn without_login(mut word: &str, out: &mut String) {
+    // The last `@`, counted from the end.
+    let last = word.rfind('@').map(|at| word.len() - at);
+    while let Some(at) = word.find("://") {
+        let (scheme, rest) = word.split_at(at + 3);
+        out.push_str(scheme);
+        word = rest;
+        let Some(last) = last.and_then(|last| rest.len().checked_sub(last)) else {
+            break;
+        };
+        let first = rest.find(['/', ':', '@']).unwrap_or(last);
+        let after = &rest[first + 1..];
+        let port = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        let has_port = first > 0 && port.len() < after.len() && port.starts_with('/');
+        let login = match rest.as_bytes()[first] {
+            // A name alone, up to the last `@` before the path.
+            b'@' => rest.split('/').next().and_then(|host| host.rfind('@')),
+            // With a password, which may hold anything.
+            b':' if !has_port => Some(last),
+            _ => None,
+        };
+        word = &rest[login.map_or(0, |end| end + 1)..];
+    }
+    out.push_str(word);
 }
 
 /// The first `max` bytes of the text without logins, also if one is cut there. Looks at little more
@@ -80,7 +108,11 @@ impl Log {
 
     /// Adds a text of one line or more, which may hold anything.
     pub fn push(&mut self, said: &str, error: bool) {
-        let said = clean_start(said, MAX_BYTES);
+        self.push_clean(&clean_start(said, MAX_BYTES), error);
+    }
+
+    /// The same for a text without logins.
+    pub fn push_clean(&mut self, said: &str, error: bool) {
         let ms = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = LocalTime::at(ms.map_or(0, |t| t.as_millis() as i64));
         let time = format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second);
@@ -374,7 +406,20 @@ mod tests {
                 "https://me:s/x@h \"https://b:t/@h\"",
                 "https://h \"https://h\"",
             ),
+            // Behind a port in the same word.
+            (
+                "http://h:80/@x,https://me:pw@h/",
+                "http://h:80/@x,https://h/",
+            ),
             // Not a login.
+            (
+                "http://localhost:5173/@vite/client",
+                "http://localhost:5173/@vite/client",
+            ),
+            (
+                "http://localhost:4873/@types/node",
+                "http://localhost:4873/@types/node",
+            ),
             ("https://host/a@b git@host:x", "https://host/a@b git@host:x"),
             (
                 "https://x.org/@types/node a://",
@@ -402,6 +447,32 @@ mod tests {
             log.push(said, false);
             let first = log.lines.lines().next().unwrap().text();
             assert_eq!(&first[9..], shown.lines().next().unwrap());
+        }
+    }
+
+    #[test]
+    fn taking_logins_out_takes_no_time() {
+        for part in [
+            "://:token=x&",
+            "://:8/://:a",
+            "://h:8/://:a",
+            "://a@",
+            "://a@/",
+            "://a:b@/",
+            "://a/",
+            "authorization ",
+            "://",
+        ] {
+            for end in ["", "@", " @", &format!("@{}", "x".repeat(200_000))] {
+                let text = part.repeat(200_000 / part.len()) + end;
+                let start = std::time::Instant::now();
+                without_logins(&text);
+                assert!(
+                    start.elapsed().as_secs() < 2,
+                    "{part} {:?}",
+                    start.elapsed()
+                );
+            }
         }
     }
 
