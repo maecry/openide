@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use rune::{El, Key, KeyEvent, LocalTime, Mods, TextStyle, Tx, col, text};
 use rune_kit::{AnsiLog, ControlSize, Kit, LogView, Select, SelectOption, SelectState};
 
@@ -24,6 +24,45 @@ const MAX_LINES: usize = 5_000;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINE: usize = 4 * 1024;
 
+/// The text without logins in addresses, without the values of `token=` and `password=`, and
+/// without what follows `Authorization:`. Other secrets stay. For a text that was cut before see
+/// `clean_start`.
+// shortcut: an address with a port and a later `@` (`h:80/@x`) loses all up to that: it looks like a
+// password with a `/` in it. Read the port if such addresses matter.
+pub fn without_logins(text: &str) -> String {
+    static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+        let address = r#"(://)(?:[^\s'"/:@]*:[^\s'"]*|[^\s'"/]*)@"#;
+        let value = r#"((?:token|password)=)["']?[^\s&"'#]+"#;
+        let header = r#"(authorization["']?[ \t]*[:=][ \t]*)[^\r\n]+"#;
+        let all = format!("(?i){address}|{value}|{header}");
+        Regex::new(&all).expect("a valid pattern")
+    });
+    let shown = |found: &Captures| match found.get(1) {
+        Some(_) => "://".to_owned(),
+        None => {
+            let name = found.get(2).or(found.get(3));
+            format!("{}***", name.map_or("", |name| name.as_str()))
+        }
+    };
+    LOGIN.replace_all(text, shown).into_owned()
+}
+
+/// The first `max` bytes of the text without logins, also if one is cut there. Looks at little more
+/// than that.
+pub fn clean_start(text: &str, max: usize) -> String {
+    let mut seen = &text[..text.floor_char_boundary(max.saturating_add(MAX_LINE))];
+    if seen.len() < text.len()
+        && let Some(at) = seen.rfind("://")
+        && !seen[at..].contains(char::is_whitespace)
+    {
+        // Whether a login begins there can no longer be told.
+        seen = &seen[..at + 3];
+    }
+    let mut clean = without_logins(seen);
+    clean.truncate(clean.floor_char_boundary(max));
+    clean
+}
+
 /// Lines with the time, of which the oldest go.
 pub struct Log {
     lines: AnsiLog,
@@ -41,10 +80,7 @@ impl Log {
 
     /// Adds a text of one line or more, which may hold anything.
     pub fn push(&mut self, said: &str, error: bool) {
-        static LOGIN: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"://[^\s/]*@").expect("a valid pattern"));
-        let said = &said[..said.floor_char_boundary(MAX_BYTES)];
-        let said = LOGIN.replace_all(said, "://");
+        let said = clean_start(said, MAX_BYTES);
         let ms = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = LocalTime::at(ms.map_or(0, |t| t.as_millis() as i64));
         let time = format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second);
@@ -323,20 +359,64 @@ mod tests {
     }
 
     #[test]
-    fn an_address_is_shown_without_its_password() {
-        let mut log = Log::new();
+    fn logins_are_taken_out() {
         for (said, shown) in [
             ("to https://me:secret@host/x.git", "to https://host/x.git"),
             (
-                "'ssh://token@host' https://a:p@ss@h/@b",
-                "'ssh://host' https://h/@b",
+                "'ssh://token@host' https://a:p@ss@h",
+                "'ssh://host' https://h",
             ),
+            (
+                "'https://me:se/cr@et@host/x' failed",
+                "'https://host/x' failed",
+            ),
+            (
+                "https://me:s/x@h \"https://b:t/@h\"",
+                "https://h \"https://h\"",
+            ),
+            // Not a login.
             ("https://host/a@b git@host:x", "https://host/a@b git@host:x"),
+            (
+                "https://x.org/@types/node a://",
+                "https://x.org/@types/node a://",
+            ),
+            (
+                "GET /x?access_token=ab%20c&y=1",
+                "GET /x?access_token=***&y=1",
+            ),
+            (
+                "?a=1&Token=x#t PASSWORD='p' q",
+                "?a=1&Token=***#t PASSWORD=***' q",
+            ),
+            (
+                "authorization: Basic abc==\nnext",
+                "authorization: ***\nnext",
+            ),
+            (
+                "{\"Authorization\": \"Bearer x y\"}",
+                "{\"Authorization\": ***",
+            ),
         ] {
+            assert_eq!(without_logins(said), shown);
+            let mut log = Log::new();
             log.push(said, false);
-            let last = log.lines.lines().last().unwrap().text();
-            assert_eq!(&last[9..], shown);
+            let first = log.lines.lines().next().unwrap().text();
+            assert_eq!(&first[9..], shown.lines().next().unwrap());
         }
+    }
+
+    #[test]
+    fn a_login_that_is_cut_in_two_does_not_show() {
+        // However much of it is left at the end.
+        for secret in [10, 100, 3_000, 10_000] {
+            let text = format!("see https://me:{}@host/x and more", "s".repeat(secret));
+            for max in [8, 14, 16, 20, 60, 150, 5_000] {
+                let start = clean_start(&text, max);
+                assert!(start.len() <= max && !start.contains("me:"), "{start}");
+                assert!(start.starts_with("see http"));
+            }
+        }
+        assert_eq!(clean_start("https://host/x", 100), "https://host/x");
     }
 
     #[test]
@@ -571,5 +651,36 @@ mod tests {
         f.ide.stop_servers(|_| true);
         let said = lines(&mut f.ide, SERVERS);
         assert_eq!(said, ["rust-analyzer: ready", "rust-analyzer: stopped"]);
+    }
+
+    #[test]
+    fn a_chatty_server_adds_a_bounded_number_of_lines() {
+        let mut f = Fixture::new(&["a.rs"]);
+        let says = json!({"jsonrpc": "2.0", "method": "window/logMessage",
+            "params": {"type": 3, "message": "a\n".repeat(4_096)}});
+        f.ide.attach_fake("rs", json!({"send": vec![says; 400]}));
+        let count = |ide: &mut Ide| {
+            let lines = &ide.output.log(SERVERS).lines;
+            lines.evicted_lines() as usize + lines.line_count()
+        };
+        let mut left_out = false;
+        let start = std::time::Instant::now();
+        while !left_out {
+            assert!(start.elapsed().as_secs() < 10);
+            let before = count(&mut f.ide);
+            f.ide.pump_lsp();
+            // `ready`, and what was left out.
+            assert!(count(&mut f.ide) - before <= 1_000 + 2);
+            left_out = lines(&mut f.ide, SERVERS)
+                .iter()
+                .any(|l| l.ends_with(" messages of language servers were left out."));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let all = f.ide.output.log(SERVERS).lines.lines();
+        let all: Vec<_> = all.map(|l| l.text().to_owned()).collect();
+        // The first after `ready`: 50 lines, and one for the rest.
+        assert!(all[1].ends_with(": a") && all[50] == "  a");
+        assert_eq!(all[51], "  \u{2026}");
+        assert!(all[52].ends_with(": a"));
     }
 }

@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::agent_panel::visible;
 use crate::app::Wake;
+use crate::output::without_logins;
 
 /// Of one message, in bytes.
 // shortcut: 64 MB of small values (`[0,0,..]`) take about 1.1 GB once parsed; read into types, or
@@ -323,8 +324,19 @@ fn run(l: &Launch, ends: Ends) -> String {
     }
     // Bounded: what the server started may keep the pipe open.
     let _ = done.recv_timeout(Duration::from_millis(500));
-    let said = filter_stderr(&String::from_utf8_lossy(&lock(&said)));
+    let said = reason(&lock(&said));
     if said.is_empty() { ENDED.into() } else { said }
+}
+
+/// What of the end of stderr may be shown.
+fn reason(tail: &[u8]) -> String {
+    let cut = tail.len() >= MAX_STDERR;
+    // The first word could be the end of a password.
+    let from = match tail.iter().position(u8::is_ascii_whitespace) {
+        _ if !cut => 0,
+        at => at.unwrap_or(tail.len()),
+    };
+    filter_stderr(&String::from_utf8_lossy(&tail[from..]))
 }
 
 /// `program` in the folder, with the environment every server gets.
@@ -482,7 +494,7 @@ pub fn filter_stderr(text: &str) -> String {
         line.trim().to_owned()
     });
     let line = lines.into_iter().find(|line| !line.is_empty());
-    short(&line.unwrap_or_default())
+    short(&without_logins(&line.unwrap_or_default()))
 }
 
 /// The folder with either kind of separator, also doubled as in a text in quotes, as a URI spells
@@ -909,5 +921,24 @@ mod tests {
             let asked = fs::read_to_string(root.path().join("asked")).unwrap();
             assert_eq!(asked.trim(), "which rust-analyzer 0");
         }
+    }
+
+    #[test]
+    fn the_reason_holds_no_login() {
+        let said = "x\nno way to https://me:se/cret@host/x";
+        assert_eq!(filter_stderr(said), "no way to https://host/x");
+        // Cut inside it, at the end and at the start.
+        let said = format!("{} https://me:secret@host/x", "x".repeat(MAX_ERROR - 14));
+        assert!(!filter_stderr(&said).contains("me:"));
+        let tail = Mutex::new(Vec::new());
+        let long = format!(
+            "{}https://me:secret@host/x {}",
+            "x".repeat(99),
+            "y".repeat(MAX_STDERR - 12)
+        );
+        keep_tail(long.as_bytes(), &tail);
+        let shown = reason(&lock(&tail));
+        assert!(shown.starts_with('y'), "{shown}");
+        assert_eq!(reason(b"short https://a:b@h"), "short https://h");
     }
 }

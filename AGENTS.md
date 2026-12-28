@@ -316,7 +316,8 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 ## Output
 - A channel is a name in `output.rs`: `ide.output.log("Name").push(text, error)` writes to it and makes it if there is none; one that is always there goes into `Output::default`. On the UI thread only: a worker sends its
   lines with its answer, as `git::noted` does for `scm.rs`. In a pump, `Ide::shows_output` says whether that changed what is on screen. `Ide::show_output(Some("Name"))` opens one.
-- `Log::push` is the one way in: it bounds, spells out escape codes with `visible` (so do not call that before) and takes the login out of addresses. What of a server may name the home folder goes through `transport::without_home` first.
+- `Log::push` is the one way in: it bounds, spells out escape codes with `visible` (so do not call that before) and takes logins out with
+  `without_logins`, as git's errors and a server's reasons do. Cut a text only after that, or with `clean_start`. A source that can flood needs a limit for each pump, as `Room` in `lsp/mod.rs`. What of a server may name the home folder goes through `transport::without_home` first.
 - The view is Rune's `LogView`, which builds only the lines on screen. `AnsiLogView` lays out the whole text each time: only for short ones.
 - `git::ask` notes each command inside `git::noted`. A secret must not get into git's arguments: they are shown.
 
