@@ -20,10 +20,13 @@ All are in `openide.patch`, and each changed file says so in its first line, but
 |---|---|
 | `port/product.json` | our names and addresses, `release` 0, no `extensionEnabledApiProposals` |
 | `native/Cargo.toml` | only what these five crates use |
-| `exthost/src/session.rs` | `URL_PROTOCOL` is `openide`, and its tests |
+| `exthost/src/session.rs` | `URL_PROTOCOL` is `openide`, and its tests; `Session::begin` is `start` without the wait; limits for the log, for buffers in JSON, and no reply is kept that nobody asked for |
+| `exthost/src/frame.rs` | a frame over 16 MB is an error as soon as its header is there |
 | `exthost/src/request/windows.rs` | the user agent is `OpenIDE` |
 | `exthost/src/stores/static_registry.rs` | the registry's state is in `.openide/registries` |
 | `exthost/src/lib.rs` | the program's name on a Mac, and the text about a Bun that cannot run, and their tests |
+| `exthost/src/lib.rs` | `HostOptions::program`: which file runs, and who starts it and hears of its end; the reader hands on 256 messages or 64 MB and then waits, and ends at what is no frame (`ExtensionHost::fault`); `Closed` is given again each time; a host that ends as it starts is seen at once |
+| `exthost/src/{exit_tests,bin/exthost-probe}.rs` | `program: None` |
 | `exthost/src/zip.rs` | `Entry::size` and `Entry::compressed_size`, to look at before unpacking |
 | `exthost/src/extension_management.rs` | `UserExtensions::install_archive`, for a package that is read already |
 | `exthost/src/{extension_management,extension_validator}/tests.rs` | our name in the expected texts |
@@ -58,7 +61,7 @@ Without `--check` the script puts back what `openide.patch` says, and an edit th
 ## The crates' own tests
 
 ```sh
-CARGO_TARGET_DIR=target/vendor cargo test --manifest-path vendor/rscode/native/Cargo.toml -p exthost -- frame rpc zip scan session targz job
+CARGO_TARGET_DIR=target/vendor cargo test --manifest-path vendor/rscode/native/Cargo.toml -p exthost -- frame rpc zip scan session targz job tests::closing tests::what_is
 ```
 
 They compile without RSCode's fixtures. These fail here, and not for a fault in the code:

@@ -1,0 +1,1168 @@
+//! The thread that starts the extension host and talks with it, through RSCode's crates. What comes from the
+//! host is checked here for its size and goes on as plain values.
+//!
+//! Nobody here waits for good: if the app does not take what is there, this thread waits in `Ui::say`, then the
+//! crate's reader, then the host. `Host::stop` closes the first and has the process ended after its time, which
+//! ends each read and write on its pipe.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::{Child, Command, Stdio};
+use std::slice;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
+use std::time::{Duration, Instant};
+
+use config::workspace::Workspace;
+use exthost::main_thread::{MainThread, Path};
+use exthost::main_thread_storage::MainThreadStorage;
+use exthost::rpc::{Arg, Reply};
+use exthost::scan::ScannedExtension;
+use exthost::session::{
+    ForwardedRequest, OBSERVED_REQ, Session, SessionPaths, init_data, workspace_data,
+};
+use exthost::{ExtensionHost, HostOptions, Inbox, OnEnd, Program, Runtime, Waker};
+use openide_agent::tools;
+use serde_json::{Value, json};
+
+use super::host::{Ends, FromHost, Host, Launch, ToHost};
+use super::runtime::VSCODE;
+use super::services::{By, by};
+use crate::app::Wake;
+use crate::lsp::transport::filter_stderr;
+
+/// Of the arguments of one call, and of one answer, as JSON.
+const MAX_ARGS: usize = 1024 * 1024;
+/// What is shown of the host's stderr, in bytes.
+const MAX_STDERR: u64 = 64 * 1024;
+/// Characters of an error that the host answers with.
+const MAX_ERROR: usize = 2000;
+/// How long a host takes to end at most: 6 s after Terminate, and then it is killed.
+const END: Duration = Duration::from_secs(9);
+
+/// The variables that the host gets, in any case of letters. Everything else may be a secret.
+const PASSED: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "COMPUTERNAME",
+    "ComSpec",
+    "DriverData",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LOCALAPPDATA",
+    "LOGNAME",
+    "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "PSModulePath",
+    "PUBLIC",
+    "SESSIONNAME",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SystemDrive",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "USER",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "windir",
+];
+/// Only without a user and a password in the address.
+const PROXIES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+#[cfg(target_os = "linux")]
+const DESKTOP: &[&str] = &["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"];
+
+fn is_passed(name: &OsStr, value: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let is_in = |list: &[&str]| list.iter().any(|one| one.eq_ignore_ascii_case(name));
+    #[cfg(target_os = "linux")]
+    if is_in(DESKTOP) || name.starts_with("XDG_") || name.starts_with("LC_") {
+        return true;
+    }
+    let plain = |value: &str| !value.contains('@');
+    is_in(PASSED) || is_in(PROXIES) && value.to_str().is_some_and(plain)
+}
+
+/// Returns at once. A failure comes as `Closed`.
+pub fn start(launch: Launch, wake: Wake) -> Host {
+    let inbox = Inbox::default();
+    let (shutdown, waker) = (inbox.shutdown_handle(), inbox.waker());
+    let stop = move || {
+        // It takes a lock.
+        std::thread::spawn(move || shutdown.close());
+    };
+    let run = move |Ends { sent, say }| {
+        let ui = Ui { say, wake };
+        let thread = std::thread::Builder::new().name("ext-session".into());
+        let work = move || work(launch, &ui, sent, inbox);
+        thread.spawn(work).expect("a thread can start")
+    };
+    Host::new(move || waker.wake(), stop, run)
+}
+
+/// The way to the app.
+#[derive(Clone)]
+struct Ui {
+    say: SyncSender<FromHost>,
+    wake: Wake,
+}
+
+impl Ui {
+    /// Waits while the app has not taken what is there. After `Host::stop` it goes nowhere.
+    fn say(&self, m: FromHost) {
+        if self.say.send(m).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+fn work(launch: Launch, ui: &Ui, sent: Receiver<ToHost>, inbox: Inbox) {
+    let (process, gone) = channel();
+    let (stderr, lines) = channel();
+    let session = || run(launch, ui, sent, inbox, process, stderr, &lines);
+    let why = catch_unwind(AssertUnwindSafe(session));
+    let why = why.unwrap_or_else(|_| "of an error in OpenIDE".into());
+    // Its last words may say more than we know, and come a moment later.
+    let until = Instant::now() + Duration::from_millis(300);
+    while let Ok(line) = lines.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        ui.say(FromHost::Log(line));
+    }
+    ui.say(FromHost::Closed(why));
+    // So that the end of this thread is the end of the process. Nothing is sent there.
+    gone.recv_timeout(END).ok();
+}
+
+/// Until the end of the host, or `Host::stop`. Gives the reason.
+fn run(
+    launch: Launch,
+    ui: &Ui,
+    sent: Receiver<ToHost>,
+    inbox: Inbox,
+    process: Sender<()>,
+    stderr: Sender<String>,
+    lines: &Receiver<String>,
+) -> String {
+    let shutdown = inbox.shutdown_handle();
+    let program = program(&launch, process, stderr, inbox.waker());
+    let (mut session, started) = match begin(launch, program, ui, sent, inbox) {
+        Ok(begun) => begun,
+        Err(e) => return format!("it did not start: {}", reason(&e)),
+    };
+    ui.say(FromHost::Ready);
+    loop {
+        if shutdown.is_closed() {
+            return "it was stopped".into();
+        }
+        lines
+            .try_iter()
+            .for_each(|line| ui.say(FromHost::Log(line)));
+        session.flush_main_thread();
+        if let Some(Err(e)) = session.take_result(started) {
+            ui.say(FromHost::Log(message(&e)));
+        }
+        let wrong = match session.pump(session.idle_timeout()) {
+            Ok(true) => continue,
+            Ok(false) => match session.host.fault() {
+                Some(fault) => fault.to_owned(),
+                None => return "it ended by itself".into(),
+            },
+            Err(e) => reason(&e),
+        };
+        return format!("it sent what OpenIDE cannot read: {wrong}");
+    }
+}
+
+/// One line that may be shown.
+fn reason(error: &anyhow::Error) -> String {
+    let text: String = format!("{error:#}").chars().take(MAX_ERROR).collect();
+    filter_stderr(&text)
+}
+
+/// Starts the host and tells it all it needs to begin. Whether it did shows later: an extension that starts with it
+/// may wait for the user, and the request given is answered after that.
+fn begin(
+    launch: Launch,
+    program: Program,
+    ui: &Ui,
+    sent: Receiver<ToHost>,
+    inbox: Inbox,
+) -> anyhow::Result<(Session, u32)> {
+    // As `quality` below, and before the first registry is made.
+    config::registry::use_stable_quality();
+    let workspace = launch.folder.map(Workspace::folder);
+    let paths = SessionPaths {
+        app_root: &launch.runtime.root,
+        user_data: &launch.data,
+        workspace: workspace.as_ref(),
+    };
+    let global = launch.data.join("User").join("globalStorage");
+    let storage = MainThreadStorage::open(&paths, &global, None)?;
+    let extensions = launch.extensions.into_iter().map(|e| ScannedExtension {
+        // As the host spells it: `Installed::id` is in small letters.
+        id: e.manifest["identifier"]["value"]
+            .as_str()
+            .unwrap_or(&e.id)
+            .into(),
+        location: e.folder,
+        description: e.manifest,
+    });
+    let extensions: Vec<_> = extensions.collect();
+    let mut init = init_data(&paths, &extensions, VSCODE);
+    init.fields["quality"] = json!("stable");
+    init.fields["consoleForward"]["includeStack"] = json!(false);
+
+    let options = HostOptions {
+        program: Some(program),
+        runtime: Runtime::Bun,
+        entry: &launch.runtime.entry(),
+        extra_env: Vec::new(),
+        // Else Bun fetches a missing package from the network and runs it.
+        extra_args: vec!["--no-install".into()],
+        inbox,
+    };
+    let mut session = Session::new(ExtensionHost::start(options, &init)?);
+    session.storage = Some(storage);
+    let (reply, replies) = channel();
+    let to_app = ui.clone();
+    session.forward(path, move |call| forward(call, &to_app, &reply), replies);
+    session.main_thread = Some(Box::new(Link {
+        sent,
+        ui: ui.clone(),
+        waiting: Vec::new(),
+        ids: extensions.iter().map(|e| e.id.clone()).collect(),
+    }));
+    // The session sends it only if it serves files. Without it the host takes `C:\A` and `c:\a` for two.
+    let disk = json!({ "$mid": 1, "scheme": "file", "path": "/dummy" });
+    let args = vec![disk, json!(files::disk::CAPABILITIES)];
+    session.notify("ExtHostFileSystemInfo", "$acceptProviderInfos", args);
+    let data = workspace.as_ref().map(|w| workspace_data(&init, w));
+    let started = session.begin(&extensions, data);
+    Ok((session, started))
+}
+
+/// `process` and `stderr` are dropped once the process, and its stderr, are gone.
+fn program(launch: &Launch, process: Sender<()>, stderr: Sender<String>, waker: Waker) -> Program {
+    let (root, scrub_env) = (launch.runtime.root.clone(), launch.scrub_env.clone());
+    let path = launch.runtime.bun();
+    let start = move |command: &mut Command| -> io::Result<(Child, OnEnd)> {
+        environment(command, &scrub_env);
+        // Not the open folder: Bun runs what a `bunfig.toml` there names.
+        command.current_dir(root);
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        command.stderr(Stdio::piped());
+        let (mut child, group) = tools::start(command)?;
+        if let Some(from) = child.stderr.take() {
+            let thread = std::thread::Builder::new().name("ext-stderr".into());
+            thread.spawn(move || read_stderr(from, stderr, &waker))?;
+        }
+        let end = move |by_itself| {
+            // What an extension started, such as a browser, is the user's by now. After a crash or a kill it is not.
+            if by_itself {
+                group.let_go();
+            } else {
+                drop(group);
+            }
+            drop(process);
+        };
+        Ok((child, Box::new(end)))
+    };
+    let start = Box::new(start);
+    Program { path, start }
+}
+
+/// Leaves of our variables only what is `PASSED`, and what the crate has set.
+fn environment(command: &mut Command, scrub_env: &[String]) {
+    let set = command.get_envs();
+    let set = set.filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())));
+    let set: Vec<_> = set.collect();
+    command.env_clear();
+    command.envs(std::env::vars_os().filter(|(name, value)| is_passed(name, value)));
+    command.envs(set);
+    tools::prepare(command, scrub_env);
+}
+
+/// Reads to the end, so that the host never waits in a write.
+fn read_stderr(mut from: impl Read, lines: Sender<String>, waker: &Waker) {
+    let mut head = BufReader::new(from.by_ref().take(MAX_STDERR));
+    let mut line = Vec::new();
+    while matches!(head.read_until(b'\n', &mut line), Ok(1..)) {
+        let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+        lines.send(text).ok();
+        waker.wake();
+        line.clear();
+    }
+    drop(lines);
+    io::copy(&mut from, &mut io::sink()).ok();
+}
+
+// ---- Calls ----
+
+/// Who answers. `None`: the session.
+fn path(service: &str, method: &str) -> Option<Path> {
+    match by(service, method) {
+        Some(By::Session) => None,
+        None => Some(Path::Forwarded),
+    }
+}
+
+/// Hands a call of the host to the app.
+fn forward(call: ForwardedRequest, ui: &Ui, reply: &Sender<(u32, Result<Value, Value>)>) {
+    let ForwardedRequest {
+        req,
+        proxy: service,
+        method,
+        args,
+    } = call;
+    if service.is_empty() {
+        return ui.say(FromHost::Cancel(req));
+    }
+    if !fits(&args) {
+        let why = format!("{service}.{method} was refused: its arguments are over 1 MB");
+        if req != OBSERVED_REQ {
+            reply.send((req, Err(error(&why)))).ok();
+        }
+        return ui.say(FromHost::Log(why));
+    }
+    ui.say(if req == OBSERVED_REQ {
+        FromHost::Saw {
+            service,
+            method,
+            args,
+        }
+    } else {
+        FromHost::Call {
+            req,
+            service,
+            method,
+            args,
+        }
+    });
+}
+
+/// Whether the values are at most `MAX_ARGS` bytes of JSON.
+fn fits(values: &[Value]) -> bool {
+    struct Room(usize);
+    impl Write for Room {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let left = self.0.checked_sub(bytes.len());
+            self.0 = left.ok_or(io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Room(MAX_ARGS), values).is_ok()
+}
+
+/// As VS Code sends an `Error`.
+fn error(message: &str) -> Value {
+    json!({ "$isError": true, "name": "Error", "message": message, "stack": "" })
+}
+
+/// What the app sent, and which of its calls are not answered yet.
+struct Link {
+    sent: Receiver<ToHost>,
+    ui: Ui,
+    /// The request, and the app's own number for it.
+    waiting: Vec<(u32, u64)>,
+    /// Of the extensions that run.
+    ids: HashSet<String>,
+}
+
+impl MainThread for Link {
+    fn handle(
+        &mut self,
+        _: &mut Session,
+        service: &'static str,
+        method: &str,
+        args: &[Arg],
+    ) -> Option<Result<Reply, Value>> {
+        if service != "MainThreadStorage" {
+            return None;
+        }
+        // It is for keeping settings in step between computers, which we do not.
+        if method == "$registerExtensionStorageKeysToSync" {
+            return Some(Ok(Reply::Empty));
+        }
+        // Everything stored stays in memory too: not under any name that the host makes up.
+        let known =
+            matches!(args.get(1), Some(Arg::Json(Value::String(id))) if self.ids.contains(id));
+        (!known).then(|| Err(error("No such extension runs")))
+    }
+
+    /// In the order in which the app sent them.
+    fn flush(&mut self, session: &mut Session) {
+        for m in self.sent.try_iter() {
+            match m {
+                ToHost::Answer { req, result } => {
+                    session.reply(req, result.map_err(|why| error(&why)));
+                }
+                ToHost::Call {
+                    id,
+                    service,
+                    method,
+                    args,
+                } => {
+                    let args = args.into_iter().map(Arg::from_value).collect();
+                    self.waiting
+                        .push((session.send_request(service, method, args), id));
+                }
+                // There are none yet but the defaults.
+                ToHost::ReadSettings(_) => {}
+            }
+        }
+        let ui = &self.ui;
+        self.waiting.retain(|(req, id)| {
+            let Some(result) = session.take_result(*req) else {
+                return true;
+            };
+            let result = match result {
+                Ok(value) if fits(slice::from_ref(&value)) => Ok(value),
+                Ok(_) => Err("The answer is over 1 MB".into()),
+                Err(e) => Err(message(&e)),
+            };
+            ui.say(FromHost::Reply { id: *id, result });
+            false
+        });
+    }
+}
+
+/// Of an error as the host sends it, which may be any value.
+fn message(error: &Value) -> String {
+    let text = error["message"].as_str().or(error.as_str());
+    let text = text.unwrap_or("The extension failed without saying why");
+    text.chars().take(MAX_ERROR).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    use openide_agent::config::{Config, EditorConfig, Provider};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::ext::runtime::RuntimeDir;
+    use crate::testing;
+
+    /// Longer than a host takes that has to be killed.
+    const ENDS: Duration = Duration::from_secs(9);
+
+    fn fake() -> PathBuf {
+        static BUILT: OnceLock<PathBuf> = OnceLock::new();
+        // The copy of this program that `the_host_sees_only_listed_variables` starts is told.
+        let build = || match std::env::var_os("OPENIDE_TEST_FAKE") {
+            Some(built) => built.into(),
+            None => testing::example("fake_exthost"),
+        };
+        BUILT.get_or_init(build).clone()
+    }
+
+    /// Until it gives something, for at most 30 s: the machine may be busy.
+    fn wait<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(got) = get() {
+                return got;
+            }
+            assert!(start.elapsed().as_secs() < 30, "{what}: nothing came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn runs(pid: &Value) -> bool {
+        let pid = Pid::from_u32(pid.as_u64().unwrap() as u32);
+        let mut system = System::new().unwrap();
+        let one = ProcessesToUpdate::Some(&[pid]);
+        system.refresh_processes_specifics(one, true, ProcessRefreshKind::nothing());
+        system.process(pid).is_some()
+    }
+
+    /// `fake_exthost` with a script, run by `start`.
+    struct Try {
+        dir: TempDir,
+        host: Option<Host>,
+        came: RefCell<VecDeque<FromHost>>,
+    }
+
+    impl Try {
+        fn new(script: Value) -> Try {
+            Try::again(tempfile::tempdir().unwrap(), script, |_| ())
+        }
+
+        /// In a folder that may have been used before.
+        fn again(dir: TempDir, mut script: Value, change: impl FnOnce(&mut Launch)) -> Try {
+            let root = dir.path().join("exthost");
+            let runtime = RuntimeDir { root };
+            fs::create_dir_all(runtime.entry().parent().unwrap()).unwrap();
+            if !runtime.bun().exists() {
+                fs::copy(fake(), runtime.bun()).unwrap();
+            }
+            let log = dir.path().join("log");
+            fs::remove_file(&log).ok();
+            script["log"] = json!(log);
+            fs::write(runtime.entry(), script.to_string()).unwrap();
+            let mut launch = launch(&dir, runtime);
+            change(&mut launch);
+            let host = Some(start(launch, Arc::new(|| ())));
+            let came = RefCell::default();
+            Try { dir, host, came }
+        }
+
+        fn host(&self) -> &Host {
+            self.host.as_ref().unwrap()
+        }
+
+        /// The first of what comes that is wanted. The rest is dropped.
+        fn until<T>(&self, what: &str, mut want: impl FnMut(FromHost) -> Option<T>) -> T {
+            wait(what, || {
+                let mut came = self.came.borrow_mut();
+                came.extend(self.host().take(200).0);
+                std::iter::from_fn(|| came.pop_front()).find_map(&mut want)
+            })
+        }
+
+        fn ready(&self) {
+            self.until("ready", |m| match m {
+                FromHost::Closed(why) => panic!("{why}"),
+                m => matches!(m, FromHost::Ready).then_some(()),
+            });
+        }
+
+        fn call(&self) -> (u32, &'static str, String, Vec<Value>) {
+            self.until("a call", |m| match m {
+                FromHost::Call {
+                    req,
+                    service,
+                    method,
+                    args,
+                } => Some((req, service, method, args)),
+                FromHost::Closed(why) => panic!("{why}"),
+                _ => None,
+            })
+        }
+
+        fn closed(&self) -> String {
+            self.until("the end", |m| match m {
+                FromHost::Closed(why) => Some(why),
+                _ => None,
+            })
+        }
+
+        /// What the fake wrote in its log under this name, once there is one that is wanted.
+        fn logged(&self, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+            wait(what, || {
+                let all = fs::read_to_string(self.dir.path().join("log")).ok()?;
+                // The last line may not be whole.
+                let lines = all
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+                let mut lines = lines.filter_map(|mut l| l.get_mut(what).map(Value::take));
+                lines.find(&want)
+            })
+        }
+
+        fn request(&self, method: &str) -> Value {
+            self.logged("request", |r| r[1] == method)[2].clone()
+        }
+
+        fn gone(&self, within: Duration, pids: &[&Value]) {
+            let start = Instant::now();
+            while pids.iter().any(|pid| runs(pid)) {
+                assert!(start.elapsed() < within, "a process is left");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn launch(dir: &TempDir, runtime: RuntimeDir) -> Launch {
+        Launch {
+            runtime,
+            data: dir.path().join("extensions-data"),
+            folder: None,
+            extensions: testing::install_hello(&dir.path().join("extensions")),
+            editor: EditorConfig::default(),
+            scrub_env: Vec::new(),
+        }
+    }
+
+    fn answer(req: u32, result: Result<Value, String>) -> ToHost {
+        ToHost::Answer { req, result }
+    }
+
+    fn ping(id: u64) -> ToHost {
+        ToHost::Call {
+            id,
+            service: "ExtHostCommands",
+            method: "$executeContributedCommand",
+            args: vec![json!("hello.ping")],
+        }
+    }
+
+    fn reply(t: &Try, wanted: u64) -> Result<Value, String> {
+        t.until("a reply", |m| match m {
+            FromHost::Reply { id, result } if id == wanted => Some(result),
+            FromHost::Closed(why) => panic!("{why}"),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_handshake_and_a_call() {
+        let t = Try::new(json!({
+            "calls": [["MainThreadMessageService", "$showMessage", 1, "hello"],
+                ["MainThreadCommands", "$registerCommand", "a.b"]],
+            "answers": { "$executeContributedCommand": "pong", "$activateByEvent": { "error": "no such event" } },
+        }));
+        t.ready();
+        let start = t.logged("start", |_| true);
+        assert_eq!(start["cwd"], json!(t.dir.path().join("exthost")));
+        let args = start["args"].as_array().unwrap();
+        assert!(args.contains(&json!("--no-install")), "{args:?}");
+        assert!(args.contains(&json!("--no-env-file")), "{args:?}");
+        let init = t.logged("init", |_| true);
+        let about = [
+            &init["version"],
+            &init["quality"],
+            &init["environment"]["appName"],
+        ];
+        assert_eq!(about, [VSCODE, "stable", "OpenIDE"]);
+        assert_eq!(init["consoleForward"]["includeStack"], false);
+        assert_eq!(init["extensions"]["allExtensions"][0]["name"], "hello");
+
+        let (first, service, method, args) = t.call();
+        let said = (service, method.as_str(), args);
+        let wanted = (
+            "MainThreadMessageService",
+            "$showMessage",
+            vec![json!(1), json!("hello")],
+        );
+        assert_eq!(said, wanted);
+        let (second, ..) = t.call();
+        // The call goes out before the answers that were queued after it.
+        assert!(t.host().send(ping(7)));
+        assert!(t.host().send(answer(second, Err("not now".into()))));
+        assert!(t.host().send(answer(first, Ok(json!({ "picked": 0 })))));
+        assert_eq!(reply(&t, 7), Ok(json!("pong")));
+        t.logged("reply", |r| *r == json!([first, { "picked": 0 }]));
+        let error = t.logged("error", |r| r[0] == second);
+        assert_eq!(error[1]["message"], "not now");
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        let at = |text: &str| log.find(text).unwrap();
+        assert!(at("$executeContributedCommand") < at("not now") && at("not now") < at("picked"));
+
+        t.host().send(ToHost::Call {
+            id: 8,
+            service: "ExtHostExtensionService",
+            method: "$activateByEvent",
+            args: vec![json!("x"), json!(0)],
+        });
+        assert_eq!(reply(&t, 8), Err("no such event".into()));
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("exthost");
+        fs::create_dir_all(root.join("out-exthost")).unwrap();
+        let host = start(launch(&dir, RuntimeDir { root }), Arc::new(|| ()));
+        let came = RefCell::default();
+        let host = Some(host);
+        let why = Try { dir, host, came }.closed();
+        assert!(why.starts_with("it did not start: "), "{why}");
+    }
+
+    #[test]
+    fn the_host_sees_only_listed_variables() {
+        const CHILD: &str = "OPENIDE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for proxy in ["http://p:1", "http://u:s@p:1"] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                let name = "ext::native::tests::the_host_sees_only_listed_variables";
+                child.args([name, "--exact", "--nocapture"]);
+                child.envs([(CHILD, "1"), ("HTTPS_PROXY", proxy)]);
+                child.env("OPENIDE_TEST_FAKE", fake());
+                child.env("TEMP", std::env::temp_dir());
+                for name in ["OPENAI_API_KEY", "MY_SECRET", "NODE_OPTIONS", "BUN_OPTIONS"] {
+                    child.env(name, "x");
+                }
+                let out = child.output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{said}{error}");
+                assert!(said.contains("1 passed"), "{said}");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let t = Try::again(dir, json!({}), |l| l.scrub_env = vec!["TEMP".into()]);
+        t.ready();
+        let names = t.logged("start", |_| true)["env"].take();
+        let names = names.as_array().unwrap();
+        let has = |name: &str| {
+            let mut names = names.iter().filter_map(Value::as_str);
+            names.any(|n| n.eq_ignore_ascii_case(name))
+        };
+        for name in [
+            "OPENAI_API_KEY",
+            "MY_SECRET",
+            "NODE_OPTIONS",
+            "BUN_OPTIONS",
+            "TEMP",
+            CHILD,
+        ] {
+            assert!(!has(name), "{name}");
+        }
+        assert!(has("PATH") && has("VSCODE_PID"), "{names:?}");
+        assert!(!cfg!(windows) || has("SystemRoot"), "{names:?}");
+        let plain = std::env::var("HTTPS_PROXY").unwrap() == "http://p:1";
+        assert_eq!(has("HTTPS_PROXY"), plain);
+    }
+
+    #[test]
+    fn what_the_host_is_told_holds_no_key() {
+        const MARKER: &str = "MARKER_OF_A_KEY";
+        let mut cfg = Config::default();
+        cfg.providers.push(Provider {
+            name: "p".into(),
+            base_url: format!("https://{MARKER}@example.com/v1"),
+            key_env: Some(MARKER.into()),
+            models: vec!["m".into()],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let t = Try::again(dir, json!({}), |l| {
+            l.editor = cfg.editor;
+            l.scrub_env = vec![MARKER.into()];
+        });
+        t.ready();
+        t.request("$startExtensionHost");
+        t.request("$initializeConfiguration");
+        let log = fs::read_to_string(t.dir.path().join("log")).unwrap();
+        assert!(!log.contains(MARKER));
+    }
+
+    #[test]
+    fn a_frame_over_the_limit_ends_the_host() {
+        for len in [16 * 1024 * 1024 + 1, u32::MAX] {
+            // A frame of ours that is announced, and never comes.
+            let raw = [&[1u8, 0, 0, 0, 9, 0, 0, 0, 0][..], &len.to_be_bytes()].concat();
+            let t = Try::new(json!({ "raw": raw }));
+            t.ready();
+            let why = t.closed();
+            assert!(
+                why.contains("cannot read") && why.contains(&len.to_string()),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flood_waits_in_the_host() {
+        const ALL: u64 = 100_000;
+        let t = Try::new(json!({ "flood": [ALL, 1000] }));
+        let sent = || {
+            let log = fs::read_to_string(t.dir.path().join("log")).unwrap_or_default();
+            let lines = log
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+            lines.filter_map(|l| l["sent"].as_u64()).next_back()
+        };
+        // Until it stands still.
+        let mut before = None;
+        let sent = wait("the flood", || {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = sent();
+            let still = now.is_some() && now == before;
+            before = now;
+            still.then_some(now).flatten()
+        });
+        // What the pipe itself holds is not taken: 64 kB.
+        assert!(sent <= 600 + 64, "{sent} were taken");
+        for i in 0..ALL {
+            assert_eq!(t.call().3[0], i);
+        }
+        // It still listens.
+        t.host().send(ping(1));
+        assert!(reply(&t, 1).is_ok());
+    }
+
+    #[test]
+    fn garbage_ends_the_host() {
+        let request = |rpc_id: u8, args: &str| {
+            let len = (args.len() as u32).to_be_bytes();
+            [
+                &[1, 0, 0, 0, 1, rpc_id, 2, b'$', b'm'][..],
+                &len,
+                args.as_bytes(),
+            ]
+            .concat()
+        };
+        let deep = format!("[{}{}]", "[".repeat(10_000), "]".repeat(10_000));
+        for bad in [
+            vec![200, 0, 0, 0, 1],
+            request(1, "[{\"a\":"),
+            request(1, &deep),
+            vec![1],
+            vec![],
+        ] {
+            let t = Try::new(json!({ "messages": [bad] }));
+            t.ready();
+            let why = t.closed();
+            assert!(why.contains("cannot read"), "{why}");
+        }
+        // Neither is a service. Answers that nobody waits for are dropped.
+        let no = vec![9, 0, 0, 0, 200, 0, 0, 0, 1, b'1'];
+        let t = Try::new(json!({ "messages": [request(0, "[]"), no, request(255, "[7]")] }));
+        t.ready();
+        assert_eq!((t.call().3, t.call().3), (vec![], vec![json!(7)]));
+    }
+
+    #[test]
+    fn arguments_over_1_mb_are_refused() {
+        let long = "x".repeat(MAX_ARGS);
+        let t = Try::new(json!({ "calls": [
+            ["MainThreadCommands", "$registerCommand", long],
+            ["MainThreadCommands", "$registerCommand", "a.b"],
+        ], "answers": { "$executeContributedCommand": long } }));
+        t.ready();
+        let log = t.until("a line", |m| match m {
+            FromHost::Log(line) => Some(line),
+            FromHost::Call { .. } => panic!("it came through"),
+            _ => None,
+        });
+        assert!(
+            log.starts_with("MainThreadCommands.$registerCommand was refused"),
+            "{log}"
+        );
+        assert_eq!(t.call().3, [json!("a.b")]);
+        t.logged("error", |e| e[0] == 1);
+        // The same for what it answers.
+        t.host().send(ping(1));
+        assert!(reply(&t, 1).unwrap_err().contains("over 1 MB"));
+    }
+
+    #[test]
+    fn no_process_is_left() {
+        let stubborn = json!({ "start_child": true, "ignore_terminate": true });
+        let crash = json!({ "start_child": true, "exit_after_ready": true });
+        for how in ["stop", "drop", "crash"] {
+            let script = if how == "crash" { &crash } else { &stubborn };
+            let mut t = Try::new(script.clone());
+            t.ready();
+            let pid = t.logged("start", |_| true)["pid"].take();
+            let child = t.logged("child", |_| true);
+            let begin = Instant::now();
+            match how {
+                "stop" => {
+                    let thread = t.host.take().unwrap().stop();
+                    assert!(begin.elapsed() < Duration::from_millis(100));
+                    thread.join().unwrap();
+                    assert!(!runs(&pid), "the thread ended before the process");
+                }
+                "drop" => drop(t.host.take()),
+                _ => assert_eq!(t.closed(), "it ended by itself"),
+            }
+            t.gone(ENDS.saturating_sub(begin.elapsed()), &[&pid, &child]);
+        }
+    }
+
+    #[test]
+    fn a_clean_end_leaves_what_it_started() {
+        let mut t = Try::new(json!({ "start_child": true }));
+        t.ready();
+        let pid = t.logged("start", |_| true)["pid"].take();
+        let child = t.logged("child", |_| true);
+        t.host.take().unwrap().stop().join().unwrap();
+        assert!(!runs(&pid));
+        std::thread::sleep(Duration::from_millis(500));
+        let still = runs(&child);
+        let id = child.as_u64().unwrap() as u32;
+        let mut end = match cfg!(windows) {
+            true => Command::new("taskkill"),
+            false => Command::new("kill"),
+        };
+        if cfg!(windows) {
+            end.args(["/F", "/PID"]);
+        }
+        end.arg(id.to_string()).output().unwrap();
+        assert!(still, "it was ended");
+    }
+
+    #[test]
+    fn stop_during_the_start_returns() {
+        for started in [false, true] {
+            let mut t = Try::new(json!({ "never_connect": true }));
+            if started {
+                t.logged("start", |_| true);
+            }
+            let begin = Instant::now();
+            let thread = t.host.take().unwrap().stop();
+            assert!(begin.elapsed() < Duration::from_millis(100));
+            wait("the thread's end", || thread.is_finished().then_some(()));
+            assert!(begin.elapsed() < ENDS);
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_host_that_ends_at_once_is_told_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let begin = Instant::now();
+        // It is no script, so the fake stops with a message.
+        let t = Try::again(dir, json!({ "stderr": "one\ntwo" }), |l| {
+            fs::write(l.runtime.entry(), "no script").unwrap();
+        });
+        let log = t.until("its last words", |m| match m {
+            FromHost::Log(line) if line.contains("JSON") => Some(line),
+            _ => None,
+        });
+        assert!(!log.contains('\n'), "{log}");
+        let why = t.closed();
+        assert!(why.contains("ended as it started"), "{why}");
+        assert!(begin.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn its_errors_are_lines_of_the_log() {
+        let long = "y".repeat(100_000);
+        let t = Try::new(json!({ "stderr": format!("one\r\ntwo\n{long}\nend\n") }));
+        let line = || {
+            t.until("a line", |m| match m {
+                FromHost::Log(line) => Some(line),
+                _ => None,
+            })
+        };
+        assert_eq!((line().as_str(), line().as_str()), ("one", "two"));
+        // The rest is read, or it would wait there.
+        assert_eq!(line().len(), 64 * 1024 - 9);
+        t.request("$startExtensionHost");
+    }
+
+    #[test]
+    fn a_host_that_reads_nothing_is_ended() {
+        let mut t = Try::new(json!({ "deaf": true }));
+        t.ready();
+        let pid = t.logged("start", |_| true)["pid"].take();
+        t.request("$startExtensionHost");
+        let big = || ToHost::Call {
+            id: 1,
+            service: "ExtHostCommands",
+            method: "$executeContributedCommand",
+            args: vec![json!("x".repeat(100_000))],
+        };
+        let mut sent = 0;
+        while t.host().send(big()) {
+            sent += 1;
+            assert!(sent < 3000, "it takes all");
+        }
+        let begin = Instant::now();
+        let thread = t.host.take().unwrap().stop();
+        assert!(begin.elapsed() < Duration::from_millis(100));
+        thread.join().unwrap();
+        assert!(begin.elapsed() < ENDS && !runs(&pid));
+    }
+
+    #[test]
+    fn stop_during_a_flood() {
+        let mut t = Try::new(json!({ "flood": [100_000, 1000] }));
+        let pid = t.logged("start", |_| true)["pid"].take();
+        t.logged("sent", |n| *n == 400);
+        let begin = Instant::now();
+        t.host.take().unwrap().stop().join().unwrap();
+        // It reads Terminate, and nobody has to kill it.
+        assert!(begin.elapsed().as_secs() < 5 && !runs(&pid));
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_an_answer() {
+        let t = Try::new(json!({
+            "messages": [[6, 0, 0, 0, 9]],
+            "silent": ["$startExtensionHost"],
+            "calls": [["MainThreadMessageService", "$showMessage"]],
+        }));
+        t.ready();
+        t.until("a cancel", |m| {
+            matches!(m, FromHost::Cancel(9)).then_some(())
+        });
+        let (req, ..) = t.call();
+        t.host().send(answer(req, Ok(json!(1))));
+        t.logged("reply", |r| *r == json!([req, 1]));
+        t.host().send(ping(3));
+        assert_eq!(reply(&t, 3), Ok(Value::Null));
+    }
+
+    #[test]
+    fn a_failed_start_is_in_the_log() {
+        let answers = json!({ "$startExtensionHost": { "error": "no extensions" } });
+        let t = Try::new(json!({ "answers": answers }));
+        t.ready();
+        t.until("a line", |m| match m {
+            FromHost::Log(line) => (line == "no extensions").then_some(()),
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn state_is_kept() {
+        let storage = "MainThreadStorage";
+        let id = "openide.hello";
+        let set = |shared: bool| json!([storage, "$setValue", shared, id, { "shared": shared }]);
+        let get = |shared: bool| json!([storage, "$initializeExtensionStorage", shared, id]);
+        let mut dir = tempfile::tempdir().unwrap();
+        for folder in ["a", "b"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        let mut run = |folder: &str, calls: Value| {
+            let used = std::mem::replace(&mut dir, tempfile::tempdir().unwrap());
+            let mut t = Try::again(used, json!({ "calls": calls }), |l| {
+                l.folder = Some(l.data.with_file_name(folder));
+            });
+            t.ready();
+            let last = calls.as_array().unwrap().len();
+            t.logged("reply", |r| r[0] == last);
+            let replies = [1, 2].map(|n| t.logged("reply", |r| r[0] == n)[1].take());
+            t.host.take().unwrap().stop().join().unwrap();
+            dir = t.dir;
+            replies.map(|r| serde_json::from_str::<Value>(r.as_str().unwrap_or("null")).unwrap())
+        };
+        let (global, own) = (json!({ "shared": true }), json!({ "shared": false }));
+        assert_eq!(
+            run("a", json!([set(true), set(false)])),
+            [Value::Null, Value::Null]
+        );
+        assert_eq!(
+            run("a", json!([get(true), get(false)])),
+            [global.clone(), own]
+        );
+        assert_eq!(
+            run("b", json!([get(true), get(false)])),
+            [global, Value::Null]
+        );
+    }
+
+    #[test]
+    fn nothing_is_stored_under_a_made_up_name() {
+        let t = Try::new(json!({ "calls": [
+            ["MainThreadStorage", "$setValue", true, "openide.other", "x"],
+            ["MainThreadStorage", "$registerExtensionStorageKeysToSync", { "id": "a", "version": "1" }, ["b"]],
+        ] }));
+        t.logged("error", |e| e[0] == 1);
+        t.logged("reply", |r| *r == json!([2, null]));
+    }
+
+    #[test]
+    fn a_death_during_an_update_is_seen() {
+        let t = Try::new(json!({ "exit_on_ack": true, "calls": [
+            ["MainThreadConfiguration", "$updateConfigurationOption", 1, "editor.tabSize", 2],
+        ] }));
+        t.ready();
+        assert_eq!(t.closed(), "it ended by itself");
+    }
+
+    #[test]
+    fn the_host_knows_the_file_system() {
+        let t = Try::new(json!({}));
+        let args = t.request("$acceptProviderInfos");
+        assert_eq!(args[0]["scheme"], "file");
+        // `PathCaseSensitive`
+        let sensitive = args[1].as_u64().unwrap() & 1024 != 0;
+        assert_eq!(sensitive, cfg!(target_os = "linux"));
+    }
+
+    /// With `bun.exe` and VS Code's own JavaScript, if they are there.
+    #[test]
+    fn real_host_starts() {
+        let Some(runtime) = testing::exthost() else {
+            return;
+        };
+        let mut dir = tempfile::tempdir().unwrap();
+        for count in 1..=2 {
+            let begin = Instant::now();
+            let host = start(launch(&dir, runtime.clone()), Arc::new(|| ()));
+            let came = RefCell::default();
+            let host = Some(host);
+            let mut t = Try { dir, host, came };
+            t.ready();
+            println!("ready after {} ms", begin.elapsed().as_millis());
+            t.host().send(ToHost::Call {
+                id: 1,
+                service: "ExtHostExtensionService",
+                method: "$activateByEvent",
+                args: vec![json!("onCommand:hello.ping"), json!(0)],
+            });
+            let (mut asked, mut said) = (false, false);
+            let result = t.until("the end of the command", |m| {
+                match m {
+                    FromHost::Closed(why) => panic!("{why}"),
+                    FromHost::Log(line) => println!("log: {line}"),
+                    FromHost::Reply { id: 1, result } => {
+                        assert_eq!(result, Ok(Value::Null));
+                        t.host().send(ping(2));
+                    }
+                    FromHost::Reply { result, .. } => return Some(result),
+                    FromHost::Call {
+                        req,
+                        service,
+                        method,
+                        args,
+                    } => {
+                        println!("{} ms {service}.{method}", begin.elapsed().as_millis());
+                        let value = match method.as_str() {
+                            "$showMessage" => {
+                                assert_eq!(args[1], "hello from extension");
+                                asked = true;
+                                json!(0) // the first button
+                            }
+                            "$logExtensionHostMessage" => {
+                                said |= args[0].to_string().contains("picked=Yes");
+                                Value::Null
+                            }
+                            // Of an output channel, which has to have a name.
+                            "$register" => json!("ext-output-1"),
+                            _ => Value::Null,
+                        };
+                        t.host().send(answer(req, Ok(value)));
+                    }
+                    _ => {}
+                }
+                None
+            });
+            // It counts in what is stored.
+            assert_eq!(result, Ok(json!(count)));
+            assert!(asked && said);
+            let begin = Instant::now();
+            t.host.take().unwrap().stop().join().unwrap();
+            println!("gone after {} ms", begin.elapsed().as_millis());
+            assert!(begin.elapsed().as_secs() < 6, "it had to be killed");
+            dir = t.dir;
+        }
+    }
+}

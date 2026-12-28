@@ -1,3 +1,4 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! Headless check of the extension host seam: start the host on Bun or Node, complete the handshake,
 //! round-trip one call each way, then activate every built-in extension that carries code.
 //! Prints a JSON report for comparing runs on Bun and Node.
@@ -49,7 +50,7 @@ fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     let inbox = Inbox::default();
     let waker = inbox.waker();
-    let host = ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env: vec![], extra_args: vec![], inbox }, &init)?;
+    let host = ExtensionHost::start(HostOptions { program: None, runtime, entry: &entry, extra_env: vec![], extra_args: vec![], inbox }, &init)?;
     let handshake_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut session = Session::new(host);
     let described: Vec<(&str, &Value)> = extensions.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();

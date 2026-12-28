@@ -1,3 +1,4 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! How a dropped `ExtensionHost` ends its process: utilityProcess.ts `waitForExit(extensionHostGraceTimeMs)`.
 
 use std::os::fd::OwnedFd;
@@ -160,7 +161,7 @@ fn quit_reaps_hosts_paused_during_startup() {
         let inbox = Inbox::default();
         let window = inbox.shutdown_handle();
         let start = std::thread::spawn(move || {
-            ExtensionHost::start(HostOptions { runtime: Runtime::Node, entry: &entry, extra_env: vec![("PHASE".into(), phase), ("MARKER".into(), marker)], extra_args: vec![], inbox }, &serde_json::json!({}))
+            ExtensionHost::start(HostOptions { program: None, runtime: Runtime::Node, entry: &entry, extra_env: vec![("PHASE".into(), phase), ("MARKER".into(), marker)], extra_args: vec![], inbox }, &serde_json::json!({}))
         });
         let pid = written(&dir, "pid").trim().parse::<i32>().expect("paused host pid");
         let closing_window = std::env::var_os("RSCODE_TEST_CLOSE_WINDOW").is_some();
@@ -244,7 +245,7 @@ fn blocked_session(dir: &Path, inbox: Inbox) -> (std::thread::JoinHandle<bool>, 
     "#).unwrap();
     let env = vec![("DIR".into(), dir.to_str().unwrap().to_owned())];
     let session = std::thread::spawn(move || {
-        let host = ExtensionHost::start(HostOptions { runtime: Runtime::Node, entry: &entry, extra_env: env, extra_args: vec![], inbox }, &serde_json::json!({})).unwrap();
+        let host = ExtensionHost::start(HostOptions { program: None, runtime: Runtime::Node, entry: &entry, extra_env: env, extra_args: vec![], inbox }, &serde_json::json!({})).unwrap();
         session::Session::new(host).request("ExtHostExtensionService", "$test_latency", vec![], None).is_err()
     });
     let pid = written(dir, "pid").trim().parse::<i32>().expect("session is awaiting its RPC");

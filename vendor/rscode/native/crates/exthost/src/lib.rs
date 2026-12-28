@@ -35,7 +35,7 @@ pub mod zip;
 #[cfg(windows)]
 pub mod pipe;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
@@ -44,8 +44,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use frame::{Frame, FrameReader, FrameType, encode_frame};
@@ -77,9 +77,21 @@ pub fn detach_console(command: &mut Command) {
 /// Keep this guard until the child finishes. Windows closes the job on task drop or process exit,
 /// even if the child is stuck and the parent never runs its destructors.
 #[must_use]
+#[derive(Default)]
 pub struct BackgroundJob {
     #[cfg(windows)]
-    _handle: std::os::windows::io::OwnedHandle,
+    _handle: Option<std::os::windows::io::OwnedHandle>,
+    /// Of a `Program`, which looks after its processes itself.
+    on_end: Option<OnEnd>,
+}
+
+/// Called once, when the process is gone: whether it ended by itself after Terminate.
+pub type OnEnd = Box<dyn FnOnce(bool) + Send>;
+
+impl Drop for BackgroundJob {
+    fn drop(&mut self) {
+        self.ended(false);
+    }
 }
 
 impl BackgroundJob {
@@ -93,10 +105,16 @@ impl BackgroundJob {
         #[cfg(windows)]
         {
             let (child, handle) = job::spawn(command)?;
-            Ok((child, Self { _handle: handle }))
+            Ok((child, Self { _handle: Some(handle), on_end: None }))
         }
         #[cfg(not(windows))]
-        Ok((command.spawn()?, Self {}))
+        Ok((command.spawn()?, Self::default()))
+    }
+
+    fn ended(&mut self, by_itself: bool) {
+        if let Some(on_end) = self.on_end.take() {
+            on_end(by_itself);
+        }
     }
 }
 
@@ -313,14 +331,88 @@ pub enum Incoming {
 /// workbench can queue work for a session that is not up yet.
 pub struct Inbox {
     shutdown: HostShutdown,
+    receiver: Messages,
+}
+
+/// How many messages, and bytes in them, the reader hands on before the session took one. Then it waits, and with it
+/// the host: a host that floods fills its own memory, not ours.
+const MAX_AHEAD: usize = 256;
+const MAX_AHEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the reader handed on and the session has not taken.
+#[derive(Default)]
+struct Ahead {
+    held: Mutex<Held>,
+    room: Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    messages: usize,
+    bytes: usize,
+    /// Nobody takes anything any more.
+    closed: bool,
+}
+
+impl Ahead {
+    /// Waits until there is room for a message; false if nobody takes it any more.
+    fn add(&self, bytes: usize) -> bool {
+        let mut held = self.held.lock().unwrap();
+        while !held.closed && held.messages > 0 && (held.messages >= MAX_AHEAD || held.bytes + bytes > MAX_AHEAD_BYTES) {
+            held = self.room.wait(held).unwrap();
+        }
+        held.messages += 1;
+        held.bytes += bytes;
+        !held.closed
+    }
+
+    fn taken(&self, bytes: usize) {
+        let mut held = self.held.lock().unwrap();
+        held.messages -= 1;
+        held.bytes -= bytes;
+        self.room.notify_all();
+    }
+
+    fn close(&self) {
+        self.held.lock().unwrap().closed = true;
+        self.room.notify_all();
+    }
+}
+
+/// The session's end of the channel. Taking a message makes room for the reader's next one.
+struct Messages {
     receiver: Receiver<Incoming>,
+    window: Arc<WindowSession>,
+    /// `Closed` came. It is given again each time: a `pump` inside a `pump` may have been the one that saw it.
+    closed: Cell<bool>,
+}
+
+impl Messages {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Incoming, RecvTimeoutError> {
+        if self.closed.get() {
+            return Ok(Incoming::Closed);
+        }
+        let incoming = self.receiver.recv_timeout(timeout)?;
+        match &incoming {
+            Incoming::Message(bytes) => self.window.ahead.taken(bytes.len()),
+            Incoming::Closed => self.closed.set(true),
+            Incoming::Wake => {}
+        }
+        Ok(incoming)
+    }
+}
+
+impl Drop for Messages {
+    fn drop(&mut self) {
+        self.window.ahead.close();
+    }
 }
 
 impl Default for Inbox {
     fn default() -> Self {
         let (sender, receiver) = channel();
-        let shutdown = HostShutdown(Arc::new(WindowSession { id: unique(), closed: AtomicBool::new(false), sender }));
-        Inbox { shutdown, receiver }
+        let window = Arc::new(WindowSession { id: unique(), closed: AtomicBool::new(false), sender, ahead: Ahead::default(), pipe_ended: AtomicBool::new(false), fault: OnceLock::new() });
+        Inbox { shutdown: HostShutdown(window.clone()), receiver: Messages { receiver, window, closed: Cell::new(false) } }
     }
 }
 
@@ -338,6 +430,11 @@ struct WindowSession {
     id: u64,
     closed: AtomicBool,
     sender: Sender<Incoming>,
+    ahead: Ahead,
+    /// The reader is done: the host closed the pipe or sent what is no frame.
+    pipe_ended: AtomicBool,
+    /// What was wrong with what the host sent.
+    fault: OnceLock<String>,
 }
 
 /// The window owns this handle before spawning its session. A replacement gets a fresh handle,
@@ -354,6 +451,7 @@ impl HostShutdown {
         if self.0.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.0.ahead.close();
         let mut hosts = HOSTS.0.lock().unwrap();
         if let Some(host) = hosts.starting.get_mut(&self.0.id) {
             host.cancel();
@@ -435,7 +533,7 @@ const EXIT_BOUND: Duration = GRACE_TIME.saturating_add(KILL_WAIT).saturating_add
 /// the thread that spawned a host ends only once it was reaped (`SPAWNED`).
 pub struct ExtensionHost {
     process: Arc<RunningHost>,
-    incoming: Receiver<Incoming>,
+    incoming: Messages,
 }
 
 #[derive(Default)]
@@ -553,8 +651,16 @@ struct StartingHost {
 }
 
 impl StartingHost {
-    fn spawn(command: &mut Command, inbox: &Inbox) -> anyhow::Result<Self> {
-        let (mut child, job) = BackgroundJob::spawn(command)?;
+    fn spawn(command: &mut Command, start: Option<StartProgram>, inbox: &Inbox) -> anyhow::Result<Self> {
+        let (mut child, job) = match start {
+            Some(start) => {
+                let (child, on_end) = start(command)?;
+                let mut job = BackgroundJob::default();
+                job.on_end = Some(on_end);
+                (child, job)
+            }
+            None => BackgroundJob::spawn(command)?,
+        };
         let session = inbox.shutdown.0.id;
         let mut hosts = HOSTS.0.lock().unwrap();
         if hosts.shutting_down || inbox.shutdown.is_closed() {
@@ -571,7 +677,7 @@ impl StartingHost {
         anyhow::ensure!(!hosts.shutting_down && !shutdown.is_closed(), "extension hosts are shutting down");
         let session = self.session.take().expect("pending handshake");
         let host = hosts.starting.remove(&session).expect("registered starting child");
-        let process = RunningHost::new(session, host.child, host.job, lifetime.take(), writer, GRACE_TIME);
+        let process = RunningHost::new(shutdown.0.clone(), host.child, host.job, lifetime.take(), writer, GRACE_TIME);
         hosts.running.insert(session, process.clone());
         Ok(process)
     }
@@ -614,7 +720,7 @@ pub fn wait_for_exits() {
             drop(hosts);
             for process in remaining {
                 kill_and_wait(&mut process.child.lock().unwrap().child);
-                process.finish();
+                process.finish(false);
             }
             return;
         }
@@ -624,7 +730,7 @@ pub fn wait_for_exits() {
 
 /// Retain the Windows job through reaping. Close its handle before notifying quit and the spawning thread.
 struct ExitResources {
-    _job: BackgroundJob,
+    job: BackgroundJob,
     _lifetime: Option<HostLifetime>,
 }
 
@@ -636,7 +742,7 @@ struct ManagedChild {
 /// The session and app shutdown share ownership after INITIALIZED. Neither needs the other thread
 /// to make progress to start the shutdown timer. All waits and signals use the same child handle.
 struct RunningHost {
-    session: u64,
+    window: Arc<WindowSession>,
     child: Mutex<ManagedChild>,
     writer: Arc<Mutex<WriterState>>,
     stopping: AtomicBool,
@@ -644,9 +750,9 @@ struct RunningHost {
 }
 
 impl RunningHost {
-    fn new(session: u64, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
-        let resources = Some(ExitResources { _job: job, _lifetime: lifetime });
-        Arc::new(Self { session, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
+    fn new(window: Arc<WindowSession>, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
+        let resources = Some(ExitResources { job, _lifetime: lifetime });
+        Arc::new(Self { window, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
     }
 
     fn stop(self: &Arc<Self>) {
@@ -656,14 +762,16 @@ impl RunningHost {
         if self.grace.is_zero() {
             // The test-only silent host has no protocol consumer.
             kill_and_wait(&mut self.child.lock().unwrap().child);
-            self.finish();
+            self.finish(false);
             return;
         }
+        // Else it ended before it was told to.
+        let connected = !self.window.pipe_ended.load(Ordering::Acquire);
         let deadline = Instant::now() + self.grace;
         let process = self.clone();
         std::thread::Builder::new().name("exthost-exit".into()).spawn(move || {
-            process.reap(deadline);
-            process.finish();
+            let by_itself = process.reap(deadline);
+            process.finish(by_itself && connected);
         }).expect("spawn exthost exit thread");
         let writer = self.writer.clone();
         std::thread::Builder::new().name("exthost-terminate".into()).spawn(move || {
@@ -671,11 +779,13 @@ impl RunningHost {
         }).expect("spawn exthost terminate thread");
     }
 
-    fn finish(self: &Arc<Self>) {
-        HOSTS.0.lock().unwrap().running.remove(&self.session);
+    fn finish(self: &Arc<Self>, by_itself: bool) {
+        HOSTS.0.lock().unwrap().running.remove(&self.window.id);
         // Release outside both locks: dropping the lifetime takes the registry lock.
         let resources = self.child.lock().unwrap().resources.take();
-        drop(resources);
+        if let Some(mut resources) = resources {
+            resources.job.ended(by_itself);
+        }
     }
 
     fn exited_by(&self, deadline: Instant) -> bool {
@@ -691,9 +801,10 @@ impl RunningHost {
         }
     }
 
-    fn reap(&self, deadline: Instant) {
+    /// True if the process ended by itself, and not in a crash.
+    fn reap(&self, deadline: Instant) -> bool {
         if self.exited_by(deadline) {
-            return;
+            return matches!(self.child.lock().unwrap().child.try_wait(), Ok(Some(status)) if status.success());
         }
         #[cfg(unix)]
         {
@@ -705,14 +816,26 @@ impl RunningHost {
             }
             drop(child);
             if self.exited_by(deadline + KILL_WAIT) {
-                return;
+                return false;
             }
         }
         kill_and_wait(&mut self.child.lock().unwrap().child);
+        false
     }
 }
 
+/// Starts the command and gives what is called at the end of the process.
+type StartProgram = Box<dyn FnOnce(&mut Command) -> std::io::Result<(Child, OnEnd)> + Send>;
+
+/// Which file to run, and how. The command that `start` gets has its arguments and variables; `start` adds the rest.
+pub struct Program {
+    pub path: PathBuf,
+    pub start: StartProgram,
+}
+
 pub struct HostOptions<'a> {
+    /// The file of `runtime`. It is not asked for its version, and nothing is run in its place.
+    pub program: Option<Program>,
     pub runtime: Runtime,
     /// out-exthost/bootstrap-exthost.js
     pub entry: &'a Path,
@@ -725,7 +848,13 @@ impl ExtensionHost {
     /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
     pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
         anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
-        let runtime = check_bun_version(options.runtime)?;
+        let (runtime, program, start) = match options.program {
+            Some(program) => (options.runtime, program.path, Some(program.start)),
+            None => {
+                let runtime = check_bun_version(options.runtime)?;
+                (runtime, runtime.executable(), None)
+            }
+        };
         let mut lifetime = Some(HostLifetime::register()?);
         #[cfg(unix)]
         let socket_path = std::env::temp_dir().join(format!("vscode-gpui-exthost-{}-{}.sock", std::process::id(), unique()));
@@ -736,7 +865,7 @@ impl ExtensionHost {
         let socket_path = PathBuf::from(pipe::random_ipc_handle());
         let mut listener = Listener::bind(&socket_path)?;
 
-        let mut command = background_command(runtime.executable());
+        let mut command = background_command(program);
         match std::env::current_exe() {
             Ok(path) => command.env("VSCODE_EXEC_PATH", path),
             Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
@@ -753,27 +882,27 @@ impl ExtensionHost {
             .env("DO_NOT_TRACK", "1")
             .envs(options.extra_env);
         hide_console(&mut command);
-        let result = Self::handshake(&mut command, &mut listener, options.inbox, init_data, &mut lifetime);
+        let result = Self::handshake(&mut command, start, &mut listener, options.inbox, init_data, &mut lifetime);
         // The listener accepts exactly one connection. Remove its name even when spawn or the handshake failed.
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path);
         result
     }
 
-    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
-        let starting = StartingHost::spawn(command, &inbox)?;
+    fn handshake(command: &mut Command, start: Option<StartProgram>, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
+        let starting = StartingHost::spawn(command, start, &inbox)?;
         let stream = accept_with_timeout(listener, Duration::from_secs(30), &inbox.shutdown)?;
         let reader_stream = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(WriterState { stream, outgoing_id: 0, incoming_id: 0 }));
         let Inbox { shutdown, receiver: incoming } = inbox;
-        spawn_reader(reader_stream, writer.clone(), shutdown.0.sender.clone());
+        spawn_reader(reader_stream, writer.clone(), shutdown.0.clone());
         Self::expect_one_byte(&incoming, MESSAGE_READY)?;
         send_regular(&writer, serde_json::to_vec(init_data)?);
         Self::expect_one_byte(&incoming, MESSAGE_INITIALIZED)?;
         Ok(Self { process: starting.finish(lifetime, writer, &shutdown)?, incoming })
     }
 
-    fn expect_one_byte(incoming: &Receiver<Incoming>, expected: u8) -> anyhow::Result<()> {
+    fn expect_one_byte(incoming: &Messages, expected: u8) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match incoming.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
@@ -796,7 +925,12 @@ impl ExtensionHost {
     }
 
     pub fn try_recv(&self) -> Option<Incoming> {
-        self.incoming.try_recv().ok()
+        self.recv_timeout(Duration::ZERO)
+    }
+
+    /// Why the connection ended, if it was for what the host sent.
+    pub fn fault(&self) -> Option<&str> {
+        self.process.window.fault.get().map(String::as_str)
     }
 
     /// `MessageType.Terminate`: the host deactivates its extensions (at most 5 s) and exits.
@@ -831,14 +965,14 @@ impl ExtensionHost {
         let (stream, peer) = Stream::pair().unwrap();
         let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
         let Inbox { shutdown, receiver: incoming } = inbox;
-        spawn_reader(stream, writer.clone(), shutdown.0.sender.clone());
+        spawn_reader(stream, writer.clone(), shutdown.0.clone());
         // Windows has no sleep command: ping waits a second between its 61 echoes.
         let (program, args): (_, &[&str]) = if cfg!(windows) { ("ping", &["-n", "61", "127.0.0.1"]) } else { ("sleep", &["60"]) };
         let mut command = Command::new(program);
         command.args(args).stdout(std::process::Stdio::null());
         hide_console(&mut command);
         let (child, job) = BackgroundJob::spawn(&mut command).unwrap();
-        (ExtensionHost { process: RunningHost::new(shutdown.0.id, child, job, None, writer, Duration::ZERO), incoming }, peer)
+        (ExtensionHost { process: RunningHost::new(shutdown.0.clone(), child, job, None, writer, Duration::ZERO), incoming }, peer)
     }
 }
 
@@ -848,9 +982,9 @@ impl ExtensionHost {
     fn fake(child: Child, stream: Stream, inbox: Inbox, grace: Duration) -> Self {
         let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
         let Inbox { shutdown, receiver: incoming } = inbox;
-        spawn_reader(stream, writer.clone(), shutdown.0.sender.clone());
+        spawn_reader(stream, writer.clone(), shutdown.0.clone());
         let lifetime = Some(HostLifetime::register().unwrap());
-        ExtensionHost { process: RunningHost::new(shutdown.0.id, child, BackgroundJob {}, lifetime, writer, grace), incoming }
+        ExtensionHost { process: RunningHost::new(shutdown.0.clone(), child, BackgroundJob::default(), lifetime, writer, grace), incoming }
     }
 }
 
@@ -867,20 +1001,28 @@ fn send_regular(writer: &Mutex<WriterState>, data: Vec<u8>) {
     write_frame(&mut writer.stream, &frame);
 }
 
-fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sender<Incoming>) {
+fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, window: Arc<WindowSession>) {
     std::thread::Builder::new()
         .name("exthost-reader".into())
         .spawn(move || {
             let mut reader = FrameReader::default();
             let mut chunk = vec![0u8; 64 * 1024];
-            loop {
+            'pipe: loop {
                 let n = match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 reader.push(&chunk[..n]);
                 let mut received_regular = false;
-                while let Ok(Some(frame)) = reader.next_frame() {
+                loop {
+                    let frame = match reader.next_frame() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(error) => {
+                            let _ = window.fault.set(error.to_string());
+                            break 'pipe;
+                        }
+                    };
                     if frame.kind != FrameType::Regular {
                         continue;
                     }
@@ -891,8 +1033,10 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
                     state.incoming_id = frame.id;
                     drop(state);
                     received_regular = true;
-                    if sender.send(Incoming::Message(frame.data)).is_err() {
-                        return;
+                    // Without the writer's lock. After the end of the session the rest is read and dropped, so that
+                    // the host can write and exit.
+                    if window.ahead.add(frame.data.len()) {
+                        let _ = window.sender.send(Incoming::Message(frame.data));
                     }
                 }
                 // Upstream acks within 2 s; on a local socket an immediate ack per read costs nothing.
@@ -902,7 +1046,8 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
                     write_frame(&mut state.stream, &ack);
                 }
             }
-            let _ = sender.send(Incoming::Closed);
+            window.pipe_ended.store(true, Ordering::Release);
+            let _ = window.sender.send(Incoming::Closed);
         })
         .expect("spawn exthost reader thread");
 }
@@ -914,11 +1059,23 @@ fn write_frame(stream: &mut Stream, frame: &Frame) {
     let _ = stream.write_all(&bytes);
 }
 
+/// Fails when nobody will connect any more.
+fn still_starting(shutdown: &HostShutdown) -> anyhow::Result<()> {
+    let mut hosts = HOSTS.0.lock().unwrap();
+    anyhow::ensure!(!shutdown.is_closed() && !hosts.shutting_down, "extension hosts are shutting down");
+    if let Some(host) = hosts.starting.get_mut(&shutdown.0.id)
+        && let Some(status) = host.child.try_wait()?
+    {
+        anyhow::bail!("the extension host ended as it started ({status})");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &HostShutdown) -> anyhow::Result<Stream> {
     let deadline = Instant::now() + timeout;
     loop {
-        anyhow::ensure!(!shutdown.is_closed() && !HOSTS.0.lock().unwrap().shutting_down, "extension hosts are shutting down");
+        still_starting(shutdown)?;
         let left = deadline.saturating_duration_since(Instant::now());
         anyhow::ensure!(!left.is_zero(), "extension host did not connect within {timeout:?}");
         match listener.accept(Some(left.min(Duration::from_millis(50)))) {
@@ -933,7 +1090,7 @@ fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &Ho
     listener.set_nonblocking(true)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        anyhow::ensure!(!shutdown.is_closed() && !HOSTS.0.lock().unwrap().shutting_down, "extension hosts are shutting down");
+        still_starting(shutdown)?;
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
@@ -1012,6 +1169,57 @@ mod linux_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(peer: &mut Stream, id: u32) {
+        write_frame(peer, &Frame { kind: FrameType::Regular, id, ack: 0, data: vec![0; 100] });
+    }
+
+    /// Until the reader waits for room.
+    fn full(shutdown: &HostShutdown) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shutdown.0.ahead.held.lock().unwrap().messages < MAX_AHEAD {
+            assert!(Instant::now() < deadline, "the reader takes no more");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn closing_lets_a_waiting_reader_go() {
+        let inbox = Inbox::default();
+        let shutdown = inbox.shutdown_handle();
+        let (host, mut peer) = ExtensionHost::silent(inbox);
+        for id in 1..=300 {
+            message(&mut peer, id);
+        }
+        full(&shutdown);
+        assert_eq!(shutdown.0.ahead.held.lock().unwrap().messages, MAX_AHEAD);
+        assert!(matches!(host.try_recv(), Some(Incoming::Message(_))));
+        full(&shutdown);
+        shutdown.close();
+        // The reader reads on until the end of the pipe.
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shutdown.0.pipe_ended.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the reader still waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let taken = std::iter::from_fn(|| host.try_recv()).take_while(|incoming| matches!(incoming, Incoming::Message(_))).count();
+        assert_eq!(taken, MAX_AHEAD, "what came later was dropped");
+        // Asked again, it is still closed.
+        assert!(matches!(host.recv_timeout(Duration::MAX), Some(Incoming::Closed)));
+        assert!(matches!(host.try_recv(), Some(Incoming::Closed)));
+    }
+
+    #[test]
+    fn what_is_no_frame_ends_the_connection() {
+        let (host, mut peer) = ExtensionHost::silent(Inbox::default());
+        message(&mut peer, 1);
+        peer.write_all(&[4; frame::HEADER_LENGTH]).unwrap();
+        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Message(_))));
+        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Closed)));
+        assert!(host.fault().is_some());
+    }
 
     /// `bun --version` output and the gate the extension host start applies to it. The packaged app bundles
     /// 1.4.5; an older Bun on PATH (a development run) must be refused by name, not by a missing native module.

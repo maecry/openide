@@ -244,12 +244,23 @@ pub struct SessionLog {
     pub console: Vec<String>,
 }
 
+impl SessionLog {
+    /// The names come from the host: no more than 4,096 of them.
+    fn count(&mut self, call: String) {
+        if self.host_calls.len() < 4096 || self.host_calls.contains_key(&call) {
+            *self.host_calls.entry(call).or_default() += 1;
+        }
+    }
+}
+
 pub struct Session {
     pub host: ExtensionHost,
     next_req: u32,
     results: HashMap<u32, CallResult>,
     /// Requests whose reply nobody takes: it is dropped when it arrives, where `results` kept one per edit (issue 116).
     unawaited: HashSet<u32>,
+    /// Requests without a reply yet. A reply to anything else is dropped: the host could fill `results` with them.
+    open: HashSet<u32>,
     pub log: SessionLog,
     /// `IExtensionDescription`s by lowercase id, for `$getExtension`.
     extensions: HashMap<String, Arc<Value>>,
@@ -305,6 +316,7 @@ impl Session {
             next_req: 0,
             results: HashMap::new(),
             unawaited: HashSet::new(),
+            open: HashSet::new(),
             log: SessionLog::default(),
             extensions: HashMap::new(),
             extensions_version: 1,
@@ -325,6 +337,17 @@ impl Session {
     /// The calls the workbench makes once the handshake is done (MainThreadConfiguration,
     /// MainThreadWorkspace, MainThreadTelemetry constructors, then the extension service).
     pub fn start(&mut self, extensions: &[ScannedExtension], workspace: Option<Value>) -> anyhow::Result<()> {
+        let req = self.begin(extensions, workspace);
+        // No timeout, as upstream: a host paused at a breakpoint of an eager extension (`--inspect-brk-extensions`) answers once it runs on.
+        match self.result_of(req, "ExtHostExtensionService", "$startExtensionHost", None)? {
+            CallResult::Ok(_) => Ok(()),
+            CallResult::Err(error) => anyhow::bail!("ExtHostExtensionService.$startExtensionHost failed: {}", error.unwrap_or(Value::Null)),
+        }
+    }
+
+    /// `start` without the wait. Gives the request of `$startExtensionHost`, which is answered only when each eager
+    /// extension is active, and one of them may wait for the user.
+    pub fn begin(&mut self, extensions: &[ScannedExtension], workspace: Option<Value>) -> u32 {
         self.extensions = extensions.iter().map(|e| (e.id.to_lowercase(), e.description.clone())).collect();
         let configuration = self.configuration.as_ref().map_or_else(|| configuration_init_data(extensions), MainThreadConfiguration::configuration_data);
         self.notify("ExtHostConfiguration", "$initializeConfiguration", vec![configuration]);
@@ -341,11 +364,7 @@ impl Session {
         let delta = json!({
             "versionId": 1, "toRemove": [], "toAdd": [], "addActivationEvents": {}, "myToRemove": [], "myToAdd": [],
         });
-        // No timeout, as upstream: a host paused at a breakpoint of an eager extension (`--inspect-brk-extensions`) answers once it runs on.
-        match self.request("ExtHostExtensionService", "$startExtensionHost", vec![Arg::Json(delta)], None)? {
-            CallResult::Ok(_) => Ok(()),
-            CallResult::Err(error) => anyhow::bail!("ExtHostExtensionService.$startExtensionHost failed: {}", error.unwrap_or(Value::Null)),
-        }
+        self.send_request("ExtHostExtensionService", "$startExtensionHost", vec![Arg::Json(delta)])
     }
 
     /// The part of a delta `_deltaExtensions` applies: `canRemoveExtension` drops ids that are unknown or whose
@@ -500,6 +519,7 @@ impl Session {
                 restore_buffer_refs(&mut json, &buffers);
                 Ok(json)
             }
+            CallResult::Ok(Reply::Buffer(bytes)) if bytes.len() > MAX_RESTORED => Err(json!("the reply is too large")),
             CallResult::Ok(Reply::Buffer(bytes)) => Ok(json!(bytes)),
             CallResult::Ok(_) => Ok(Value::Null),
             CallResult::Err(error) => Err(error.unwrap_or(Value::Null)),
@@ -547,6 +567,7 @@ impl Session {
         if let ("$activateByEvent", Some(Arg::Json(Value::String(event)))) = (method, args.first()) {
             self.requested_activation_events.insert(event.clone());
         }
+        self.open.insert(req);
         let message = Message::Request { req, rpc_id: proxy_id(proxy), method: method.into(), args, cancellable };
         self.host.send(rpc::encode(&message));
         req
@@ -564,6 +585,10 @@ impl Session {
     /// is alive, as an upstream proxy call does.
     pub fn request(&mut self, proxy: &str, method: &str, args: Vec<Arg>, timeout: Option<Duration>) -> anyhow::Result<CallResult> {
         let req = self.send_request(proxy, method, args);
+        self.result_of(req, proxy, method, timeout)
+    }
+
+    fn result_of(&mut self, req: u32, proxy: &str, method: &str, timeout: Option<Duration>) -> anyhow::Result<CallResult> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         loop {
             if let Some(result) = self.results.remove(&req) {
@@ -652,7 +677,7 @@ impl Session {
         match rpc::decode(&bytes)? {
             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadConfiguration" && self.configuration.is_some() => {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                *self.log.host_calls.entry(format!("MainThreadConfiguration.{method}")).or_default() += 1;
+                self.log.count(format!("MainThreadConfiguration.{method}"));
                 let configuration = self.configuration.as_mut().expect("checked by the match guard");
                 let request = configuration.write_request(&method, &args);
                 // The workbench writes it, so its own onDidChangeConfiguration listeners run and it tells the host.
@@ -673,7 +698,7 @@ impl Session {
             }
             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadSecretState" && self.secrets.is_some() => {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                *self.log.host_calls.entry(format!("MainThreadSecretState.{method}")).or_default() += 1;
+                self.log.count(format!("MainThreadSecretState.{method}"));
                 let (change, reply) = self.secrets.as_mut().expect("checked by the match guard").serve(req, &method, &args);
                 // secretStorageService fires onDidChangeSecret while the write is still pending.
                 if let Some(key) = change {
@@ -685,13 +710,13 @@ impl Session {
                 if matches!(proxy_name(rpc_id), "MainThreadFileSystem" | "MainThreadFileSystemEventService") && self.files.is_some() =>
             {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                *self.log.host_calls.entry(format!("{}.{method}", proxy_name(rpc_id))).or_default() += 1;
+                self.log.count(format!("{}.{method}", proxy_name(rpc_id)));
                 let reply = crate::main_thread_files::serve(self, req, &method, &args);
                 self.host.send(rpc::encode(&reply));
             }
             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadBulkEdits" && self.files.is_some() => {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                *self.log.host_calls.entry(format!("MainThreadBulkEdits.{method}")).or_default() += 1;
+                self.log.count(format!("MainThreadBulkEdits.{method}"));
                 let reply = crate::main_thread_bulk_edits::serve(self, req, &method, &args);
                 self.host.send(rpc::encode(&reply));
             }
@@ -699,7 +724,7 @@ impl Session {
                 if proxy_name(rpc_id) == "MainThreadWorkspace" && MainThreadWorkspace::serves(&method) && self.workspace.is_some() =>
             {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                *self.log.host_calls.entry(format!("MainThreadWorkspace.{method}")).or_default() += 1;
+                self.log.count(format!("MainThreadWorkspace.{method}"));
                 self.workspace.as_mut().expect("checked by the match guard").start(req, &method, &args);
             }
             Message::Request { req, rpc_id, method, args, .. } => {
@@ -711,7 +736,7 @@ impl Session {
                 };
                 match (forward.path_of)(proxy, &method) {
                     Some(main_thread::Path::Forwarded) => {
-                        *self.log.host_calls.entry(format!("{proxy}.{method}")).or_default() += 1;
+                        self.log.count(format!("{proxy}.{method}"));
                         if std::env::var_os("EXTHOST_TRACE").is_some() {
                             eprintln!("forward> {proxy}.{method} {args:?}");
                         }
@@ -728,12 +753,12 @@ impl Session {
                 self.serve(req, rpc_id, method, args);
             }
             Message::ReplyOk { req, value } => {
-                if !self.unawaited.remove(&req) {
+                if self.open.remove(&req) && !self.unawaited.remove(&req) {
                     self.results.insert(req, CallResult::Ok(value));
                 }
             }
             Message::ReplyErr { req, error } => {
-                if !self.unawaited.remove(&req) {
+                if self.open.remove(&req) && !self.unawaited.remove(&req) {
                     self.results.insert(req, CallResult::Err(error));
                 }
             }
@@ -817,7 +842,7 @@ impl Session {
 
     /// Host console, errors and logger lines go to stderr, the port's log.
     fn handle_host_request(&mut self, proxy: &str, method: &str, args: &[Arg]) -> Reply {
-        *self.log.host_calls.entry(format!("{proxy}.{method}")).or_default() += 1;
+        self.log.count(format!("{proxy}.{method}"));
         if std::env::var_os("EXTHOST_TRACE").is_some() {
             eprintln!("host> {proxy}.{method} {args:?}");
         }
@@ -830,12 +855,12 @@ impl Session {
                 let message = arg(0);
                 let text = format_console_entry(&message);
                 eprintln!("{text}");
-                self.log.console.push(format!("[{}] {text}", message["severity"].as_str().unwrap_or("log")));
+                keep(&mut self.log.console, &format!("[{}] {text}", message["severity"].as_str().unwrap_or("log")));
             }
             ("MainThreadErrors", "$onUnexpectedError") => {
                 let text = error_text(&arg(0));
                 eprintln!("[exthost] unexpected error: {text}");
-                self.log.console.push(format!("[unexpected] {text}"));
+                keep(&mut self.log.console, &format!("[unexpected] {text}"));
             }
             ("MainThreadLogger", "$log") => {
                 let file = arg(0)["path"].as_str().unwrap_or_default().to_owned();
@@ -850,10 +875,14 @@ impl Session {
             // The port has no browser: a URI is already what the host can load.
             ("MainThreadExtensionService", "$asBrowserUri") => return Reply::Json(arg(0)),
             ("MainThreadExtensionService", "$onWillActivateExtension") => {
-                self.log.activation_started.insert(arg(0)["value"].as_str().unwrap_or_default().to_lowercase());
+                let id = arg(0)["value"].as_str().unwrap_or_default().to_lowercase();
+                // Of no other extension it is asked.
+                if self.extensions.contains_key(&id) {
+                    self.log.activation_started.insert(id);
+                }
             }
             ("MainThreadExtensionService", "$onDidActivateExtension") => {
-                self.log.activated.push(arg(0)["value"].as_str().unwrap_or_default().to_owned());
+                keep(&mut self.log.activated, arg(0)["value"].as_str().unwrap_or_default());
             }
             ("MainThreadExtensionService", "$onExtensionRuntimeError") => {
                 eprintln!("[exthost] [{}] {}", arg(0)["value"].as_str().unwrap_or_default(), error_text(&arg(1)));
@@ -862,7 +891,9 @@ impl Session {
                 let id = arg(0)["value"].as_str().unwrap_or_default().to_owned();
                 let message = arg(1)["message"].as_str().map(str::to_owned).unwrap_or_else(|| arg(1).to_string());
                 eprintln!("[exthost] activating {id} failed: {message}");
-                self.log.activation_errors.insert(id, message);
+                if self.extensions.contains_key(&id.to_lowercase()) {
+                    self.log.activation_errors.insert(id, short(&message).to_owned());
+                }
             }
             ("MainThreadStorage", _) if self.storage.is_some() => return self.storage.as_mut().expect("checked by the match guard").serve(method, args),
             // A session without a window; the workbench answers with its window's focus.
@@ -883,6 +914,17 @@ impl Session {
         // Every other MainThread* method answers `undefined`: port/notes.md says why per method, port/ledger/units/mainthread.md lists the ones still to port as gaps of their MainThread* rows.
         Reply::Empty
     }
+}
+
+/// Adds a line to a list of the log, which stops at 1,000 lines of 4 kB.
+fn keep(list: &mut Vec<String>, line: &str) {
+    if list.len() < 1000 {
+        list.push(short(line).to_owned());
+    }
+}
+
+fn short(text: &str) -> &str {
+    &text[..text.floor_char_boundary(4096)]
 }
 
 /// product.json `urlProtocol`.
@@ -912,14 +954,24 @@ fn arg_value(arg: Arg) -> Value {
     }
 }
 
+/// The most bytes of buffers that go into one JSON, where each takes the room of a `Value`: a host can refer to one
+/// buffer many times. OpenIDE refuses a call whose JSON is that long.
+const MAX_RESTORED: usize = 1024 * 1024;
+
 pub fn restore_buffer_refs(value: &mut Value, buffers: &[Vec<u8>]) {
+    restore_within(value, buffers, &mut { MAX_RESTORED });
+}
+
+fn restore_within(value: &mut Value, buffers: &[Vec<u8>], room: &mut usize) {
     if let Some(buffer) = value.get("$$ref$$").and_then(Value::as_u64).and_then(|index| buffers.get(index as usize)) {
-        *value = json!(buffer);
+        let fits = buffer.len().min(*room);
+        *room -= fits;
+        *value = json!(buffer[..fits]);
         return;
     }
     match value {
-        Value::Object(map) => map.values_mut().for_each(|value| restore_buffer_refs(value, buffers)),
-        Value::Array(items) => items.iter_mut().for_each(|value| restore_buffer_refs(value, buffers)),
+        Value::Object(map) => map.values_mut().for_each(|value| restore_within(value, buffers, room)),
+        Value::Array(items) => items.iter_mut().for_each(|value| restore_within(value, buffers, room)),
         _ => {}
     }
 }
@@ -1107,6 +1159,22 @@ mod tests {
         assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(5)).expect("ask_workbench hung"), Some(Ok(json!("answered"))));
     }
 
+    #[test]
+    fn what_the_host_can_fill_has_a_limit() {
+        let mut log = SessionLog::default();
+        for call in 0..5000 {
+            log.count(format!("MainThreadX.${call}"));
+            keep(&mut log.console, &"\u{fc}".repeat(3000));
+        }
+        log.count("MainThreadX.$1".into());
+        assert_eq!((log.host_calls.len(), log.host_calls["MainThreadX.$1"]), (4096, 2));
+        assert_eq!((log.console.len(), log.console[0].len()), (1000, 4096));
+        let mut json = json!([{ "$$ref$$": 0 }, { "$$ref$$": 0 }, { "$$ref$$": 0 }]);
+        restore_buffer_refs(&mut json, &[vec![1; 700 * 1024]]);
+        let sizes: Vec<usize> = json.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).collect();
+        assert_eq!(sizes, [700 * 1024, 324 * 1024, 0]);
+    }
+
     // Issue 116: the reply to every model change the workbench sent stayed in `results`.
     #[test]
     fn replies_nobody_takes_are_dropped() {
@@ -1116,7 +1184,8 @@ mod tests {
         let forgotten = session.send_request("ExtHostDocuments", "$acceptModelSaved", Vec::new());
         session.forget_result(forgotten);
         let taken = session.send_request("ExtHostCommands", "$executeContributedCommand", Vec::new());
-        for (id, req) in [1, 2, 3].into_iter().zip([forgotten - 1, forgotten, taken]) {
+        // Nobody asked for the first.
+        for (id, req) in [1, 2, 3, 4].into_iter().zip([taken + 1, forgotten - 1, forgotten, taken]) {
             let mut bytes = Vec::new();
             crate::frame::encode_frame(&crate::frame::Frame { kind: crate::frame::FrameType::Regular, id, ack: 0, data: rpc::encode(&Message::ReplyOk { req, value: Reply::Empty }) }, &mut bytes);
             std::io::Write::write_all(&mut peer, &bytes).unwrap();

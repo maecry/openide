@@ -1,7 +1,11 @@
+// Changed by OpenIDE, see vendor/rscode/README.md.
 //! Framing of `PersistentProtocol` from src/vs/base/parts/ipc/common/ipc.net.ts.
 //! Header: type u8, id u32 BE, ack u32 BE, data length u32 BE, then data.
 
 pub const HEADER_LENGTH: usize = 13;
+
+/// The most bytes in one frame from the host.
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -66,6 +70,7 @@ impl FrameReader {
             return Ok(None);
         }
         let len = u32::from_be_bytes(self.buffer[9..13].try_into()?) as usize;
+        anyhow::ensure!(len <= MAX_FRAME, "a message of {len} bytes");
         if self.buffer.len() < HEADER_LENGTH + len {
             return Ok(None);
         }
@@ -98,6 +103,18 @@ mod tests {
         reader.push(&bytes[5..]);
         assert_eq!(reader.next_frame().unwrap(), Some(frame));
         assert_eq!(reader.next_frame().unwrap().unwrap().kind, FrameType::KeepAlive);
+        assert_eq!(reader.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn a_frame_over_the_limit_is_refused_by_its_header() {
+        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
+            let mut reader = FrameReader::default();
+            reader.push(&[&[1u8, 0, 0, 0, 1, 0, 0, 0, 0][..], &len.to_be_bytes()].concat());
+            assert!(reader.next_frame().is_err());
+        }
+        let mut reader = FrameReader::default();
+        reader.push(&[&[1u8, 0, 0, 0, 1, 0, 0, 0, 0][..], &(MAX_FRAME as u32).to_be_bytes()].concat());
         assert_eq!(reader.next_frame().unwrap(), None);
     }
 

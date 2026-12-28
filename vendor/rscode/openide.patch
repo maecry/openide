@@ -145,6 +145,51 @@ index 6d14879..54a6e3e 100644
      }
  
      #[test]
+diff --git a/native/crates/exthost/src/bin/exthost-probe.rs b/native/crates/exthost/src/bin/exthost-probe.rs
+index ae13121..4d9d279 100644
+--- a/native/crates/exthost/src/bin/exthost-probe.rs
++++ b/native/crates/exthost/src/bin/exthost-probe.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! Headless check of the extension host seam: start the host on Bun or Node, complete the handshake,
+ //! round-trip one call each way, then activate every built-in extension that carries code.
+ //! Prints a JSON report for comparing runs on Bun and Node.
+@@ -49,7 +50,7 @@ fn main() -> anyhow::Result<()> {
+     let started = Instant::now();
+     let inbox = Inbox::default();
+     let waker = inbox.waker();
+-    let host = ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env: vec![], extra_args: vec![], inbox }, &init)?;
++    let host = ExtensionHost::start(HostOptions { program: None, runtime, entry: &entry, extra_env: vec![], extra_args: vec![], inbox }, &init)?;
+     let handshake_ms = started.elapsed().as_secs_f64() * 1000.0;
+     let mut session = Session::new(host);
+     let described: Vec<(&str, &Value)> = extensions.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
+diff --git a/native/crates/exthost/src/exit_tests.rs b/native/crates/exthost/src/exit_tests.rs
+index b91cb07..44abd84 100644
+--- a/native/crates/exthost/src/exit_tests.rs
++++ b/native/crates/exthost/src/exit_tests.rs
+@@ -1,3 +1,4 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! How a dropped `ExtensionHost` ends its process: utilityProcess.ts `waitForExit(extensionHostGraceTimeMs)`.
+ 
+ use std::os::fd::OwnedFd;
+@@ -160,7 +161,7 @@ fn quit_reaps_hosts_paused_during_startup() {
+         let inbox = Inbox::default();
+         let window = inbox.shutdown_handle();
+         let start = std::thread::spawn(move || {
+-            ExtensionHost::start(HostOptions { runtime: Runtime::Node, entry: &entry, extra_env: vec![("PHASE".into(), phase), ("MARKER".into(), marker)], extra_args: vec![], inbox }, &serde_json::json!({}))
++            ExtensionHost::start(HostOptions { program: None, runtime: Runtime::Node, entry: &entry, extra_env: vec![("PHASE".into(), phase), ("MARKER".into(), marker)], extra_args: vec![], inbox }, &serde_json::json!({}))
+         });
+         let pid = written(&dir, "pid").trim().parse::<i32>().expect("paused host pid");
+         let closing_window = std::env::var_os("RSCODE_TEST_CLOSE_WINDOW").is_some();
+@@ -244,7 +245,7 @@ fn blocked_session(dir: &Path, inbox: Inbox) -> (std::thread::JoinHandle<bool>,
+     "#).unwrap();
+     let env = vec![("DIR".into(), dir.to_str().unwrap().to_owned())];
+     let session = std::thread::spawn(move || {
+-        let host = ExtensionHost::start(HostOptions { runtime: Runtime::Node, entry: &entry, extra_env: env, extra_args: vec![], inbox }, &serde_json::json!({})).unwrap();
++        let host = ExtensionHost::start(HostOptions { program: None, runtime: Runtime::Node, entry: &entry, extra_env: env, extra_args: vec![], inbox }, &serde_json::json!({})).unwrap();
+         session::Session::new(host).request("ExtHostExtensionService", "$test_latency", vec![], None).is_err()
+     });
+     let pid = written(dir, "pid").trim().parse::<i32>().expect("session is awaiting its RPC");
 diff --git a/native/crates/exthost/src/extension_management.rs b/native/crates/exthost/src/extension_management.rs
 index 9c10a1b..62daf0e 100644
 --- a/native/crates/exthost/src/extension_management.rs
@@ -202,8 +247,52 @@ index ee72d3d..0be9468 100644
 -    assert_eq!(error, "Extension is not compatible with RSCode 1.147.0. Extension requires: ^1.200.0.");
 +    assert_eq!(error, "Extension is not compatible with OpenIDE 1.147.0. Extension requires: ^1.200.0.");
  }
+diff --git a/native/crates/exthost/src/frame.rs b/native/crates/exthost/src/frame.rs
+index 8302ce8..d0735bc 100644
+--- a/native/crates/exthost/src/frame.rs
++++ b/native/crates/exthost/src/frame.rs
+@@ -1,8 +1,12 @@
++// Changed by OpenIDE, see vendor/rscode/README.md.
+ //! Framing of `PersistentProtocol` from src/vs/base/parts/ipc/common/ipc.net.ts.
+ //! Header: type u8, id u32 BE, ack u32 BE, data length u32 BE, then data.
+ 
+ pub const HEADER_LENGTH: usize = 13;
+ 
++/// The most bytes in one frame from the host.
++pub const MAX_FRAME: usize = 16 * 1024 * 1024;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ #[repr(u8)]
+ pub enum FrameType {
+@@ -66,6 +70,7 @@ impl FrameReader {
+             return Ok(None);
+         }
+         let len = u32::from_be_bytes(self.buffer[9..13].try_into()?) as usize;
++        anyhow::ensure!(len <= MAX_FRAME, "a message of {len} bytes");
+         if self.buffer.len() < HEADER_LENGTH + len {
+             return Ok(None);
+         }
+@@ -101,6 +106,18 @@ mod tests {
+         assert_eq!(reader.next_frame().unwrap(), None);
+     }
+ 
++    #[test]
++    fn a_frame_over_the_limit_is_refused_by_its_header() {
++        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
++            let mut reader = FrameReader::default();
++            reader.push(&[&[1u8, 0, 0, 0, 1, 0, 0, 0, 0][..], &len.to_be_bytes()].concat());
++            assert!(reader.next_frame().is_err());
++        }
++        let mut reader = FrameReader::default();
++        reader.push(&[&[1u8, 0, 0, 0, 1, 0, 0, 0, 0][..], &(MAX_FRAME as u32).to_be_bytes()].concat());
++        assert_eq!(reader.next_frame().unwrap(), None);
++    }
++
+     #[test]
+     fn an_unknown_frame_type_does_not_wedge_the_reader() {
+         // A full 13-byte header whose type byte is 4, the one value below ten that is no frame type, with no data.
 diff --git a/native/crates/exthost/src/lib.rs b/native/crates/exthost/src/lib.rs
-index 225ce3e..a84f13e 100644
+index 225ce3e..ce61c59 100644
 --- a/native/crates/exthost/src/lib.rs
 +++ b/native/crates/exthost/src/lib.rs
 @@ -1,3 +1,4 @@
@@ -211,7 +300,69 @@ index 225ce3e..a84f13e 100644
  //! Parent side of the extension host connection: starts the host process on Bun or Node,
  //! speaks `PersistentProtocol` over a Unix socket (a named pipe on Windows), and runs the Ready / init data / Initialized handshake.
  
-@@ -144,7 +145,7 @@ fn bundled_runtime_paths(exe: &Path, file: &str) -> Vec<PathBuf> {
+@@ -34,7 +35,7 @@ pub mod zip;
+ #[cfg(windows)]
+ pub mod pipe;
+ 
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::io::{Read, Write};
+ #[cfg(unix)]
+ use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+@@ -43,8 +44,8 @@ use std::os::windows::process::CommandExt;
+ use std::path::{Path, PathBuf};
+ use std::process::{Child, Command};
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::mpsc::{Receiver, Sender, channel};
+-use std::sync::{Arc, Condvar, Mutex};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
++use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ use frame::{Frame, FrameReader, FrameType, encode_frame};
+@@ -76,9 +77,21 @@ pub fn detach_console(command: &mut Command) {
+ /// Keep this guard until the child finishes. Windows closes the job on task drop or process exit,
+ /// even if the child is stuck and the parent never runs its destructors.
+ #[must_use]
++#[derive(Default)]
+ pub struct BackgroundJob {
+     #[cfg(windows)]
+-    _handle: std::os::windows::io::OwnedHandle,
++    _handle: Option<std::os::windows::io::OwnedHandle>,
++    /// Of a `Program`, which looks after its processes itself.
++    on_end: Option<OnEnd>,
++}
++
++/// Called once, when the process is gone: whether it ended by itself after Terminate.
++pub type OnEnd = Box<dyn FnOnce(bool) + Send>;
++
++impl Drop for BackgroundJob {
++    fn drop(&mut self) {
++        self.ended(false);
++    }
+ }
+ 
+ impl BackgroundJob {
+@@ -92,10 +105,16 @@ impl BackgroundJob {
+         #[cfg(windows)]
+         {
+             let (child, handle) = job::spawn(command)?;
+-            Ok((child, Self { _handle: handle }))
++            Ok((child, Self { _handle: Some(handle), on_end: None }))
+         }
+         #[cfg(not(windows))]
+-        Ok((command.spawn()?, Self {}))
++        Ok((command.spawn()?, Self::default()))
++    }
++
++    fn ended(&mut self, by_itself: bool) {
++        if let Some(on_end) = self.on_end.take() {
++            on_end(by_itself);
++        }
+     }
+ }
+ 
+@@ -144,7 +163,7 @@ fn bundled_runtime_paths(exe: &Path, file: &str) -> Vec<PathBuf> {
      let dir = exe.parent();
      let mut paths = Vec::new();
      if cfg!(target_os = "macos")
@@ -220,7 +371,7 @@ index 225ce3e..a84f13e 100644
          && let Some(contents) = dir.and_then(Path::parent)
      {
          paths.push(contents.join("Resources").join(file));
-@@ -265,7 +266,7 @@ fn pick_runtime(runtime: Runtime, bun: &Path, node: &Path) -> anyhow::Result<Run
+@@ -265,7 +284,7 @@ fn pick_runtime(runtime: Runtime, bun: &Path, node: &Path) -> anyhow::Result<Run
          }
          BunCheck::CannotRun(message) => {
              let (major, minor, _) = MIN_NODE_VERSION;
@@ -229,7 +380,520 @@ index 225ce3e..a84f13e 100644
          }
      }
  }
-@@ -1026,7 +1027,7 @@ mod tests {
+@@ -312,14 +331,88 @@ pub enum Incoming {
+ /// workbench can queue work for a session that is not up yet.
+ pub struct Inbox {
+     shutdown: HostShutdown,
++    receiver: Messages,
++}
++
++/// How many messages, and bytes in them, the reader hands on before the session took one. Then it waits, and with it
++/// the host: a host that floods fills its own memory, not ours.
++const MAX_AHEAD: usize = 256;
++const MAX_AHEAD_BYTES: usize = 64 * 1024 * 1024;
++
++/// What the reader handed on and the session has not taken.
++#[derive(Default)]
++struct Ahead {
++    held: Mutex<Held>,
++    room: Condvar,
++}
++
++#[derive(Default)]
++struct Held {
++    messages: usize,
++    bytes: usize,
++    /// Nobody takes anything any more.
++    closed: bool,
++}
++
++impl Ahead {
++    /// Waits until there is room for a message; false if nobody takes it any more.
++    fn add(&self, bytes: usize) -> bool {
++        let mut held = self.held.lock().unwrap();
++        while !held.closed && held.messages > 0 && (held.messages >= MAX_AHEAD || held.bytes + bytes > MAX_AHEAD_BYTES) {
++            held = self.room.wait(held).unwrap();
++        }
++        held.messages += 1;
++        held.bytes += bytes;
++        !held.closed
++    }
++
++    fn taken(&self, bytes: usize) {
++        let mut held = self.held.lock().unwrap();
++        held.messages -= 1;
++        held.bytes -= bytes;
++        self.room.notify_all();
++    }
++
++    fn close(&self) {
++        self.held.lock().unwrap().closed = true;
++        self.room.notify_all();
++    }
++}
++
++/// The session's end of the channel. Taking a message makes room for the reader's next one.
++struct Messages {
+     receiver: Receiver<Incoming>,
++    window: Arc<WindowSession>,
++    /// `Closed` came. It is given again each time: a `pump` inside a `pump` may have been the one that saw it.
++    closed: Cell<bool>,
++}
++
++impl Messages {
++    fn recv_timeout(&self, timeout: Duration) -> Result<Incoming, RecvTimeoutError> {
++        if self.closed.get() {
++            return Ok(Incoming::Closed);
++        }
++        let incoming = self.receiver.recv_timeout(timeout)?;
++        match &incoming {
++            Incoming::Message(bytes) => self.window.ahead.taken(bytes.len()),
++            Incoming::Closed => self.closed.set(true),
++            Incoming::Wake => {}
++        }
++        Ok(incoming)
++    }
++}
++
++impl Drop for Messages {
++    fn drop(&mut self) {
++        self.window.ahead.close();
++    }
+ }
+ 
+ impl Default for Inbox {
+     fn default() -> Self {
+         let (sender, receiver) = channel();
+-        let shutdown = HostShutdown(Arc::new(WindowSession { id: unique(), closed: AtomicBool::new(false), sender }));
+-        Inbox { shutdown, receiver }
++        let window = Arc::new(WindowSession { id: unique(), closed: AtomicBool::new(false), sender, ahead: Ahead::default(), pipe_ended: AtomicBool::new(false), fault: OnceLock::new() });
++        Inbox { shutdown: HostShutdown(window.clone()), receiver: Messages { receiver, window, closed: Cell::new(false) } }
+     }
+ }
+ 
+@@ -337,6 +430,11 @@ struct WindowSession {
+     id: u64,
+     closed: AtomicBool,
+     sender: Sender<Incoming>,
++    ahead: Ahead,
++    /// The reader is done: the host closed the pipe or sent what is no frame.
++    pipe_ended: AtomicBool,
++    /// What was wrong with what the host sent.
++    fault: OnceLock<String>,
+ }
+ 
+ /// The window owns this handle before spawning its session. A replacement gets a fresh handle,
+@@ -353,6 +451,7 @@ impl HostShutdown {
+         if self.0.closed.swap(true, Ordering::AcqRel) {
+             return;
+         }
++        self.0.ahead.close();
+         let mut hosts = HOSTS.0.lock().unwrap();
+         if let Some(host) = hosts.starting.get_mut(&self.0.id) {
+             host.cancel();
+@@ -434,7 +533,7 @@ const EXIT_BOUND: Duration = GRACE_TIME.saturating_add(KILL_WAIT).saturating_add
+ /// the thread that spawned a host ends only once it was reaped (`SPAWNED`).
+ pub struct ExtensionHost {
+     process: Arc<RunningHost>,
+-    incoming: Receiver<Incoming>,
++    incoming: Messages,
+ }
+ 
+ #[derive(Default)]
+@@ -552,8 +651,16 @@ struct StartingHost {
+ }
+ 
+ impl StartingHost {
+-    fn spawn(command: &mut Command, inbox: &Inbox) -> anyhow::Result<Self> {
+-        let (mut child, job) = BackgroundJob::spawn(command)?;
++    fn spawn(command: &mut Command, start: Option<StartProgram>, inbox: &Inbox) -> anyhow::Result<Self> {
++        let (mut child, job) = match start {
++            Some(start) => {
++                let (child, on_end) = start(command)?;
++                let mut job = BackgroundJob::default();
++                job.on_end = Some(on_end);
++                (child, job)
++            }
++            None => BackgroundJob::spawn(command)?,
++        };
+         let session = inbox.shutdown.0.id;
+         let mut hosts = HOSTS.0.lock().unwrap();
+         if hosts.shutting_down || inbox.shutdown.is_closed() {
+@@ -570,7 +677,7 @@ impl StartingHost {
+         anyhow::ensure!(!hosts.shutting_down && !shutdown.is_closed(), "extension hosts are shutting down");
+         let session = self.session.take().expect("pending handshake");
+         let host = hosts.starting.remove(&session).expect("registered starting child");
+-        let process = RunningHost::new(session, host.child, host.job, lifetime.take(), writer, GRACE_TIME);
++        let process = RunningHost::new(shutdown.0.clone(), host.child, host.job, lifetime.take(), writer, GRACE_TIME);
+         hosts.running.insert(session, process.clone());
+         Ok(process)
+     }
+@@ -613,7 +720,7 @@ pub fn wait_for_exits() {
+             drop(hosts);
+             for process in remaining {
+                 kill_and_wait(&mut process.child.lock().unwrap().child);
+-                process.finish();
++                process.finish(false);
+             }
+             return;
+         }
+@@ -623,7 +730,7 @@ pub fn wait_for_exits() {
+ 
+ /// Retain the Windows job through reaping. Close its handle before notifying quit and the spawning thread.
+ struct ExitResources {
+-    _job: BackgroundJob,
++    job: BackgroundJob,
+     _lifetime: Option<HostLifetime>,
+ }
+ 
+@@ -635,7 +742,7 @@ struct ManagedChild {
+ /// The session and app shutdown share ownership after INITIALIZED. Neither needs the other thread
+ /// to make progress to start the shutdown timer. All waits and signals use the same child handle.
+ struct RunningHost {
+-    session: u64,
++    window: Arc<WindowSession>,
+     child: Mutex<ManagedChild>,
+     writer: Arc<Mutex<WriterState>>,
+     stopping: AtomicBool,
+@@ -643,9 +750,9 @@ struct RunningHost {
+ }
+ 
+ impl RunningHost {
+-    fn new(session: u64, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
+-        let resources = Some(ExitResources { _job: job, _lifetime: lifetime });
+-        Arc::new(Self { session, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
++    fn new(window: Arc<WindowSession>, child: Child, job: BackgroundJob, lifetime: Option<HostLifetime>, writer: Arc<Mutex<WriterState>>, grace: Duration) -> Arc<Self> {
++        let resources = Some(ExitResources { job, _lifetime: lifetime });
++        Arc::new(Self { window, child: Mutex::new(ManagedChild { child, resources }), writer, stopping: AtomicBool::new(false), grace })
+     }
+ 
+     fn stop(self: &Arc<Self>) {
+@@ -655,14 +762,16 @@ impl RunningHost {
+         if self.grace.is_zero() {
+             // The test-only silent host has no protocol consumer.
+             kill_and_wait(&mut self.child.lock().unwrap().child);
+-            self.finish();
++            self.finish(false);
+             return;
+         }
++        // Else it ended before it was told to.
++        let connected = !self.window.pipe_ended.load(Ordering::Acquire);
+         let deadline = Instant::now() + self.grace;
+         let process = self.clone();
+         std::thread::Builder::new().name("exthost-exit".into()).spawn(move || {
+-            process.reap(deadline);
+-            process.finish();
++            let by_itself = process.reap(deadline);
++            process.finish(by_itself && connected);
+         }).expect("spawn exthost exit thread");
+         let writer = self.writer.clone();
+         std::thread::Builder::new().name("exthost-terminate".into()).spawn(move || {
+@@ -670,11 +779,13 @@ impl RunningHost {
+         }).expect("spawn exthost terminate thread");
+     }
+ 
+-    fn finish(self: &Arc<Self>) {
+-        HOSTS.0.lock().unwrap().running.remove(&self.session);
++    fn finish(self: &Arc<Self>, by_itself: bool) {
++        HOSTS.0.lock().unwrap().running.remove(&self.window.id);
+         // Release outside both locks: dropping the lifetime takes the registry lock.
+         let resources = self.child.lock().unwrap().resources.take();
+-        drop(resources);
++        if let Some(mut resources) = resources {
++            resources.job.ended(by_itself);
++        }
+     }
+ 
+     fn exited_by(&self, deadline: Instant) -> bool {
+@@ -690,9 +801,10 @@ impl RunningHost {
+         }
+     }
+ 
+-    fn reap(&self, deadline: Instant) {
++    /// True if the process ended by itself, and not in a crash.
++    fn reap(&self, deadline: Instant) -> bool {
+         if self.exited_by(deadline) {
+-            return;
++            return matches!(self.child.lock().unwrap().child.try_wait(), Ok(Some(status)) if status.success());
+         }
+         #[cfg(unix)]
+         {
+@@ -704,14 +816,26 @@ impl RunningHost {
+             }
+             drop(child);
+             if self.exited_by(deadline + KILL_WAIT) {
+-                return;
++                return false;
+             }
+         }
+         kill_and_wait(&mut self.child.lock().unwrap().child);
++        false
+     }
+ }
+ 
++/// Starts the command and gives what is called at the end of the process.
++type StartProgram = Box<dyn FnOnce(&mut Command) -> std::io::Result<(Child, OnEnd)> + Send>;
++
++/// Which file to run, and how. The command that `start` gets has its arguments and variables; `start` adds the rest.
++pub struct Program {
++    pub path: PathBuf,
++    pub start: StartProgram,
++}
++
+ pub struct HostOptions<'a> {
++    /// The file of `runtime`. It is not asked for its version, and nothing is run in its place.
++    pub program: Option<Program>,
+     pub runtime: Runtime,
+     /// out-exthost/bootstrap-exthost.js
+     pub entry: &'a Path,
+@@ -724,7 +848,13 @@ impl ExtensionHost {
+     /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
+     pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
+         anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
+-        let runtime = check_bun_version(options.runtime)?;
++        let (runtime, program, start) = match options.program {
++            Some(program) => (options.runtime, program.path, Some(program.start)),
++            None => {
++                let runtime = check_bun_version(options.runtime)?;
++                (runtime, runtime.executable(), None)
++            }
++        };
+         let mut lifetime = Some(HostLifetime::register()?);
+         #[cfg(unix)]
+         let socket_path = std::env::temp_dir().join(format!("vscode-gpui-exthost-{}-{}.sock", std::process::id(), unique()));
+@@ -735,7 +865,7 @@ impl ExtensionHost {
+         let socket_path = PathBuf::from(pipe::random_ipc_handle());
+         let mut listener = Listener::bind(&socket_path)?;
+ 
+-        let mut command = background_command(runtime.executable());
++        let mut command = background_command(program);
+         match std::env::current_exe() {
+             Ok(path) => command.env("VSCODE_EXEC_PATH", path),
+             Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
+@@ -752,27 +882,27 @@ impl ExtensionHost {
+             .env("DO_NOT_TRACK", "1")
+             .envs(options.extra_env);
+         hide_console(&mut command);
+-        let result = Self::handshake(&mut command, &mut listener, options.inbox, init_data, &mut lifetime);
++        let result = Self::handshake(&mut command, start, &mut listener, options.inbox, init_data, &mut lifetime);
+         // The listener accepts exactly one connection. Remove its name even when spawn or the handshake failed.
+         #[cfg(unix)]
+         let _ = std::fs::remove_file(socket_path);
+         result
+     }
+ 
+-    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
+-        let starting = StartingHost::spawn(command, &inbox)?;
++    fn handshake(command: &mut Command, start: Option<StartProgram>, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
++        let starting = StartingHost::spawn(command, start, &inbox)?;
+         let stream = accept_with_timeout(listener, Duration::from_secs(30), &inbox.shutdown)?;
+         let reader_stream = stream.try_clone()?;
+         let writer = Arc::new(Mutex::new(WriterState { stream, outgoing_id: 0, incoming_id: 0 }));
+         let Inbox { shutdown, receiver: incoming } = inbox;
+-        spawn_reader(reader_stream, writer.clone(), shutdown.0.sender.clone());
++        spawn_reader(reader_stream, writer.clone(), shutdown.0.clone());
+         Self::expect_one_byte(&incoming, MESSAGE_READY)?;
+         send_regular(&writer, serde_json::to_vec(init_data)?);
+         Self::expect_one_byte(&incoming, MESSAGE_INITIALIZED)?;
+         Ok(Self { process: starting.finish(lifetime, writer, &shutdown)?, incoming })
+     }
+ 
+-    fn expect_one_byte(incoming: &Receiver<Incoming>, expected: u8) -> anyhow::Result<()> {
++    fn expect_one_byte(incoming: &Messages, expected: u8) -> anyhow::Result<()> {
+         let deadline = Instant::now() + Duration::from_secs(30);
+         loop {
+             match incoming.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
+@@ -795,7 +925,12 @@ impl ExtensionHost {
+     }
+ 
+     pub fn try_recv(&self) -> Option<Incoming> {
+-        self.incoming.try_recv().ok()
++        self.recv_timeout(Duration::ZERO)
++    }
++
++    /// Why the connection ended, if it was for what the host sent.
++    pub fn fault(&self) -> Option<&str> {
++        self.process.window.fault.get().map(String::as_str)
+     }
+ 
+     /// `MessageType.Terminate`: the host deactivates its extensions (at most 5 s) and exits.
+@@ -830,14 +965,14 @@ impl ExtensionHost {
+         let (stream, peer) = Stream::pair().unwrap();
+         let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
+         let Inbox { shutdown, receiver: incoming } = inbox;
+-        spawn_reader(stream, writer.clone(), shutdown.0.sender.clone());
++        spawn_reader(stream, writer.clone(), shutdown.0.clone());
+         // Windows has no sleep command: ping waits a second between its 61 echoes.
+         let (program, args): (_, &[&str]) = if cfg!(windows) { ("ping", &["-n", "61", "127.0.0.1"]) } else { ("sleep", &["60"]) };
+         let mut command = Command::new(program);
+         command.args(args).stdout(std::process::Stdio::null());
+         hide_console(&mut command);
+         let (child, job) = BackgroundJob::spawn(&mut command).unwrap();
+-        (ExtensionHost { process: RunningHost::new(shutdown.0.id, child, job, None, writer, Duration::ZERO), incoming }, peer)
++        (ExtensionHost { process: RunningHost::new(shutdown.0.clone(), child, job, None, writer, Duration::ZERO), incoming }, peer)
+     }
+ }
+ 
+@@ -847,9 +982,9 @@ impl ExtensionHost {
+     fn fake(child: Child, stream: Stream, inbox: Inbox, grace: Duration) -> Self {
+         let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
+         let Inbox { shutdown, receiver: incoming } = inbox;
+-        spawn_reader(stream, writer.clone(), shutdown.0.sender.clone());
++        spawn_reader(stream, writer.clone(), shutdown.0.clone());
+         let lifetime = Some(HostLifetime::register().unwrap());
+-        ExtensionHost { process: RunningHost::new(shutdown.0.id, child, BackgroundJob {}, lifetime, writer, grace), incoming }
++        ExtensionHost { process: RunningHost::new(shutdown.0.clone(), child, BackgroundJob::default(), lifetime, writer, grace), incoming }
+     }
+ }
+ 
+@@ -866,20 +1001,28 @@ fn send_regular(writer: &Mutex<WriterState>, data: Vec<u8>) {
+     write_frame(&mut writer.stream, &frame);
+ }
+ 
+-fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sender<Incoming>) {
++fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, window: Arc<WindowSession>) {
+     std::thread::Builder::new()
+         .name("exthost-reader".into())
+         .spawn(move || {
+             let mut reader = FrameReader::default();
+             let mut chunk = vec![0u8; 64 * 1024];
+-            loop {
++            'pipe: loop {
+                 let n = match stream.read(&mut chunk) {
+                     Ok(0) | Err(_) => break,
+                     Ok(n) => n,
+                 };
+                 reader.push(&chunk[..n]);
+                 let mut received_regular = false;
+-                while let Ok(Some(frame)) = reader.next_frame() {
++                loop {
++                    let frame = match reader.next_frame() {
++                        Ok(Some(frame)) => frame,
++                        Ok(None) => break,
++                        Err(error) => {
++                            let _ = window.fault.set(error.to_string());
++                            break 'pipe;
++                        }
++                    };
+                     if frame.kind != FrameType::Regular {
+                         continue;
+                     }
+@@ -890,8 +1033,10 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
+                     state.incoming_id = frame.id;
+                     drop(state);
+                     received_regular = true;
+-                    if sender.send(Incoming::Message(frame.data)).is_err() {
+-                        return;
++                    // Without the writer's lock. After the end of the session the rest is read and dropped, so that
++                    // the host can write and exit.
++                    if window.ahead.add(frame.data.len()) {
++                        let _ = window.sender.send(Incoming::Message(frame.data));
+                     }
+                 }
+                 // Upstream acks within 2 s; on a local socket an immediate ack per read costs nothing.
+@@ -901,7 +1046,8 @@ fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sen
+                     write_frame(&mut state.stream, &ack);
+                 }
+             }
+-            let _ = sender.send(Incoming::Closed);
++            window.pipe_ended.store(true, Ordering::Release);
++            let _ = window.sender.send(Incoming::Closed);
+         })
+         .expect("spawn exthost reader thread");
+ }
+@@ -913,11 +1059,23 @@ fn write_frame(stream: &mut Stream, frame: &Frame) {
+     let _ = stream.write_all(&bytes);
+ }
+ 
++/// Fails when nobody will connect any more.
++fn still_starting(shutdown: &HostShutdown) -> anyhow::Result<()> {
++    let mut hosts = HOSTS.0.lock().unwrap();
++    anyhow::ensure!(!shutdown.is_closed() && !hosts.shutting_down, "extension hosts are shutting down");
++    if let Some(host) = hosts.starting.get_mut(&shutdown.0.id)
++        && let Some(status) = host.child.try_wait()?
++    {
++        anyhow::bail!("the extension host ended as it started ({status})");
++    }
++    Ok(())
++}
++
+ #[cfg(windows)]
+ fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &HostShutdown) -> anyhow::Result<Stream> {
+     let deadline = Instant::now() + timeout;
+     loop {
+-        anyhow::ensure!(!shutdown.is_closed() && !HOSTS.0.lock().unwrap().shutting_down, "extension hosts are shutting down");
++        still_starting(shutdown)?;
+         let left = deadline.saturating_duration_since(Instant::now());
+         anyhow::ensure!(!left.is_zero(), "extension host did not connect within {timeout:?}");
+         match listener.accept(Some(left.min(Duration::from_millis(50)))) {
+@@ -932,7 +1090,7 @@ fn accept_with_timeout(listener: &mut Listener, timeout: Duration, shutdown: &Ho
+     listener.set_nonblocking(true)?;
+     let deadline = std::time::Instant::now() + timeout;
+     loop {
+-        anyhow::ensure!(!shutdown.is_closed() && !HOSTS.0.lock().unwrap().shutting_down, "extension hosts are shutting down");
++        still_starting(shutdown)?;
+         match listener.accept() {
+             Ok((stream, _)) => {
+                 stream.set_nonblocking(false)?;
+@@ -1012,6 +1170,57 @@ mod linux_tests {
+ mod tests {
+     use super::*;
+ 
++    fn message(peer: &mut Stream, id: u32) {
++        write_frame(peer, &Frame { kind: FrameType::Regular, id, ack: 0, data: vec![0; 100] });
++    }
++
++    /// Until the reader waits for room.
++    fn full(shutdown: &HostShutdown) {
++        let deadline = Instant::now() + Duration::from_secs(5);
++        while shutdown.0.ahead.held.lock().unwrap().messages < MAX_AHEAD {
++            assert!(Instant::now() < deadline, "the reader takes no more");
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        std::thread::sleep(Duration::from_millis(50));
++    }
++
++    #[test]
++    fn closing_lets_a_waiting_reader_go() {
++        let inbox = Inbox::default();
++        let shutdown = inbox.shutdown_handle();
++        let (host, mut peer) = ExtensionHost::silent(inbox);
++        for id in 1..=300 {
++            message(&mut peer, id);
++        }
++        full(&shutdown);
++        assert_eq!(shutdown.0.ahead.held.lock().unwrap().messages, MAX_AHEAD);
++        assert!(matches!(host.try_recv(), Some(Incoming::Message(_))));
++        full(&shutdown);
++        shutdown.close();
++        // The reader reads on until the end of the pipe.
++        drop(peer);
++        let deadline = Instant::now() + Duration::from_secs(5);
++        while !shutdown.0.pipe_ended.load(Ordering::Acquire) {
++            assert!(Instant::now() < deadline, "the reader still waits");
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        let taken = std::iter::from_fn(|| host.try_recv()).take_while(|incoming| matches!(incoming, Incoming::Message(_))).count();
++        assert_eq!(taken, MAX_AHEAD, "what came later was dropped");
++        // Asked again, it is still closed.
++        assert!(matches!(host.recv_timeout(Duration::MAX), Some(Incoming::Closed)));
++        assert!(matches!(host.try_recv(), Some(Incoming::Closed)));
++    }
++
++    #[test]
++    fn what_is_no_frame_ends_the_connection() {
++        let (host, mut peer) = ExtensionHost::silent(Inbox::default());
++        message(&mut peer, 1);
++        peer.write_all(&[4; frame::HEADER_LENGTH]).unwrap();
++        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Message(_))));
++        assert!(matches!(host.recv_timeout(Duration::from_secs(5)), Some(Incoming::Closed)));
++        assert!(host.fault().is_some());
++    }
++
+     /// `bun --version` output and the gate the extension host start applies to it. The packaged app bundles
+     /// 1.4.5; an older Bun on PATH (a development run) must be refused by name, not by a missing native module.
+     #[test]
+@@ -1026,7 +1235,7 @@ mod tests {
      }
  
      /// rscode#1086: a Bun killed by SIGILL on a CPU older than its build falls back to a Node that runs, and names
@@ -238,7 +902,7 @@ index 225ce3e..a84f13e 100644
      #[cfg(unix)]
      #[test]
      fn a_bun_that_cannot_run_falls_back_to_node() {
-@@ -1053,9 +1054,9 @@ mod tests {
+@@ -1053,9 +1262,9 @@ mod tests {
          std::fs::remove_dir_all(&dir).unwrap();
          assert_eq!(picked.unwrap(), Runtime::Node);
          assert!(rejected.is_err(), "{rejected:?}");
@@ -251,7 +915,7 @@ index 225ce3e..a84f13e 100644
          assert_eq!(pick_runtime(Runtime::Node, &missing, &missing).unwrap(), Runtime::Node);
      }
  
-@@ -1072,15 +1073,15 @@ mod tests {
+@@ -1072,15 +1281,15 @@ mod tests {
      /// still keeps bun beside rscode must keep working.
      #[test]
      fn a_bundled_runtime_is_found_in_resources_before_macos() {
@@ -290,7 +954,7 @@ index 612bfa9..0069cfe 100644
      let session = *SESSION.get_or_init(|| unsafe { WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0) } as usize);
      if session == 0 {
 diff --git a/native/crates/exthost/src/session.rs b/native/crates/exthost/src/session.rs
-index a06e183..b527c50 100644
+index a06e183..3576cef 100644
 --- a/native/crates/exthost/src/session.rs
 +++ b/native/crates/exthost/src/session.rs
 @@ -1,3 +1,4 @@
@@ -298,16 +962,265 @@ index a06e183..b527c50 100644
  //! Main-thread side of one extension host session: init data, the startup calls the
  //! workbench's MainThread* actors make, and a dispatcher for requests from the host.
  
-@@ -885,7 +886,7 @@ impl Session {
+@@ -243,12 +244,23 @@ pub struct SessionLog {
+     pub console: Vec<String>,
  }
  
++impl SessionLog {
++    /// The names come from the host: no more than 4,096 of them.
++    fn count(&mut self, call: String) {
++        if self.host_calls.len() < 4096 || self.host_calls.contains_key(&call) {
++            *self.host_calls.entry(call).or_default() += 1;
++        }
++    }
++}
++
+ pub struct Session {
+     pub host: ExtensionHost,
+     next_req: u32,
+     results: HashMap<u32, CallResult>,
+     /// Requests whose reply nobody takes: it is dropped when it arrives, where `results` kept one per edit (issue 116).
+     unawaited: HashSet<u32>,
++    /// Requests without a reply yet. A reply to anything else is dropped: the host could fill `results` with them.
++    open: HashSet<u32>,
+     pub log: SessionLog,
+     /// `IExtensionDescription`s by lowercase id, for `$getExtension`.
+     extensions: HashMap<String, Arc<Value>>,
+@@ -304,6 +316,7 @@ impl Session {
+             next_req: 0,
+             results: HashMap::new(),
+             unawaited: HashSet::new(),
++            open: HashSet::new(),
+             log: SessionLog::default(),
+             extensions: HashMap::new(),
+             extensions_version: 1,
+@@ -324,6 +337,17 @@ impl Session {
+     /// The calls the workbench makes once the handshake is done (MainThreadConfiguration,
+     /// MainThreadWorkspace, MainThreadTelemetry constructors, then the extension service).
+     pub fn start(&mut self, extensions: &[ScannedExtension], workspace: Option<Value>) -> anyhow::Result<()> {
++        let req = self.begin(extensions, workspace);
++        // No timeout, as upstream: a host paused at a breakpoint of an eager extension (`--inspect-brk-extensions`) answers once it runs on.
++        match self.result_of(req, "ExtHostExtensionService", "$startExtensionHost", None)? {
++            CallResult::Ok(_) => Ok(()),
++            CallResult::Err(error) => anyhow::bail!("ExtHostExtensionService.$startExtensionHost failed: {}", error.unwrap_or(Value::Null)),
++        }
++    }
++
++    /// `start` without the wait. Gives the request of `$startExtensionHost`, which is answered only when each eager
++    /// extension is active, and one of them may wait for the user.
++    pub fn begin(&mut self, extensions: &[ScannedExtension], workspace: Option<Value>) -> u32 {
+         self.extensions = extensions.iter().map(|e| (e.id.to_lowercase(), e.description.clone())).collect();
+         let configuration = self.configuration.as_ref().map_or_else(|| configuration_init_data(extensions), MainThreadConfiguration::configuration_data);
+         self.notify("ExtHostConfiguration", "$initializeConfiguration", vec![configuration]);
+@@ -340,11 +364,7 @@ impl Session {
+         let delta = json!({
+             "versionId": 1, "toRemove": [], "toAdd": [], "addActivationEvents": {}, "myToRemove": [], "myToAdd": [],
+         });
+-        // No timeout, as upstream: a host paused at a breakpoint of an eager extension (`--inspect-brk-extensions`) answers once it runs on.
+-        match self.request("ExtHostExtensionService", "$startExtensionHost", vec![Arg::Json(delta)], None)? {
+-            CallResult::Ok(_) => Ok(()),
+-            CallResult::Err(error) => anyhow::bail!("ExtHostExtensionService.$startExtensionHost failed: {}", error.unwrap_or(Value::Null)),
+-        }
++        self.send_request("ExtHostExtensionService", "$startExtensionHost", vec![Arg::Json(delta)])
+     }
+ 
+     /// The part of a delta `_deltaExtensions` applies: `canRemoveExtension` drops ids that are unknown or whose
+@@ -499,6 +519,7 @@ impl Session {
+                 restore_buffer_refs(&mut json, &buffers);
+                 Ok(json)
+             }
++            CallResult::Ok(Reply::Buffer(bytes)) if bytes.len() > MAX_RESTORED => Err(json!("the reply is too large")),
+             CallResult::Ok(Reply::Buffer(bytes)) => Ok(json!(bytes)),
+             CallResult::Ok(_) => Ok(Value::Null),
+             CallResult::Err(error) => Err(error.unwrap_or(Value::Null)),
+@@ -546,6 +567,7 @@ impl Session {
+         if let ("$activateByEvent", Some(Arg::Json(Value::String(event)))) = (method, args.first()) {
+             self.requested_activation_events.insert(event.clone());
+         }
++        self.open.insert(req);
+         let message = Message::Request { req, rpc_id: proxy_id(proxy), method: method.into(), args, cancellable };
+         self.host.send(rpc::encode(&message));
+         req
+@@ -563,6 +585,10 @@ impl Session {
+     /// is alive, as an upstream proxy call does.
+     pub fn request(&mut self, proxy: &str, method: &str, args: Vec<Arg>, timeout: Option<Duration>) -> anyhow::Result<CallResult> {
+         let req = self.send_request(proxy, method, args);
++        self.result_of(req, proxy, method, timeout)
++    }
++
++    fn result_of(&mut self, req: u32, proxy: &str, method: &str, timeout: Option<Duration>) -> anyhow::Result<CallResult> {
+         let deadline = timeout.map(|timeout| Instant::now() + timeout);
+         loop {
+             if let Some(result) = self.results.remove(&req) {
+@@ -651,7 +677,7 @@ impl Session {
+         match rpc::decode(&bytes)? {
+             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadConfiguration" && self.configuration.is_some() => {
+                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
+-                *self.log.host_calls.entry(format!("MainThreadConfiguration.{method}")).or_default() += 1;
++                self.log.count(format!("MainThreadConfiguration.{method}"));
+                 let configuration = self.configuration.as_mut().expect("checked by the match guard");
+                 let request = configuration.write_request(&method, &args);
+                 // The workbench writes it, so its own onDidChangeConfiguration listeners run and it tells the host.
+@@ -672,7 +698,7 @@ impl Session {
+             }
+             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadSecretState" && self.secrets.is_some() => {
+                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
+-                *self.log.host_calls.entry(format!("MainThreadSecretState.{method}")).or_default() += 1;
++                self.log.count(format!("MainThreadSecretState.{method}"));
+                 let (change, reply) = self.secrets.as_mut().expect("checked by the match guard").serve(req, &method, &args);
+                 // secretStorageService fires onDidChangeSecret while the write is still pending.
+                 if let Some(key) = change {
+@@ -684,13 +710,13 @@ impl Session {
+                 if matches!(proxy_name(rpc_id), "MainThreadFileSystem" | "MainThreadFileSystemEventService") && self.files.is_some() =>
+             {
+                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
+-                *self.log.host_calls.entry(format!("{}.{method}", proxy_name(rpc_id))).or_default() += 1;
++                self.log.count(format!("{}.{method}", proxy_name(rpc_id)));
+                 let reply = crate::main_thread_files::serve(self, req, &method, &args);
+                 self.host.send(rpc::encode(&reply));
+             }
+             Message::Request { req, rpc_id, method, args, .. } if proxy_name(rpc_id) == "MainThreadBulkEdits" && self.files.is_some() => {
+                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
+-                *self.log.host_calls.entry(format!("MainThreadBulkEdits.{method}")).or_default() += 1;
++                self.log.count(format!("MainThreadBulkEdits.{method}"));
+                 let reply = crate::main_thread_bulk_edits::serve(self, req, &method, &args);
+                 self.host.send(rpc::encode(&reply));
+             }
+@@ -698,7 +724,7 @@ impl Session {
+                 if proxy_name(rpc_id) == "MainThreadWorkspace" && MainThreadWorkspace::serves(&method) && self.workspace.is_some() =>
+             {
+                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
+-                *self.log.host_calls.entry(format!("MainThreadWorkspace.{method}")).or_default() += 1;
++                self.log.count(format!("MainThreadWorkspace.{method}"));
+                 self.workspace.as_mut().expect("checked by the match guard").start(req, &method, &args);
+             }
+             Message::Request { req, rpc_id, method, args, .. } => {
+@@ -710,7 +736,7 @@ impl Session {
+                 };
+                 match (forward.path_of)(proxy, &method) {
+                     Some(main_thread::Path::Forwarded) => {
+-                        *self.log.host_calls.entry(format!("{proxy}.{method}")).or_default() += 1;
++                        self.log.count(format!("{proxy}.{method}"));
+                         if std::env::var_os("EXTHOST_TRACE").is_some() {
+                             eprintln!("forward> {proxy}.{method} {args:?}");
+                         }
+@@ -727,12 +753,12 @@ impl Session {
+                 self.serve(req, rpc_id, method, args);
+             }
+             Message::ReplyOk { req, value } => {
+-                if !self.unawaited.remove(&req) {
++                if self.open.remove(&req) && !self.unawaited.remove(&req) {
+                     self.results.insert(req, CallResult::Ok(value));
+                 }
+             }
+             Message::ReplyErr { req, error } => {
+-                if !self.unawaited.remove(&req) {
++                if self.open.remove(&req) && !self.unawaited.remove(&req) {
+                     self.results.insert(req, CallResult::Err(error));
+                 }
+             }
+@@ -816,7 +842,7 @@ impl Session {
+ 
+     /// Host console, errors and logger lines go to stderr, the port's log.
+     fn handle_host_request(&mut self, proxy: &str, method: &str, args: &[Arg]) -> Reply {
+-        *self.log.host_calls.entry(format!("{proxy}.{method}")).or_default() += 1;
++        self.log.count(format!("{proxy}.{method}"));
+         if std::env::var_os("EXTHOST_TRACE").is_some() {
+             eprintln!("host> {proxy}.{method} {args:?}");
+         }
+@@ -829,12 +855,12 @@ impl Session {
+                 let message = arg(0);
+                 let text = format_console_entry(&message);
+                 eprintln!("{text}");
+-                self.log.console.push(format!("[{}] {text}", message["severity"].as_str().unwrap_or("log")));
++                keep(&mut self.log.console, &format!("[{}] {text}", message["severity"].as_str().unwrap_or("log")));
+             }
+             ("MainThreadErrors", "$onUnexpectedError") => {
+                 let text = error_text(&arg(0));
+                 eprintln!("[exthost] unexpected error: {text}");
+-                self.log.console.push(format!("[unexpected] {text}"));
++                keep(&mut self.log.console, &format!("[unexpected] {text}"));
+             }
+             ("MainThreadLogger", "$log") => {
+                 let file = arg(0)["path"].as_str().unwrap_or_default().to_owned();
+@@ -849,10 +875,14 @@ impl Session {
+             // The port has no browser: a URI is already what the host can load.
+             ("MainThreadExtensionService", "$asBrowserUri") => return Reply::Json(arg(0)),
+             ("MainThreadExtensionService", "$onWillActivateExtension") => {
+-                self.log.activation_started.insert(arg(0)["value"].as_str().unwrap_or_default().to_lowercase());
++                let id = arg(0)["value"].as_str().unwrap_or_default().to_lowercase();
++                // Of no other extension it is asked.
++                if self.extensions.contains_key(&id) {
++                    self.log.activation_started.insert(id);
++                }
+             }
+             ("MainThreadExtensionService", "$onDidActivateExtension") => {
+-                self.log.activated.push(arg(0)["value"].as_str().unwrap_or_default().to_owned());
++                keep(&mut self.log.activated, arg(0)["value"].as_str().unwrap_or_default());
+             }
+             ("MainThreadExtensionService", "$onExtensionRuntimeError") => {
+                 eprintln!("[exthost] [{}] {}", arg(0)["value"].as_str().unwrap_or_default(), error_text(&arg(1)));
+@@ -861,7 +891,9 @@ impl Session {
+                 let id = arg(0)["value"].as_str().unwrap_or_default().to_owned();
+                 let message = arg(1)["message"].as_str().map(str::to_owned).unwrap_or_else(|| arg(1).to_string());
+                 eprintln!("[exthost] activating {id} failed: {message}");
+-                self.log.activation_errors.insert(id, message);
++                if self.extensions.contains_key(&id.to_lowercase()) {
++                    self.log.activation_errors.insert(id, short(&message).to_owned());
++                }
+             }
+             ("MainThreadStorage", _) if self.storage.is_some() => return self.storage.as_mut().expect("checked by the match guard").serve(method, args),
+             // A session without a window; the workbench answers with its window's focus.
+@@ -884,8 +916,19 @@ impl Session {
+     }
+ }
+ 
++/// Adds a line to a list of the log, which stops at 1,000 lines of 4 kB.
++fn keep(list: &mut Vec<String>, line: &str) {
++    if list.len() < 1000 {
++        list.push(short(line).to_owned());
++    }
++}
++
++fn short(text: &str) -> &str {
++    &text[..text.floor_char_boundary(4096)]
++}
++
  /// product.json `urlProtocol`.
 -pub const URL_PROTOCOL: &str = "rscode";
 +pub const URL_PROTOCOL: &str = "openide";
  
  /// urlService.ts `NativeURLService.create`: the uri with the product's scheme.
  pub fn app_uri(uri: &Value) -> Value {
-@@ -985,7 +986,7 @@ mod tests {
+@@ -911,14 +954,24 @@ fn arg_value(arg: Arg) -> Value {
+     }
+ }
+ 
++/// The most bytes of buffers that go into one JSON, where each takes the room of a `Value`: a host can refer to one
++/// buffer many times. OpenIDE refuses a call whose JSON is that long.
++const MAX_RESTORED: usize = 1024 * 1024;
++
+ pub fn restore_buffer_refs(value: &mut Value, buffers: &[Vec<u8>]) {
++    restore_within(value, buffers, &mut { MAX_RESTORED });
++}
++
++fn restore_within(value: &mut Value, buffers: &[Vec<u8>], room: &mut usize) {
+     if let Some(buffer) = value.get("$$ref$$").and_then(Value::as_u64).and_then(|index| buffers.get(index as usize)) {
+-        *value = json!(buffer);
++        let fits = buffer.len().min(*room);
++        *room -= fits;
++        *value = json!(buffer[..fits]);
+         return;
+     }
+     match value {
+-        Value::Object(map) => map.values_mut().for_each(|value| restore_buffer_refs(value, buffers)),
+-        Value::Array(items) => items.iter_mut().for_each(|value| restore_buffer_refs(value, buffers)),
++        Value::Object(map) => map.values_mut().for_each(|value| restore_within(value, buffers, room)),
++        Value::Array(items) => items.iter_mut().for_each(|value| restore_within(value, buffers, room)),
+         _ => {}
+     }
+ }
+@@ -985,7 +1038,7 @@ mod tests {
      #[test]
      fn app_uris_take_the_product_scheme() {
          let uri = json!({ "scheme": "vscode", "authority": "pub.ext", "path": "callback", "query": "a=1" });
@@ -316,7 +1229,7 @@ index a06e183..b527c50 100644
      }
  
      /// 1.150.0 mainThreadWorkspace.ts: `$initializeWorkspace(data, mode, trusted)`, the mode always `WorkbenchMode.Editor`.
-@@ -1029,7 +1030,7 @@ mod tests {
+@@ -1029,7 +1082,7 @@ mod tests {
          let workspace = Workspace::from_file(file.clone());
          let paths = SessionPaths { app_root: Path::new("/app"), user_data: Path::new("/user"), workspace: Some(&workspace) };
          let init = init_data(&paths, &[], "1.147.0");
@@ -325,6 +1238,39 @@ index a06e183..b527c50 100644
          let name = format!("session-test-{} (Workspace)", std::process::id());
          assert_eq!(init.fields["workspace"]["name"], name);
          assert_eq!(init.fields["workspace"]["configuration"], file_uri(&file));
+@@ -1106,6 +1159,22 @@ mod tests {
+         assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(5)).expect("ask_workbench hung"), Some(Ok(json!("answered"))));
+     }
+ 
++    #[test]
++    fn what_the_host_can_fill_has_a_limit() {
++        let mut log = SessionLog::default();
++        for call in 0..5000 {
++            log.count(format!("MainThreadX.${call}"));
++            keep(&mut log.console, &"\u{fc}".repeat(3000));
++        }
++        log.count("MainThreadX.$1".into());
++        assert_eq!((log.host_calls.len(), log.host_calls["MainThreadX.$1"]), (4096, 2));
++        assert_eq!((log.console.len(), log.console[0].len()), (1000, 4096));
++        let mut json = json!([{ "$$ref$$": 0 }, { "$$ref$$": 0 }, { "$$ref$$": 0 }]);
++        restore_buffer_refs(&mut json, &[vec![1; 700 * 1024]]);
++        let sizes: Vec<usize> = json.as_array().unwrap().iter().map(|part| part.as_array().unwrap().len()).collect();
++        assert_eq!(sizes, [700 * 1024, 324 * 1024, 0]);
++    }
++
+     // Issue 116: the reply to every model change the workbench sent stayed in `results`.
+     #[test]
+     fn replies_nobody_takes_are_dropped() {
+@@ -1115,7 +1184,8 @@ mod tests {
+         let forgotten = session.send_request("ExtHostDocuments", "$acceptModelSaved", Vec::new());
+         session.forget_result(forgotten);
+         let taken = session.send_request("ExtHostCommands", "$executeContributedCommand", Vec::new());
+-        for (id, req) in [1, 2, 3].into_iter().zip([forgotten - 1, forgotten, taken]) {
++        // Nobody asked for the first.
++        for (id, req) in [1, 2, 3, 4].into_iter().zip([taken + 1, forgotten - 1, forgotten, taken]) {
+             let mut bytes = Vec::new();
+             crate::frame::encode_frame(&crate::frame::Frame { kind: crate::frame::FrameType::Regular, id, ack: 0, data: rpc::encode(&Message::ReplyOk { req, value: Reply::Empty }) }, &mut bytes);
+             std::io::Write::write_all(&mut peer, &bytes).unwrap();
 diff --git a/native/crates/exthost/src/stores/static_registry.rs b/native/crates/exthost/src/stores/static_registry.rs
 index 28370f2..57ceafe 100644
 --- a/native/crates/exthost/src/stores/static_registry.rs

@@ -231,3 +231,52 @@ pub(crate) fn hook(root: &Path, name: &str, script: &str) {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
+
+/// The path of an example, built here: `cargo test <name>` leaves examples as they were, or out.
+pub(crate) fn example(name: &str) -> PathBuf {
+    let args = "build --offline -p openide --message-format=json --example";
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(args.split(' '))
+        .arg(name)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let mut lines = out.stdout.split(|b| *b == b'\n');
+    let program = lines.find_map(|line| {
+        let message: Value = serde_json::from_slice(line).ok()?;
+        (message["target"]["name"] == name)
+            .then(|| message["executable"].as_str().map(PathBuf::from))?
+    });
+    program.expect("cargo names the program")
+}
+
+/// The folder that `tools/exthost.py` made, for tests with the real extension host. `None` if there is none.
+#[cfg(feature = "extensions")]
+pub(crate) fn exthost() -> Option<crate::ext::RuntimeDir> {
+    let set = std::env::var_os("OPENIDE_EXTHOST_DIR");
+    // Where the app looks from `target/debug`.
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/openide");
+    match crate::ext::find(set, &app) {
+        Ok(dir) => Some(dir),
+        Err(why) => {
+            println!("not tested: {why}");
+            None
+        }
+    }
+}
+
+/// Installs the extension in `tests/hello` into the folder `extensions`, and lists it.
+#[cfg(feature = "extensions")]
+pub(crate) fn install_hello(extensions: &Path) -> Vec<crate::ext::Installed> {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hello/extension");
+    let to = extensions.join("openide.hello-1.0.0");
+    fs::create_dir_all(&to).unwrap();
+    for file in ["package.json", "extension.js"] {
+        fs::copy(from.join(file), to.join(file)).unwrap();
+    }
+    let entry = serde_json::json!([{ "identifier": { "id": "openide.hello" }, "version": "1.0.0",
+        "relativeLocation": "openide.hello-1.0.0" }]);
+    fs::write(extensions.join("extensions.json"), entry.to_string()).unwrap();
+    crate::ext::installed(extensions)
+}

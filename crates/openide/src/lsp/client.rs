@@ -404,6 +404,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::lsp::fake::{read_message, serve, write_message};
     use crate::lsp::transport::Launch;
+    use crate::testing::example;
     use std::io::{BufReader, PipeReader, PipeWriter, Write, pipe};
     use std::path::Path;
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -930,27 +931,10 @@ pub(crate) mod tests {
         writer.join().unwrap();
     }
 
-    /// The path of the example `fake_lsp`, built here: `cargo test <name>` leaves examples as they
-    /// were, or out.
+    /// The path of the example `fake_lsp`.
     pub(crate) fn fake_lsp() -> PathBuf {
         static BUILT: OnceLock<PathBuf> = OnceLock::new();
-        let build = || {
-            let args = "build --offline -p openide --example fake_lsp --message-format=json";
-            let out = std::process::Command::new(env!("CARGO"))
-                .args(args.split(' '))
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "{said}");
-            let mut lines = out.stdout.split(|b| *b == b'\n');
-            let program = lines.find_map(|line| {
-                let message: Value = serde_json::from_slice(line).ok()?;
-                (message["target"]["name"] == "fake_lsp")
-                    .then(|| message["executable"].as_str().map(PathBuf::from))?
-            });
-            program.expect("cargo names the program")
-        };
-        BUILT.get_or_init(build).clone()
+        BUILT.get_or_init(|| example("fake_lsp")).clone()
     }
 
     /// `fake_lsp` with a script, in a folder of its own.

@@ -450,6 +450,14 @@ let side = context_menu("explorer/menu", side, s.menu.as_ref().map(|(_, at)| *at
 - `ext/store_native.rs` reads what others made: `manifest` bounds and checks a `package.json` before the crate's `scan_extension` sees it, which has no limit of its own, also not for translated texts.
   Never use `UserExtensions::scan`: it takes every folder for installed if `extensions.json` is missing, and follows an entry anywhere. Before the crate changes that list call `before_change`.
 - `Installed::manifest` is what the host gets; what is shown comes from the other fields, which are cut and went through `visible`.
+- `ext/host.rs` is the host as the app sees it (`Host`, `FromHost`, `ToHost`: plain values), `ext/native.rs` its thread, `ext/off.rs` both without the feature `extensions`. Only `native.rs` and
+  `store_native.rs` name a type of the vendored crates. `Host::fake()` gives a test the other ends, without a process.
+- `Host::stop`, `send` and `take` never wait. Dropping a `Host` ends the host too. The thread of `stop` ends once the process is gone: up to about 9 s if it has to be killed. What the app does not take holds up the
+  session (256), then the crate's reader (256 messages or 64 MB), then the host.
+- `ToHost` goes out in the order sent, calls and answers. A `FromHost::Call` needs one answer, or the extension waits for ever. `services::SERVICES` says which calls the session answers itself.
+- What the host started goes on after it ended by itself, following Terminate, with exit code 0 (`Group::let_go`). After a kill, a crash, or a connection that broke first it is ended.
+- The host gets only the variables in `native::PASSED`. One more goes in there, if it can hold no secret.
+- The fake host is the example `fake_exthost`, which a test puts in the place of `bun.exe` (its script is described there). `testing::exthost()` is the real one, if it was made, and `testing::install_hello` installs `tests/hello`.
 - `@vscode/spdlog` in what we build is `tools/exthost/spdlog`, tested with `bun test` there. Without it every output channel stays empty.
 
 ## Follow mode
