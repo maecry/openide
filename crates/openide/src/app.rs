@@ -274,6 +274,8 @@ pub enum Effect {
     Blur,
     /// Give the keyboard to the editor if it is in the side bar, which closes.
     LeaveSide,
+    /// Give the keyboard back if the message of an extension that had it is gone.
+    LeaveMessages,
     /// Scroll the explorer to the row with this id.
     ShowRow(String),
     /// Scroll the editor to the current match of the find bar.
@@ -1494,9 +1496,11 @@ impl Ide {
         !matches!(self.overlay, Overlay::None) || self.menu.is_some()
     }
 
-    /// Remembers where the keyboard is, for a menu to give it back.
+    /// Remembers where the keyboard is, for a menu or a message of an extension to give it back.
     pub fn note_back(&mut self, tx: &Tx) {
-        if matches!(self.overlay, Overlay::None) && !tx.focus_within(menu_bar::BAR) {
+        let passing = [menu_bar::BAR, ext::messages::COLUMN];
+        let passing = passing.iter().any(|key| tx.focus_within(key));
+        if matches!(self.overlay, Overlay::None) && !passing {
             let mut all = KEEPS.into_iter().chain(FIELDS);
             let known = all.find(|key| tx.focus_within(key));
             self.back = known.unwrap_or(EDITOR);
@@ -1605,6 +1609,24 @@ impl Ide {
                     if was || views.iter().any(|view| tx.focus_within(view)) {
                         self.focus_editor();
                         self.run_effects(tx);
+                    }
+                }
+                Effect::LeaveMessages => {
+                    let gone = tx.focus_within(ext::messages::COLUMN)
+                        && tx.focused().is_some_and(|key| !self.ext.has_message(key));
+                    if gone {
+                        // Rune would give it to whatever is near, such as the agent's Stop. If its old place is gone
+                        // too, nothing has it.
+                        tx.blur();
+                        // Until then `note_back` finds it nowhere.
+                        let (at, back) = (self.back_at.clone(), self.back);
+                        tx.after_presented(move |s: &mut Ide, _, tx| match at {
+                            Some(at) => tx.focus(at, false),
+                            None => {
+                                s.effects.push(Effect::Focus(back));
+                                s.run_effects(tx);
+                            }
+                        });
                     }
                 }
                 Effect::ShowRow(id) => tx.scroll_into_view_in("explorer/tree", id),
@@ -1852,6 +1874,8 @@ pub fn on_key(s: &mut Ide, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let escape = ev.key == Key::Escape;
+    // The user goes on with something else, unless this key is another press.
+    s.ext.pressed = None;
     (s.ext.care).note_key(escape, tx.key_repeat(), Instant::now());
     s.forget_jump();
     // `typing::on_key` has Escape for the card in the editor, after a list and a hint.
@@ -2164,6 +2188,7 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
             .on_any_press(|s: &mut Ide, _, _, tx: &mut Tx| {
                 tx.live_only();
                 s.forget_jump();
+                s.ext.pressed = None;
             })
             // `screen_box` changes nothing here but has Rune look at each element before it draws one
             // again as it was: its shortcut over them fails with two lists. See AGENTS.md.

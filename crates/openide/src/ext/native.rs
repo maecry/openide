@@ -427,30 +427,7 @@ fn plain_uri(uri: &Value) -> Option<Value> {
 
 /// Whether the values are at most `MAX_ARGS` bytes of JSON, and take about `MAX_HELD` at most.
 fn fits(values: &[Value]) -> bool {
-    let mut held = size_of_val(values);
-    let mut todo: Vec<&Value> = values.iter().collect();
-    while held <= MAX_HELD
-        && let Some(value) = todo.pop()
-    {
-        // What an array and an object take beside their values was measured.
-        match value {
-            Value::String(text) => held += text.len(),
-            Value::Array(all) if !all.is_empty() => {
-                held += 220 + size_of_val(&all[..]);
-                todo.extend(all);
-            }
-            Value::Object(all) if !all.is_empty() => {
-                held += 500
-                    + all
-                        .keys()
-                        .map(|key| key.len() + size_of::<Value>())
-                        .sum::<usize>();
-                todo.extend(all.values());
-            }
-            _ => {}
-        }
-    }
-    if held > MAX_HELD {
+    if super::weight(values, MAX_HELD) > MAX_HELD {
         return false;
     }
     struct Room(usize);

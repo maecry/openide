@@ -1,7 +1,7 @@
 //! Reads, unpacks and removes extensions with RSCode's crates. A package is what somebody else made, and
 //! other programs can write in the folder: nothing here is taken as it is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read};
@@ -315,6 +315,14 @@ fn commands(manifest: &Value) -> Vec<Contributed> {
     // One alone needs no list.
     let all = all.as_array().map_or(slice::from_ref(all), Vec::as_slice);
     let text = |v: &Value| line(v.as_str().or(v["value"].as_str()).unwrap_or(""), MAX_NAME);
+    // A condition that is always false in each of its entries. Others count as true.
+    let mut hidden = HashMap::new();
+    let entries = manifest["contributes"]["menus"]["commandPalette"].as_array();
+    for entry in entries.into_iter().flatten() {
+        if let Some(id) = entry["command"].as_str() {
+            *hidden.entry(id).or_insert(true) &= entry["when"] == "false";
+        }
+    }
     let command = |c: &Value| {
         let id = c["command"].as_str();
         let id = id.filter(|id| !id.is_empty() && id.len() <= MAX_ID)?;
@@ -325,8 +333,9 @@ fn commands(manifest: &Value) -> Vec<Contributed> {
         if !category.is_empty() {
             title = line(&format!("{category}: {title}"), MAX_NAME);
         }
+        let hidden = hidden.get(id).is_some_and(|hidden| *hidden);
         let id = id.to_owned();
-        Some(Contributed { id, title })
+        Some(Contributed { id, title, hidden })
     };
     all.iter().take(MAX_COMMANDS).filter_map(command).collect()
 }

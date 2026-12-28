@@ -38,7 +38,7 @@ pub enum FromHost {
         method: String,
         args: Vec<Value>,
     },
-    Cancel(#[allow(dead_code, reason = "no answer takes long yet")] u32),
+    Cancel(#[allow(dead_code, reason = "what waits for the user cannot be cancelled")] u32),
     /// The session answered.
     Saw {
         service: &'static str,

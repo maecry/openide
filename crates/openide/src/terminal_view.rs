@@ -279,6 +279,8 @@ pub fn on_ime(s: &mut Ide, ime: &Ime, tx: &mut Tx) -> bool {
     if s.chord_ime(ime) {
         return true;
     }
+    // As a key does.
+    s.ext.pressed = None;
     if !tx.focus_within(VIEW) || s.terminal().is_none_or(|t| t.asked_paste.is_some()) {
         return false;
     }

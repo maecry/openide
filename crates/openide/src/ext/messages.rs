@@ -25,6 +25,8 @@ const STAYS: Duration = Duration::from_secs(12);
 /// After so many dialogs within `FLOOD_TIME` the next ones go to the corner: the user has to get at the app.
 const MAX_MODALS: usize = 3;
 const FLOOD_TIME: Duration = Duration::from_secs(10);
+/// Nor so many in a row, however slowly they come, while the user presses nothing of an extension.
+const MAX_UNASKED: usize = 3;
 /// From the end of another overlay until a dialog opens: the keyboard has to be back where it stays, or the dialog
 /// would give it to the wrong place.
 const SETTLED: Duration = Duration::from_millis(100);
@@ -34,6 +36,8 @@ const MAX_LABEL: usize = 80;
 const MAX_BUTTONS: usize = 8;
 
 pub const COLUMN: &str = "ext/messages";
+/// The button above the column. In `Messages::seen` it has the number 0.
+const STOP_ALL: &str = "ext/messages/stop";
 const STOP: &str = "openide.extensions.stop";
 
 /// Its texts are fit to be shown.
@@ -63,8 +67,14 @@ pub struct Messages {
     made: u64,
     /// When the last dialogs opened. Another host does not start anew.
     modals: Vec<Instant>,
+    /// How many opened since the user pressed something of an extension.
+    pub unasked: usize,
+    /// The last one that opened.
+    opened: u64,
     /// Since when no overlay is open.
     free: Option<Instant>,
+    /// Since when one is, and the time of what shows stands still.
+    busy: Option<Instant>,
     /// What the corner shows from the bottom up, and since when each is in its place.
     seen: RefCell<Vec<(u64, Instant)>>,
 }
@@ -72,6 +82,26 @@ pub struct Messages {
 impl Messages {
     fn corner(&self) -> impl Iterator<Item = &Message> {
         self.all.iter().filter(|m| !m.modal)
+    }
+
+    /// More wait than show.
+    fn is_crowded(&self) -> bool {
+        self.corner().count() > 2 * SHOWN
+    }
+
+    /// Whether the column has the element with this key.
+    pub fn has(&self, key: &str) -> bool {
+        let shown = self.corner().take(SHOWN);
+        let mut shown = shown.map(|m| format!("ext/message/{}/", m.n));
+        shown.any(|part| key.starts_with(&part)) || key == STOP_ALL && self.is_crowded()
+    }
+
+    /// Its place on the screen changed, whatever moved it.
+    fn note_moved(&mut self, n: u64) {
+        let mut seen = self.seen.get_mut().iter_mut();
+        if let Some((_, at)) = seen.find(|(seen, _)| *seen == n) {
+            *at = Instant::now();
+        }
     }
 
     /// Each frame. As one goes, those above it move, maybe under the pointer. A new one comes on top.
@@ -175,11 +205,12 @@ impl Ide {
         }
         let result = match button.filter(|b| *b < m.buttons.len()) {
             Some(b) => {
-                self.ext.pressed = Some(Instant::now());
+                self.ext.note_press();
                 m.buttons.swap_remove(b).1
             }
             None => m.close,
         };
+        self.effects.push(Effect::LeaveMessages);
         let (req, result) = (m.req, Ok(result));
         self.send_host(ToHost::Answer { req, result });
     }
@@ -194,7 +225,10 @@ impl Ide {
 
     /// The host that waits for the answers is gone.
     pub fn forget_messages(&mut self) {
-        self.ext.messages.all.clear();
+        if !self.ext.messages.all.is_empty() {
+            self.ext.messages.all.clear();
+            self.effects.push(Effect::LeaveMessages);
+        }
         self.close_message();
     }
 
@@ -206,12 +240,20 @@ impl Ide {
         let messages = &mut self.ext.messages;
         if busy {
             messages.free = None;
+            messages.busy.get_or_insert(now);
+        } else if let Some(since) = messages.busy.take() {
+            let all = messages.all.iter_mut();
+            all.filter_map(|m| m.until.as_mut())
+                .for_each(|until| *until += now.saturating_duration_since(since));
         }
         let ready = *messages.free.get_or_insert(now) + SETTLED;
         while !busy && let Some(i) = messages.all.iter().position(|m| m.modal) {
             let recent = |at: &Instant| now.saturating_duration_since(*at) < FLOOD_TIME;
             messages.modals.retain(recent);
-            if messages.modals.len() >= MAX_MODALS {
+            let n = messages.all[i].n;
+            // Not one that comes again after a question that took its place.
+            let new = messages.opened != n;
+            if messages.modals.len() >= MAX_MODALS || new && messages.unasked >= MAX_UNASKED {
                 // On top, as a new one.
                 let mut m = messages.all.remove(i);
                 m.modal = false;
@@ -224,14 +266,19 @@ impl Ide {
                 break;
             }
             messages.modals.push(now);
+            messages.unasked += usize::from(new);
+            messages.opened = n;
             self.ext.care.start();
             self.overlay = Overlay::ExtensionMessage {
-                n: messages.all[i].n,
+                n,
                 // It comes by itself, wherever the user is.
                 focus: self.back,
             };
             hit = true;
             break;
+        }
+        if busy {
+            return (hit, next);
         }
         loop {
             let all = self.ext.messages.all.iter_mut().filter(|m| !m.modal);
@@ -261,10 +308,14 @@ pub fn view(s: &Ide, room: [f32; 2], k: &Kit, layer: &mut Vec<El>) -> Option<El>
         dialog(m, k, layer);
     }
     let shown: Vec<_> = messages.corner().take(SHOWN).collect();
+    let crowded = messages.is_crowded();
     // Under an overlay nobody can press them: a click that closes it may be followed by another.
     let ids: Vec<_> = match s.has_overlay() {
         true => Vec::new(),
-        false => shown.iter().map(|m| m.n).collect(),
+        false => {
+            let ids = shown.iter().map(|m| m.n);
+            ids.chain(crowded.then_some(0)).collect()
+        }
     };
     messages.note_seen(&ids, Instant::now());
     if shown.is_empty() {
@@ -276,8 +327,46 @@ pub fn view(s: &Ide, room: [f32; 2], k: &Kit, layer: &mut Vec<El>) -> Option<El>
         .max_h(room[1])
         .gap(8.0)
         .scroll(ScrollSpec::stick_bottom())
+        .children(crowded.then(|| stop_all(messages.corner().count() - SHOWN, k)))
         .children(shown.into_iter().rev().map(|m| card(m, room[0], k)));
     Some(column)
+}
+
+/// A press on it neither takes the keyboard nor needs it.
+fn quiet(el: El) -> El {
+    el.keyboard_focus_only().preserve_focus_on_press(true)
+}
+
+/// Closing them one by one would be a lot of work.
+fn stop_all(waiting: usize, k: &Kit) -> El {
+    let stop = Button::new("Stop Extensions")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut Ide, tx: &mut Tx| {
+            if s.ext.messages.takes(0, Instant::now()) {
+                run_command(s, STOP, tx);
+            }
+        })
+        .build(k)
+        .key(STOP_ALL);
+    let more = text(format!("{waiting} more messages wait"))
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0);
+    row()
+        .key("ext/messages/more")
+        .w_full()
+        .padding(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.layer_01)
+        .radius(k.radius.lg)
+        .border(1.0, k.c.border_base)
+        .on_layout(|s: &mut Ide, _| s.ext.messages.note_moved(0))
+        .child(more)
+        .child(quiet(stop))
 }
 
 fn head(m: &Message, k: &Kit) -> El {
@@ -361,15 +450,10 @@ fn card(m: &Message, wide: f32, k: &Kit) -> El {
             if !s.ext.messages.takes(n, Instant::now()) {
                 return;
             }
-            // Rune would give it to whatever is near.
-            if tx.focus_within(COLUMN) {
-                s.effects.push(Effect::Focus(s.back));
-            }
             s.answer_message(n, button);
             s.run_effects(tx);
         }
     };
-    let quiet = |el: El| el.keyboard_focus_only().preserve_focus_on_press(true);
     let head = head(m, k).child(quiet(cross(n, press(None), k)));
     let all = buttons(m, ControlSize::Small, wide - 24.0, |i| press(Some(i)), k);
     let all = (!all.is_empty()).then(|| {
@@ -384,6 +468,7 @@ fn card(m: &Message, wide: f32, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .radius(k.radius.lg)
         .border(1.0, k.c.border_base)
+        .on_layout(move |s: &mut Ide, _| s.ext.messages.note_moved(n))
         // A press beside a button is not for what is below it, and leaves the keyboard alone.
         .on_press(|_: &mut Ide| ())
         .focusable(false)
@@ -635,6 +720,140 @@ mod tests {
     }
 
     #[test]
+    fn a_click_does_not_hit_what_the_panel_moved_under_it() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        f.ide.panel = crate::app::Panel::Output;
+        f.ide.panel_open = true;
+        let host = host(&mut f.ide);
+        show(&host, &mut f.ide, false, &["Yes"]);
+        let mut rt = live_window(f.ide);
+        let yes = format!("ext/message/{}/0", all(&rt.state)[0]);
+        calm(&mut rt);
+        rt.frame(0.3);
+        let before = rt.find(&yes).unwrap().1;
+        rt.update(|s, _| s.close_panel());
+        rt.frame(0.3);
+        assert!(rt.find(&yes).unwrap().1 > before + 100.0);
+        click(&mut rt, &yes);
+        assert!(host.answers().is_empty());
+        calm(&mut rt);
+        rt.frame(0.3);
+        click(&mut rt, &yes);
+        assert_eq!(host.answers().len(), 1);
+    }
+
+    /// A message goes while the keyboard is on its cross.
+    #[test]
+    fn the_keyboard_goes_back_with_a_message() {
+        for (open, from, end) in [
+            (true, "explorer/tree", 0),
+            (true, "explorer/tree", 1),
+            (true, "explorer/tree", 2),
+            (true, EDITOR, 0),
+            (false, EDITOR, 0),
+            (false, EDITOR, 1),
+            (false, EDITOR, 2),
+        ] {
+            let mut f = Fixture::new(&["a.txt"]);
+            if open {
+                f.open("a.txt");
+            }
+            f.ide.right.set_open(true);
+            let host = host(&mut f.ide);
+            show(&host, &mut f.ide, false, &[]);
+            let mut rt = live_window(f.ide);
+            if open {
+                rt.update(|_, tx| tx.focus(from, false));
+                rt.frame(0.3);
+            }
+            let cross = format!("ext/message/{}/close", all(&rt.state)[0]);
+            rt.update(|_, tx| tx.focus(cross.clone(), true));
+            rt.frame(0.3);
+            assert!(within(&mut rt, COLUMN));
+            match end {
+                // The 12 s, the end of the host, and the user's own key.
+                0 => rt.update(|s, _| _ = s.tick_messages(Instant::now() + STAYS)),
+                1 => _ = host.fake.say.send(FromHost::Closed("x".into())),
+                _ => {
+                    calm(&mut rt);
+                    key(&mut rt, Key::Text(" ".into()));
+                }
+            }
+            rt.frame(0.3);
+            for id in rt.core_mut().take_after_presented() {
+                let shown = rune::PresentedOutcome::Presented(None);
+                rt.core_mut().answer_after_presented(id, shown);
+            }
+            rt.frame(0.3);
+            assert!(all(&rt.state).is_empty());
+            let at = rt.elements().into_iter().find(|e| e.focused);
+            let at = at.map(|e| e.path);
+            match open {
+                true => assert!(within(&mut rt, from), "{from} {end}: {at:?}"),
+                false => assert_eq!(at, None, "{end}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_time_stands_still_under_an_overlay() {
+        let mut f = Fixture::new(&[]);
+        let host = host(&mut f.ide);
+        show(&host, &mut f.ide, false, &[]);
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        f.ide.tick_messages(now);
+        f.ide.open_settings();
+        assert_eq!(f.ide.tick_messages(at(5)), (false, None));
+        assert!(!f.ide.tick_messages(at(60)).0);
+        f.ide.close_settings();
+        assert_eq!(f.ide.tick_messages(at(100)), (false, Some(at(107))));
+        assert!(f.ide.tick_messages(at(107)).0 && all(&f.ide).is_empty());
+    }
+
+    #[test]
+    fn dialogs_nobody_asked_for_end() {
+        let mut f = Fixture::new(&[]);
+        let host = host(&mut f.ide);
+        let mut now = Instant::now();
+        let mut next = |ide: &mut Ide| {
+            show(&host, ide, true, &["Yes"]);
+            now += Duration::from_secs(20);
+            ide.tick_messages(now);
+            ide.tick_messages(now + SETTLED);
+            open(ide)
+        };
+        for _ in 0..3 {
+            let n = next(&mut f.ide).expect("a dialog");
+            f.ide.answer_message(n, None);
+        }
+        assert_eq!(next(&mut f.ide), None);
+        // A press on that one in the corner.
+        let n = all(&f.ide)[0];
+        f.ide.answer_message(n, Some(0));
+        assert!(next(&mut f.ide).is_some());
+    }
+
+    #[test]
+    fn many_messages_can_be_stopped_at_once() {
+        let mut f = Fixture::new(&[]);
+        let host = host(&mut f.ide);
+        for _ in 0..6 {
+            show(&host, &mut f.ide, false, &["Yes"]);
+        }
+        let mut rt = live_window(f.ide);
+        assert!(rt.find("ext/messages/stop").is_none());
+        rt.update(|s, _| _ = show(&host, s, false, &["Yes"]));
+        rt.frame(0.3);
+        click(&mut rt, "ext/messages/stop");
+        assert_eq!(all(&rt.state).len(), 7);
+        calm(&mut rt);
+        click(&mut rt, "ext/messages/stop");
+        assert!(all(&rt.state).is_empty() && rt.state.ext.host.is_none());
+    }
+
+    #[test]
     fn a_modal_waits_its_turn() {
         let mut f = Fixture::new(&["a.txt"]);
         let host = host(&mut f.ide);
@@ -717,6 +936,7 @@ mod tests {
         assert_eq!(f.ide.ext.messages.corner().count(), 2);
         // Another host is no new start, but ten seconds are.
         let host = self::host(&mut f.ide);
+        f.ide.ext.messages.unasked = 0;
         let late = now + FLOOD_TIME - SETTLED;
         show(&host, &mut f.ide, true, &[]);
         f.ide.tick_messages(now + SETTLED);

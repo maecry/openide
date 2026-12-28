@@ -415,6 +415,8 @@ pub(crate) fn visible(text: &str) -> String {
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
                     | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                     | '\u{e0000}'..='\u{e0fff}'
+                    // Without ink: a name of nothing but them would show nobody.
+                    | '\u{2800}' | '\u{13430}'..='\u{13442}' | '\u{16fe4}' | '\u{1d159}'
                     // Used above, and by `visible_command` and `split_long_lines`.
                     | '\u{2400}'..='\u{2421}' | SPLIT) =>
             {
@@ -1537,6 +1539,9 @@ mod tests {
     #[test]
     fn hidden_characters_are_spelled_out() {
         assert_eq!(visible("a b\tc\n\u{e9}"), "a b\tc\n\u{e9}");
+        for blank in "\u{2800}\u{3164}\u{ffa0}\u{115f}\u{1160}\u{1d159}\u{16fe4}\u{13441}".chars() {
+            assert!(visible(&blank.to_string()).starts_with("<U+"), "{blank:?}");
+        }
         assert_eq!(
             visible("\u{1b}[8m\r\0\u{7f}\u{202e}\u{a0}\u{200b}"),
             "\u{241b}[8m\u{240d}\u{2400}\u{2421}<U+202E><U+00A0><U+200B>"

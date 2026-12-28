@@ -130,7 +130,8 @@ pub struct Ext {
     channels: Channels,
     commands: ExtCommands,
     messages: Messages,
-    /// The last press of the user on something of this host: a row, a button, an item.
+    /// The last press of the user on something of this host, if nothing was pressed or typed since and no command
+    /// of ours ran for it. Set it with `note_press`.
     pub pressed: Option<Instant>,
     /// Whether the user knows that there is no runtime.
     told: bool,
@@ -236,6 +237,31 @@ struct Runs {
     extensions: Vec<(String, String, PathBuf)>,
 }
 
+/// About how many bytes the values take in memory. Stops counting after `most`.
+fn weight(values: &[Value], most: usize) -> usize {
+    let mut held = size_of_val(values);
+    let mut todo: Vec<&Value> = values.iter().collect();
+    while held <= most
+        && let Some(value) = todo.pop()
+    {
+        // What an array and an object take beside their values was measured.
+        match value {
+            Value::String(text) => held += text.len(),
+            Value::Array(all) if !all.is_empty() => {
+                held += 220 + size_of_val(&all[..]);
+                todo.extend(all);
+            }
+            Value::Object(all) if !all.is_empty() => {
+                let keys = all.keys().map(|key| key.len() + size_of::<Value>());
+                held += 500 + keys.sum::<usize>();
+                todo.extend(all.values());
+            }
+            _ => {}
+        }
+    }
+    held
+}
+
 fn find_runtime() -> Result<RuntimeDir, String> {
     let exe = std::env::current_exe().unwrap_or_default();
     runtime::find(std::env::var_os("OPENIDE_EXTHOST_DIR"), &exe)
@@ -282,6 +308,17 @@ impl Ext {
                 false => find_runtime,
             },
         }
+    }
+
+    /// The user pressed something of an extension: a row, a button, an item.
+    pub fn note_press(&mut self) {
+        self.pressed = Some(Instant::now());
+        self.messages.unasked = 0;
+    }
+
+    /// Whether the column still has the element with this key.
+    pub fn has_message(&self, key: &str) -> bool {
+        self.messages.has(key)
     }
 
     /// Another question took the place of ours.
@@ -563,6 +600,7 @@ impl Ide {
             self.ext.dismissed.remove(folder);
         }
         self.ext.told = false;
+        self.ext.messages.unasked = 0;
         self.ext.channels.failed.clear();
         // Also if there was nothing the last time. `pump_ext` goes on from here.
         if let Some(store) = &self.ext.store {

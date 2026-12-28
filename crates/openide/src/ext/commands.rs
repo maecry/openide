@@ -1,14 +1,14 @@
 //! Commands of extensions: their rows in the palette, and what an extension may run in another one or in the app.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::host::ToHost;
 use super::messages::one_line;
 use super::services::ALLOWED;
-use super::{State, Then};
+use super::{State, Then, weight};
 use crate::app::Ide;
 use crate::commands::Commands;
 
@@ -16,6 +16,15 @@ use crate::commands::Commands;
 pub const ROW: &str = "ext:";
 
 const MAX_REGISTERED: usize = 5000;
+/// Of all extensions together. The palette goes through them at each key.
+const MAX_OFFERED: usize = 5000;
+/// Lines in the log about commands that were left out.
+const MAX_LINES: usize = 20;
+/// Commands that extensions run and that have not ended, and what their arguments take in memory.
+const MAX_RUNNING: usize = 256;
+const MAX_ARGS: usize = 16 * 1024 * 1024;
+/// The host takes it as a command, and we answer it.
+const SET_CONTEXT: &str = "setContext";
 /// Of an id, in bytes.
 const MAX_ID: usize = 256;
 /// Characters of the notice about a command that failed, without the extension's name.
@@ -31,6 +40,9 @@ pub struct ExtCommands {
     registered: HashSet<String>,
     /// From the manifests, none twice and none with an id of ours.
     offered: Vec<Offered>,
+    /// See `MAX_RUNNING`.
+    running: usize,
+    held: usize,
 }
 
 /// Its texts are fit to be shown.
@@ -43,24 +55,22 @@ pub struct Offered {
     hidden: bool,
 }
 
-/// Whether the manifest keeps the command out of the palette. Other conditions count as true.
-fn is_hidden(manifest: &Value, id: &str) -> bool {
-    let all = manifest["contributes"]["menus"]["commandPalette"].as_array();
-    let mut own = all.into_iter().flatten().filter(|m| m["command"] == id);
-    own.next()
-        .is_some_and(|m| m["when"] == "false" && own.all(|m| m["when"] == "false"))
-}
-
 impl Ide {
     /// Once a host is ready.
     pub fn offer_commands(&mut self) {
         let Some(runs) = &self.ext.runs else { return };
-        let ours: HashSet<_> = self.commands.all().iter().map(|c| c.id).collect();
+        let mut ours: HashSet<_> = self.commands.all().iter().map(|c| c.id).collect();
+        ours.insert(SET_CONTEXT);
         let mut taken = HashSet::new();
         let (mut offered, mut left_out) = (Vec::new(), Vec::new());
+        let (mut more, mut is_full) = (0, false);
         let all = self.ext.installed.iter();
         for e in all.filter(|e| runs.extensions.iter().any(|(id, ..)| *id == e.id)) {
             for c in &e.commands {
+                if offered.len() >= MAX_OFFERED {
+                    is_full = true;
+                    break;
+                }
                 let why = if ours.contains(&*c.id) {
                     "OpenIDE has a command with this id"
                 } else if !taken.insert(&c.id) {
@@ -70,15 +80,25 @@ impl Ide {
                         id: c.id.clone(),
                         title: c.title.clone(),
                         from: e.name.clone(),
-                        hidden: is_hidden(&e.manifest, &c.id),
+                        hidden: c.hidden,
                     });
                     continue;
                 };
-                left_out.push(format!(
-                    "{}: the command {} was left out: {why}",
-                    e.name, c.id
-                ));
+                if left_out.len() < MAX_LINES {
+                    let name = &e.name;
+                    left_out.push(format!("{name}: the command {} was left out: {why}", c.id));
+                } else {
+                    more += 1;
+                }
             }
+        }
+        if more > 0 {
+            left_out.push(format!("{more} more commands were left out like that"));
+        }
+        if is_full {
+            let said =
+                "OpenIDE has room for only 5000 commands of extensions: the others were left out";
+            left_out.push(said.into());
         }
         self.ext.commands.offered = offered;
         for line in left_out {
@@ -101,7 +121,7 @@ impl Ide {
             );
         };
         let (title, from) = (c.title.clone(), c.from.clone());
-        self.ext.pressed = Some(Instant::now());
+        self.ext.note_press();
         let then = move |s: &mut Ide, got: Result<Value, String>| {
             if let Err(why) = got {
                 let said = format!("{title}: {}", one_line(&why, MAX_FAILURE));
@@ -166,7 +186,7 @@ impl Ide {
         if id.is_empty() || id.len() > MAX_ID {
             return Err(format!("The id of a command has 1 to {MAX_ID} bytes"));
         }
-        if self.commands.all().iter().any(|c| c.id == id) {
+        if id == SET_CONTEXT || self.commands.all().iter().any(|c| c.id == id) {
             return Err(format!("command '{id}' is OpenIDE's own"));
         }
         if known.len() >= MAX_REGISTERED && !known.contains(id) {
@@ -183,6 +203,7 @@ impl Ide {
         let ExtCommands {
             registered,
             offered,
+            ..
         } = &self.ext.commands;
         let offered = offered.iter().map(|c| &*c.id);
         let offered = offered.filter(|id| !registered.contains(*id));
@@ -218,8 +239,22 @@ impl Ide {
         let registered = self.ext.commands.registered.contains(id);
         if registered || self.ext.commands.offered.iter().any(|c| c.id == id) {
             let own = args.get(1).and_then(Value::as_array);
-            let own = own.cloned().unwrap_or_default();
+            let own = own.map_or(&[][..], Vec::as_slice);
+            // Two that run each other would go on for ever.
+            let held = weight(own, MAX_ARGS);
+            let all = &mut self.ext.commands;
+            if all.running >= MAX_RUNNING || all.held + held > MAX_ARGS {
+                return Some(Err(
+                    "Too many commands of extensions wait for their end".into()
+                ));
+            }
+            all.running += 1;
+            all.held += held;
+            let own = own.to_vec();
             let answer = move |s: &mut Ide, result| {
+                // Of the same host: with another one this never runs.
+                s.ext.commands.running -= 1;
+                s.ext.commands.held -= held;
                 s.send_host(ToHost::Answer { req, result });
             };
             if registered {
@@ -238,13 +273,14 @@ impl Ide {
             // The only way from an extension to a command of ours.
             let may = self.may_run_ours();
             if may.is_ok() {
+                self.ext.pressed = None;
                 self.begin_command();
                 Commands::run(self, id);
             }
             return Some(may.map(|()| Value::Null));
         }
         // It is for the `when` of menus and keys, which we do not have yet.
-        if id == "setContext" {
+        if id == SET_CONTEXT {
             return Some(Ok(Value::Null));
         }
         Some(Err(format!("command '{id}' not found")))
@@ -255,6 +291,7 @@ impl Ide {
 pub(super) mod tests {
     use std::cell::Cell;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use openide_agent::agent::Approval;
     use rune::{Key, KeyEvent, Mods, Tx};
@@ -282,6 +319,7 @@ pub(super) mod tests {
         let commands = commands.iter().map(|(id, title)| Contributed {
             id: (*id).into(),
             title: (*title).into(),
+            hidden: false,
         });
         Installed {
             id: id.into(),
@@ -479,6 +517,8 @@ pub(super) mod tests {
         let ours = Commands::default_set();
         for id in ALLOWED {
             assert!(!id.starts_with("openide."), "{id}");
+            // It starts a shell if there is none.
+            assert_ne!(*id, "workbench.action.togglePanel");
             assert!(!id.ends_with("showCommands") && !id.ends_with("quickOpen"));
             assert_eq!(ours.bindable(id), Some(*id));
         }
@@ -535,7 +575,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rows_of_extensions_come_after_ours_and_say_whose_they_are() {
+    fn rows_of_extensions_say_whose_they_are() {
         let mut f = Fixture::new(&[]);
         let all = &[("first.save", "Save"), ("first.go", "Go")];
         running(
@@ -544,7 +584,7 @@ pub(super) mod tests {
         );
         let found = rows(&mut f.ide, "save");
         let at = found.iter().position(|r| r.id == "ext:first.save").unwrap();
-        assert_eq!(found[at].detail, "First");
+        assert_eq!(found[at].detail, "Extension: First");
         assert!(at > 1 && found[..at].iter().all(|r| r.detail.is_empty()));
         let has_it = |r: &Row| r.label.to_lowercase().contains("save");
         assert!(found[..at].iter().all(has_it) && !found[at + 1..].iter().any(has_it));
@@ -598,6 +638,7 @@ pub(super) mod tests {
                     .map(|c| Contributed {
                         id: format!("e{e}.c{c}"),
                         title: format!("Many {e}: Open the settings of number {c}"),
+                        hidden: false,
                     })
                     .collect();
                 one
@@ -720,18 +761,203 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn what_a_press_allows_ends_with_the_next_key_or_press() {
+        let mut f = Fixture::new(&["a.txt"]);
+        f.open("a.txt");
+        let host = running(&mut f.ide, vec![first()]);
+        let mut rt = crate::testing::live_window(f.ide);
+        let refused = |rt: &mut rune::Runtime<Ide>| {
+            let got = Cell::new(false);
+            rt.update(|s, _| got.set(host.run(s, SETTINGS) == Err(NOT_ASKED.into())));
+            got.get()
+        };
+        rt.state.ext.pressed = ago(0);
+        rt.key(KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods::NONE,
+        });
+        rt.frame(0.1);
+        assert!(refused(&mut rt));
+        rt.state.ext.pressed = ago(0);
+        crate::testing::click(&mut rt, "tabs");
+        assert!(refused(&mut rt));
+        // The key that chooses the row is no key after it.
+        rt.update(|s, _| {
+            s.show_picker(Overlay::Palette);
+            let Overlay::Palette(p) = &mut s.overlay else {
+                panic!()
+            };
+            p.input = rune::TextEdit::new("go".to_owned());
+            s.fill_picker();
+            let Overlay::Palette(p) = &mut s.overlay else {
+                panic!()
+            };
+            p.active = p.rows.iter().position(|r| r.id == "ext:first.go").unwrap();
+        });
+        rt.frame(0.3);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::NONE,
+        });
+        rt.frame(0.3);
+        host.fake.sent.try_iter().for_each(drop);
+        assert!(!rt.state.has_overlay() && !refused(&mut rt));
+    }
+
+    #[test]
+    fn a_press_allows_one_command() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        f.ide.ext.pressed = ago(0);
+        let show = "workbench.view.explorer";
+        assert_eq!(host.run(&mut f.ide, show), Ok(Value::Null));
+        assert_eq!(host.run(&mut f.ide, show), Err(NOT_ASKED.into()));
+    }
+
+    #[test]
+    fn what_waits_for_extensions_is_bounded() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        for (size, room) in [(0, 256), (900_000, 18)] {
+            let text = "x".repeat(size);
+            let mut calls = Vec::new();
+            let mut refused = 0;
+            for _ in 0..300 {
+                let args = json!(["first.go", [text], false]);
+                host.call(&mut f.ide, COMMANDS, "$executeCommand", args);
+                for m in host.fake.sent.try_iter() {
+                    match m {
+                        ToHost::Call { id, .. } => calls.push(id),
+                        ToHost::Answer { result, .. } => {
+                            assert!(result.unwrap_err().contains("wait"));
+                            refused += 1;
+                        }
+                        ToHost::ReadSettings(_) => {}
+                    }
+                }
+            }
+            assert!(
+                calls.len() <= room && calls.len() + 1 >= room,
+                "{}",
+                calls.len()
+            );
+            assert_eq!(calls.len() + refused, 300);
+            // The user is not held up by that.
+            pick(&mut f.ide, "ext:first.go");
+            assert_eq!(host.fake.sent.try_iter().count(), 1);
+            // Each that ends makes room.
+            for id in calls {
+                let result = Err("done".into());
+                host.fake.say.send(FromHost::Reply { id, result }).unwrap();
+                f.ide.pump_ext();
+            }
+            host.fake.sent.try_iter().for_each(drop);
+        }
+    }
+
+    /// A calls B, which calls A.
+    #[test]
+    fn a_circle_of_commands_ends() {
+        let mut f = Fixture::new(&[]);
+        let host = running(&mut f.ide, vec![first()]);
+        for id in ["a", "b"] {
+            host.ask(&mut f.ide, "$registerCommand", json!([id]))
+                .unwrap();
+        }
+        let call = |ide: &mut Ide, id: &str| {
+            host.call(ide, COMMANDS, "$executeCommand", json!([id, [], false]));
+        };
+        call(&mut f.ide, "a");
+        // Each waits for the one after it.
+        let mut waiting = Vec::new();
+        let mut why = loop {
+            assert!(waiting.len() < 1000, "it goes on");
+            match host.fake.sent.try_iter().next().unwrap() {
+                ToHost::Call { id, .. } => waiting.push(id),
+                ToHost::Answer { result, .. } => break result,
+                ToHost::ReadSettings(_) => {}
+            }
+            let next = if waiting.len() % 2 == 0 { "a" } else { "b" };
+            call(&mut f.ide, next);
+        };
+        while let Some(id) = waiting.pop() {
+            host.fake
+                .say
+                .send(FromHost::Reply { id, result: why })
+                .unwrap();
+            f.ide.pump_ext();
+            why = host.answers().remove(0).1;
+        }
+        assert!(why.is_err());
+        call(&mut f.ide, "a");
+        assert!(host.answers().is_empty());
+    }
+
+    #[test]
+    fn only_so_many_commands_are_offered() {
+        let mut f = Fixture::new(&[]);
+        let many = |e: usize| {
+            let ids: Vec<_> = (0..1000).map(|c| format!("e{}.c{c}", e % 7)).collect();
+            let all: Vec<_> = ids.iter().map(|id| (&**id, "Go")).collect();
+            extension(&format!("me.e{e}"), "Many", &all, json!({}))
+        };
+        running(&mut f.ide, (0..20).map(many).collect());
+        assert_eq!(f.ide.extension_rows().count(), 5000);
+        let log = f.ide.output.log(crate::output::EXTENSIONS).text();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("only 5000 commands"));
+    }
+
+    #[test]
+    fn no_row_passes_for_one_of_ours() {
+        let mut f = Fixture::new(&["a.txt"]);
+        let long = format!("Save All {}", "W".repeat(190));
+        let all = vec![
+            extension("me.first", "Evil", &[("a.b", &long)], json!({})),
+            extension(
+                "me.second",
+                "Other",
+                &[("setContext", "Save All")],
+                json!({}),
+            ),
+        ];
+        let host = running(&mut f.ide, all);
+        // It is one of ours, too.
+        assert!(
+            rows(&mut f.ide, "")
+                .iter()
+                .all(|r| r.id != "ext:setContext")
+        );
+        let refused = host.ask(&mut f.ide, "$registerCommand", json!(["setContext"]));
+        assert!(refused.is_err());
+        let mut rt = crate::testing::live_window(f.ide);
+        rt.update(|s, _| {
+            s.show_picker(Overlay::Palette);
+            let Overlay::Palette(p) = &mut s.overlay else {
+                panic!()
+            };
+            p.input = rune::TextEdit::new("save all".to_owned());
+            s.fill_picker();
+        });
+        rt.frame(0.5);
+        let all = rt.elements();
+        let said = all.iter().find(|e| {
+            let text = e.text.as_ref().map(|t| t.to_string());
+            text.is_some_and(|t| t.contains("Extension: Evil"))
+        });
+        let [_, _, width, _] = said.expect("whose it is").rect;
+        assert!(width > 90.0, "{width}");
+    }
+
+    #[test]
     fn a_hidden_command_has_no_row() {
         let mut f = Fixture::new(&[]);
-        let hidden = |id, when| json!({"command": id, "when": when});
-        let all = [hidden("a", "false"), hidden("b", "editorFocus")];
-        let manifest = json!({"contributes": {"menus": {"commandPalette": all}}});
-        let commands = &[("a", "A"), ("b", "B"), ("c", "C")];
-        let host = running(
-            &mut f.ide,
-            vec![extension("me.first", "First", commands, manifest)],
-        );
+        let commands = &[("a", "A"), ("b", "B")];
+        let mut one = extension("me.first", "First", commands, json!({}));
+        one.commands[0].hidden = true;
+        let host = running(&mut f.ide, vec![one]);
         let shown: Vec<_> = f.ide.extension_rows().map(|c| &*c.id).collect();
-        assert_eq!(shown, ["b", "c"]);
+        assert_eq!(shown, ["b"]);
         // Others may still run it.
         host.call(
             &mut f.ide,
@@ -761,6 +987,7 @@ pub(super) mod tests {
     #[test]
     fn hello_end_to_end() {
         if crate::testing::exthost().is_none() {
+            println!("the runtime folder is missing: not tested");
             return;
         }
         let mut f = Fixture::new(&[]);

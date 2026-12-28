@@ -196,7 +196,7 @@ impl Ide {
                 let more = ranked.into_iter().take(MAX_ROWS).map(|i| Row {
                     id: format!("{ROW}{}", more[i].id),
                     label: more[i].title.clone(),
-                    detail: more[i].from.clone(),
+                    detail: format!("Extension: {}", more[i].from),
                     keys: None,
                 });
                 // Those with the words as typed come first, whosever they are. Of the same kind ours are always above:
@@ -441,6 +441,11 @@ pub fn view(s: &Ide, k: &'static Kit, layer: &mut Vec<El>) {
         .key("quick-open/input");
     let rows = p.rows.iter().map(|r| {
         let mut item = PopupItem::new(&r.id, &r.label).description(&r.detail);
+        if r.id.starts_with(ROW) {
+            // However long its title is, the extension's name has room.
+            let title = text(r.label.clone()).font(k.ty.ui).color(k.c.text_base);
+            item = item.label_with(title.truncate().max_w(340.0));
+        }
         if files {
             item = item.leading(icon(for_file(&r.label), 16.0).a11y_hidden());
         }

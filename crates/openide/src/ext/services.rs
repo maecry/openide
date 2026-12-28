@@ -84,7 +84,7 @@ pub fn by(service: &str, method: &str) -> Option<By> {
 }
 
 /// The commands of the app that an extension may run, and only if the user has just pressed something of extensions.
-/// None that opens a list, writes, or answers a question.
+/// None that opens a list, writes, answers a question, or starts something: Toggle Panel can start a shell.
 pub const ALLOWED: &[&str] = &[
     "workbench.action.openSettings",
     "workbench.view.explorer",
@@ -93,7 +93,6 @@ pub const ALLOWED: &[&str] = &[
     "workbench.action.findInFiles",
     "workbench.actions.view.problems",
     "workbench.action.output.toggleOutput",
-    "workbench.action.togglePanel",
     "workbench.action.toggleSidebarVisibility",
 ];
 

@@ -35,6 +35,8 @@ pub struct Contributed {
     pub id: String,
     /// With its category: "Category: Title".
     pub title: String,
+    /// Kept out of the palette by the manifest.
+    pub hidden: bool,
 }
 
 /// A file that was looked at and can be installed.
@@ -317,7 +319,9 @@ pub(super) mod tests {
             "contributes": {"commands": [
                 {"command": "first.go", "title": "Go", "category": "First"},
                 {"command": "first.stop", "title": {"value": "Stop", "original": "Stop"}},
-                {"command": "first.none"}, {"title": "None"}, 7]}});
+                {"command": "first.none"}, {"title": "None"}, 7],
+                "menus": {"commandPalette": [{"command": "first.go", "when": "false"}, 7,
+                    {"command": "first.stop", "when": "false"}, {"command": "first.stop", "when": "a"}]}}});
         let package = f.check(&package(more)).unwrap();
         let about = (&*package.id, &*package.name, &*package.version);
         assert_eq!(about, ("me.first", "First<U+202E>", "1.0.0"));
@@ -339,11 +343,14 @@ pub(super) mod tests {
         assert_eq!(one.manifest["isBuiltin"], false);
         assert!(one.manifest.get("__metadata").is_none());
         assert_eq!(fs::read(one.folder.join("main.js")).unwrap(), b"run");
-        let commands = one.commands.iter().map(|c| (&*c.id, &*c.title));
+        let commands = one.commands.iter().map(|c| (&*c.id, &*c.title, c.hidden));
         let commands: Vec<_> = commands.collect();
         assert_eq!(
             commands,
-            [("first.go", "First: Go"), ("first.stop", "Stop")]
+            [
+                ("first.go", "First: Go", true),
+                ("first.stop", "Stop", false)
+            ]
         );
 
         let folder = one.folder.clone();
