@@ -614,6 +614,10 @@ impl Ide {
                 // must not come back: it lets programs run.
                 self.cfg.language_server_folders = disk.language_server_folders;
                 self.cfg.extension_folders = disk.extension_folders;
+                // So no difference: a folder that is forbidden from now on stays forbidden.
+                (self.cfg_was.language_server_folders)
+                    .clone_from(&self.cfg.language_server_folders);
+                (self.cfg_was.extension_folders).clone_from(&self.cfg.extension_folders);
                 self.check_servers();
                 self.ext.file_says(&self.cfg.extension_folders);
                 self.check_extension_folder();

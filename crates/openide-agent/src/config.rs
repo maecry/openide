@@ -213,12 +213,12 @@ impl Config {
     /// A missing file gives the default. After an error the caller must not `save` over the file,
     /// which is still there with everything in it.
     pub fn load(path: &Path) -> io::Result<Config> {
-        Ok(Config::read(path)?.map_or_else(Config::default, |(config, _)| config))
+        Ok(patiently(|| Config::read(path))?.map_or_else(Config::default, |(config, _)| config))
     }
 
     /// The settings and all that the file says, or `None` if there is no file.
     fn read(path: &Path) -> io::Result<Option<(Config, Map<String, Value>)>> {
-        let bytes = match patiently(|| fs::read(path)) {
+        let bytes = match fs::read(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             read => read?,
         };
@@ -257,24 +257,28 @@ impl Config {
     /// Changes in the file only what differs from `was`, which is how the caller last read or saved
     /// these settings. What another program wrote there since stays, and so does what we do not know.
     pub fn save_changes(&self, was: &Config, path: &Path) -> io::Result<()> {
-        let Some((_, mut disk)) = Config::read(path)? else {
-            return self.save(path);
-        };
         let (was, is) = (was.json()?, self.json()?);
-        merge(&was, &is, &mut disk);
-        // The tabs are those of that folder, whoever wrote them.
-        let tabs = ["last_folder", "open_files", "active_file"];
-        if tabs.iter().any(|key| was.get(*key) != is.get(*key)) {
-            for key in tabs {
-                disk.insert(key.into(), is[key].clone());
+        // All of it again: what is there may have changed while we waited.
+        patiently(|| {
+            let Some((_, mut disk)) = Config::read(path)? else {
+                return write(&is, path);
+            };
+            merge(&was, &is, &mut disk);
+            // The tabs are those of that folder, whoever wrote them.
+            let tabs = ["last_folder", "open_files", "active_file"];
+            if tabs.iter().any(|key| was.get(*key) != is.get(*key)) {
+                for key in tabs {
+                    disk.insert(key.into(), is[key].clone());
+                }
             }
-        }
-        write(&disk, path)
+            write(&disk, path)
+        })
     }
 
     /// Writes all of it, whatever the file says. For changes there is `save_changes`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        write(&self.json()?, path)
+        let json = self.json()?;
+        patiently(|| write(&json, path))
     }
 
     /// As the file has it.
@@ -360,7 +364,7 @@ fn write(json: &Map<String, Value>, path: &Path) -> io::Result<()> {
     file.write_all(&serde_json::to_vec_pretty(json)?)?;
     file.sync_all()?;
     drop(file);
-    patiently(|| fs::rename(&tmp, path))
+    fs::rename(tmp, path)
 }
 
 /// Tries again for a tenth of a second if Windows refuses it: a virus scanner or a backup has a file to itself for a
@@ -434,6 +438,42 @@ mod tests {
         // Not for ever.
         let _held = fs::File::options().read(true).share_mode(0).open(&path);
         assert!(Config::load(&path).is_err());
+    }
+
+    /// What another program writes while we wait counts, such as a folder that was just forbidden.
+    #[cfg(windows)]
+    #[test]
+    fn what_changes_between_two_tries_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let folder = |allowed| BTreeMap::from([("C:/x".to_owned(), allowed)]);
+        let was = Config {
+            extension_folders: folder(true),
+            ..sample()
+        };
+        was.save(&path).unwrap();
+        // It can be read, but nothing can take its place.
+        let mut options = fs::File::options();
+        let held = options.read(true).write(true).share_mode(3).open(&path);
+        let mut held = held.unwrap();
+        let other = Config {
+            extension_folders: folder(false),
+            ..was.clone()
+        };
+        let other = serde_json::to_vec(&other).unwrap();
+        let writes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            held.set_len(0).unwrap();
+            held.write_all(&other).unwrap();
+        });
+        let mut ours = was.clone();
+        ours.change_editor(|e| e.tab_size = 3);
+        ours.save_changes(&was, &path).unwrap();
+        writes.join().unwrap();
+        let now = Config::load(&path).unwrap();
+        assert_eq!(now.editor.tab_size, 3);
+        assert_eq!(now.extension_folders, folder(false));
     }
 
     fn sample() -> Config {
