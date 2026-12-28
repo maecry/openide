@@ -39,6 +39,7 @@ use crate::inline_edit::{self, InlineEdit};
 use crate::lsp::Lsp;
 use crate::lsp::client::Client;
 use crate::lsp::{jump, typing};
+use crate::output::{self, Output};
 use crate::problems::{self, Problems};
 use crate::quick_open::{self, FileList, Picker};
 use crate::save::{Then, same_file};
@@ -62,7 +63,7 @@ pub const EDITOR: &str = "editor/code";
 
 /// What keeps the keyboard when a tab closes or a question ends. With anything else that had it, it
 /// goes to the editor.
-const KEEPS: [&str; 10] = [
+const KEEPS: [&str; 11] = [
     "explorer/tree",
     terminal_view::VIEW,
     "agent/input",
@@ -73,6 +74,7 @@ const KEEPS: [&str; 10] = [
     "scm/message",
     problems::TREE,
     problems::NONE,
+    output::VIEW,
 ];
 
 /// More fields that get the keyboard back from a menu, which only passes through.
@@ -178,6 +180,7 @@ pub struct Ide {
     pub terminals: Vec<Terminal>,
     pub active_terminal: usize,
     pub problems: Problems,
+    pub output: Output,
     /// What the panel at the bottom shows while it is open.
     pub panel: Panel,
     /// Whether it shows. The terminals run on while it does not.
@@ -209,6 +212,7 @@ pub enum Panel {
     #[default]
     Terminal,
     Problems,
+    Output,
 }
 
 pub enum Overlay {
@@ -351,6 +355,7 @@ impl Ide {
             terminals: Vec::new(),
             active_terminal: 0,
             problems: Problems::default(),
+            output: Output::default(),
             panel: Panel::default(),
             panel_open: false,
             panel_split: 0.62,
@@ -1947,7 +1952,12 @@ pub fn view(s: &Ide, cx: &mut Cx<Ide>) -> El {
     let mut layer = Vec::new();
     let editor = editor::view(s, cx, k, &mut layer);
     // There also while the panel is closed: the editor would lose its place if it moved in the tree.
-    let panel = terminal_view::view(s, cx.layout_size("terminal/tabs").map(|z| z[0]), k);
+    let panel = terminal_view::view(
+        s,
+        cx.layout_size("terminal/tabs").map(|z| z[0]),
+        k,
+        &mut layer,
+    );
     let panel = match s.panel_open {
         true => col().pb(GAP).child(card(panel, k)),
         false => panel,

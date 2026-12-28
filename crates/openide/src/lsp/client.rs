@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::Synced;
 use super::transport::{Conn, Incoming, short};
 use super::uri::uri_of;
+use crate::output::clean_start;
 
 const INITIALIZE_LIMIT: Duration = Duration::from_secs(60);
 /// For the reply to `shutdown`, and again for the program to end by itself.
@@ -24,6 +25,8 @@ const MAX_ITEMS: usize = 1000;
 const MAX_ID: usize = 200;
 
 const MAX_CAPABILITIES: usize = 200;
+/// Of the text of an error that is looked at, in bytes.
+const MAX_ERROR: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -219,7 +222,8 @@ impl Client {
                     self.answer(id, method, &params);
                 }
                 Some(_) => {}
-                None if matches!(method, "window/logMessage" | "window/showMessage") => {}
+                None if matches!(method, "window/logMessage" | "window/showMessage")
+                    && !params["message"].is_string() => {}
                 None => events.push(Event::Notification(method.to_owned(), params)),
             }
             return;
@@ -355,7 +359,8 @@ impl Client {
 }
 
 fn error_text(error: &Value) -> String {
-    let text = short(error["message"].as_str().unwrap_or_default());
+    let text = error["message"].as_str().unwrap_or_default();
+    let text = short(&clean_start(text, MAX_ERROR));
     match error["code"].as_i64() {
         _ if !text.is_empty() => text,
         Some(code) => format!("error {code}"),

@@ -108,6 +108,7 @@ The keys are those of VS Code on Windows. Two keys with a space between are pres
 | Ctrl+Shift+E | Go to the file tree |
 | Ctrl+Shift+G | Source Control: the changed files, staged or not. A click or Enter shows the change over the editor, Escape closes it. Ctrl+Enter in the message field commits what is staged |
 | Ctrl+Shift+M | Problems: opens the list, or closes the panel if the keyboard is in it. A click on a problem shows its place, Enter or a double click goes there |
+| Ctrl+Shift+U | Output: opens it, or closes the panel if the keyboard is in it. Escape goes back to the editor |
 | Ctrl+Alt+I | Go to the agent |
 | **File tree** | |
 | F2, Delete, Ctrl+C, Ctrl+V | Rename, move to the recycle bin (asks first), copy, paste into the selected folder |
@@ -129,7 +130,8 @@ The parts are where VS Code has them.
 - The activity bar at the left edge switches between Explorer, Search and Source Control, and shows or hides the agent and the terminal. The gear at the bottom opens the settings.
 - The side bar. In the Explorer, the bar with the folder's name closes the list of files, and has New File, New Folder, Refresh and Collapse Folders.
 - The tabs, each with a close button that is a dot while the file has unsaved changes, and below them the path of the file in the folder.
-- The panel at the bottom, with the tabs Problems and Terminal. Several terminals have a list of their own beside them. Drag the bottom edge of the editor up to open the panel, and its top edge down to close it; the side bar and the agent panel open and close by their edges too.
+- The panel at the bottom, with the tabs Problems, Output and Terminal. Several terminals have a list of their own beside them. Drag the bottom edge of the editor up to open the panel, and its top edge down to close it; the side bar and the agent panel open and close by their edges too.
+- Output says what OpenIDE does in the background, in channels that you choose from the list at the right. **Language Servers**: when each server starts, is ready and stops, and why, and what it writes itself. **Git**: the git commands that OpenIDE runs for you and to see what changed, how long each took, and the message of one that failed; not those for the bars beside changed lines. A user name and password in an address (`https://name:password@host`), the values of `token=` and `password=`, and what follows `Authorization:` are taken out; other secrets that a server or a hook prints are not recognized, so read a log before you pass it on. A password that begins with digits and a `/` is taken for a port and stays. The button beside the list empties the channel that shows. The view follows the end until you scroll up. A channel keeps its last 5,000 lines, 2 MB at most, until the window closes; a line is cut at 4 kB, and a message of a server at 50 lines or 8 kB. If servers write very much at once, some messages are left out, and a line says how many.
 - The status bar: the branch, the number of errors and warnings (a click opens Problems), then the line and column (a click asks for a line), indent, encoding, line endings, the state of the language server and language, follow mode and the agent.
 
 ## Build and run

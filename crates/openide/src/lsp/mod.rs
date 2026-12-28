@@ -27,9 +27,10 @@ use crate::agent_panel::visible;
 use crate::app::{Confirm, EDITOR, Effect, Ide, Overlay, canonical_file, is_on_network};
 use crate::doc::Doc;
 use crate::explorer::id_of;
+use crate::output::{self, clean_start};
 use client::{Ask, Client, Event, State};
 use jump::{Hover, Pointer, Target};
-use transport::{Conn, Launch, find_program};
+use transport::{Conn, Launch, find_program, without_home};
 use typing::{Completion, Signature, Typing};
 use uri::uri_of;
 
@@ -45,6 +46,41 @@ const PAUSE: Duration = Duration::from_millis(200);
 const MAX_CHANGED: usize = 500;
 /// Folders whose files change by the thousand as programs are built or installed.
 const BUILT: [&str; 3] = [".git", "target", "node_modules"];
+
+/// Of a message for the Output view, in bytes.
+const MAX_SAID: usize = 8 * 1024;
+/// Its lines.
+const MAX_SAID_LINES: usize = 50;
+/// What one pump takes of such messages from all servers, in lines and in bytes.
+const MAX_PUMP_LINES: usize = 1_000;
+const MAX_PUMP_BYTES: usize = 256 * 1024;
+
+/// How much a pump still takes of what servers say.
+struct Room {
+    lines: usize,
+    bytes: usize,
+    left_out: usize,
+}
+
+impl Room {
+    /// The message as the Output view gets it. `None` once there is no more room.
+    fn take(&mut self, kind: &str, text: &str) -> Option<String> {
+        if self.left_out == 0 {
+            // A little more, so that it sees whether the text was cut, maybe in the home folder.
+            let text = without_home(&clean_start(text, MAX_SAID + 4), MAX_SAID);
+            let mut all = text.lines().filter(|line| !line.trim().is_empty());
+            let mut lines: Vec<_> = all.by_ref().take(MAX_SAID_LINES).collect();
+            lines.extend(all.next().map(|_| "\u{2026}"));
+            if lines.len() <= self.lines && text.len() <= self.bytes {
+                self.lines -= lines.len();
+                self.bytes -= text.len();
+                return Some(format!("{kind}{}", lines.join("\n")));
+            }
+        }
+        self.left_out += 1;
+        None
+    }
+}
 
 /// What a server knows of an open document.
 pub struct Synced {
@@ -491,10 +527,18 @@ impl Ide {
         self.notice = Some(all.collect::<Vec<_>>().join("\n"));
     }
 
+    /// `said` is without logins: `Room::take` and the reasons for stopping see to that.
+    fn log_server(&mut self, name: &str, said: &str, error: bool) {
+        let log = self.output.log(output::SERVERS);
+        log.push_clean(&format!("{name}: {said}"), error);
+    }
+
     fn start_server(&mut self, name: String, run: Run) {
         let Some(root) = self.folder.clone() else {
             return;
         };
+        let program = without_home(&run.program.to_string_lossy(), MAX_SAID);
+        self.log_server(&name, &format!("starting {program}"), false);
         let launch = Launch {
             program: run.program.clone(),
             args: run.args.clone(),
@@ -567,7 +611,12 @@ impl Ide {
         lsp.ending.retain(|t| !t.is_finished());
         let (mut hit, mut more, mut stopped) = (false, false, Vec::new());
         let (mut ready, mut found, mut answers) = (false, Vec::new(), Vec::new());
-        let mut edits = Vec::new();
+        let (mut edits, mut said) = (Vec::new(), Vec::new());
+        let mut room = Room {
+            lines: MAX_PUMP_LINES,
+            bytes: MAX_PUMP_BYTES,
+            left_out: 0,
+        };
         for client in &mut lsp.clients {
             let (events, rest) = client.pump(now);
             more |= rest;
@@ -575,6 +624,7 @@ impl Ide {
                 match event {
                     Event::Ready => {
                         (hit, ready) = (true, true);
+                        said.push((client.name.clone(), "ready".to_owned(), false));
                         if let Some(run) = lsp.runs.get_mut(&client.name) {
                             run.ready = true;
                         }
@@ -582,11 +632,27 @@ impl Ide {
                     Event::Stopped => {
                         hit = true;
                         stopped.push(client.name.clone());
+                        if let State::Stopped(why) = &client.state {
+                            said.push((client.name.clone(), format!("stopped: {why}"), true));
+                        }
                     }
                     Event::Notification(method, params)
                         if method == "textDocument/publishDiagnostics" =>
                     {
                         found.push((client.name.clone(), params));
+                    }
+                    Event::Notification(method, params)
+                        if matches!(&*method, "window/logMessage" | "window/showMessage") =>
+                    {
+                        let kind = match params["type"].as_u64() {
+                            Some(1) => "error: ",
+                            Some(2) => "warning: ",
+                            _ => "",
+                        };
+                        let text = params["message"].as_str().unwrap_or_default();
+                        if let Some(text) = room.take(kind, text) {
+                            said.push((client.name.clone(), text, kind == "error: "));
+                        }
                     }
                     Event::Reply(ask @ (Ask::Rename { .. } | Ask::Format { .. }), reply) => {
                         edits.push((ask, reply));
@@ -603,6 +669,15 @@ impl Ide {
                     Event::Reply(..) | Event::Notification(..) => {}
                 }
             }
+        }
+        hit |= !said.is_empty() && self.shows_output();
+        for (name, text, error) in said {
+            self.log_server(&name, &text, error);
+        }
+        if room.left_out > 0 {
+            let n = room.left_out;
+            let said = format!("{n} messages of language servers were left out.");
+            self.output.log(output::SERVERS).push(&said, false);
         }
         hit |= self.take_diagnostics(found) | !answers.is_empty();
         for (ask, reply) in answers {
@@ -667,6 +742,9 @@ impl Ide {
         let gone: Vec<_> = self.lsp.clients.extract_if(.., |c| which(c)).collect();
         for client in gone {
             self.forget_problems(&client.name);
+            if !matches!(client.state, State::Stopped(_)) {
+                self.log_server(&client.name, "stopped", false);
+            }
             self.lsp.runs.remove(&client.name);
             self.lsp.ending.push(client.stop());
             self.close_completion();

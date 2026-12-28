@@ -13,6 +13,7 @@
 //! `stage`, `unstage`, `discard`, `commit` and `switch` run filters and hooks too, as the user's own
 //! git does: only for a button that the user pressed.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -28,6 +29,7 @@ use openide_agent::workspace::is_temp;
 
 use crate::agent_panel::visible;
 use crate::follow::MAX_TEXT;
+use crate::output::{clean_start, without_logins};
 
 /// Before the arguments of every call.
 const SAFE: &[&str] = &[
@@ -126,7 +128,7 @@ const PATHS: &[&[u8]] = &[
 /// May stand before any setting that is a path.
 const OPTIONAL: &[u8] = b":(optional)";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum GitError {
     Missing,
     NoRepository,
@@ -154,7 +156,7 @@ pub struct Repo {
 }
 
 fn failed(said: &str) -> GitError {
-    let said = visible(said.trim());
+    let said = visible(&without_logins(said.trim()));
     let to = said.floor_char_boundary(MAX_ERROR);
     let cut = if to < said.len() { "\u{2026}" } else { "" };
     GitError::Failed(format!("{}{cut}", &said[..to]))
@@ -162,7 +164,7 @@ fn failed(said: &str) -> GitError {
 
 /// The end of what hooks said.
 fn failed_last(said: &str) -> GitError {
-    let said = visible(said.trim());
+    let said = visible(&without_logins(said.trim()));
     let from = said.ceil_char_boundary(said.len().saturating_sub(MAX_LAST));
     let cut = if from > 0 { "\u{2026}" } else { "" };
     GitError::Failed(format!("{cut}{}", &said[from..]))
@@ -586,6 +588,73 @@ impl Ended {
     }
 }
 
+/// A git that ran, for the user to read. Neither is fit to be shown yet.
+pub struct Ran {
+    /// The command, and how it ended.
+    pub command: String,
+    /// What it said, if it failed and said something.
+    pub error: Option<String>,
+}
+
+thread_local! {
+    /// `None` unless in `noted`.
+    static RAN: RefCell<Option<Vec<Ran>>> = const { RefCell::new(None) };
+}
+
+/// Notes each git that `f` runs, but not those that only look whether the repository is safe.
+pub fn noted<T>(f: impl FnOnce() -> T) -> (T, Vec<Ran>) {
+    RAN.set(Some(Vec::new()));
+    let got = f();
+    (got, RAN.take().unwrap_or_default())
+}
+
+/// The last lines of what a git said that failed, or the start of a single long one.
+fn why(ended: &Ended) -> Option<String> {
+    // `commit` says there that there is nothing to commit.
+    let quiet = ended.last.trim_ascii().is_empty();
+    let (start, last) = match quiet {
+        true => (&ended.out, &ended.out),
+        false => (&ended.said, &ended.last),
+    };
+    let last = last.trim_ascii();
+    let from = last.len().saturating_sub(MAX_LAST);
+    if from == 0 {
+        return (!last.is_empty()).then(|| String::from_utf8_lossy(last).into_owned());
+    }
+    // The rest of a line could be the end of a password.
+    if let Some(end) = last[from..].iter().position(|b| *b == b'\n') {
+        return Some(String::from_utf8_lossy(&last[from + end + 1..]).into_owned());
+    }
+    let start = String::from_utf8_lossy(&start[..start.len().min(2 * MAX_LAST)]);
+    Some(format!("{}\u{2026}", clean_start(start.trim(), MAX_ERROR)))
+}
+
+fn note(args: &[&str], took: Duration, got: &Result<Ended, GitError>) {
+    RAN.with_borrow_mut(|ran| {
+        let Some(ran) = ran else { return };
+        // With `-q` these two say so that there is nothing by that name.
+        let asks = matches!(args, ["symbolic-ref" | "rev-parse", "-q", ..]);
+        let (code, error) = match got {
+            Ok(Ended { code: Some(0), .. }) => (String::new(), None),
+            Ok(Ended { code: Some(1), .. }) if asks => (String::new(), None),
+            Ok(ended) => match ended.code {
+                Some(code) => (format!(", exit code {code}"), why(ended)),
+                None => {
+                    let other = || "git was ended by another program.".to_owned();
+                    (
+                        ", no exit code".into(),
+                        why(ended).or_else(|| Some(other())),
+                    )
+                }
+            },
+            Err(e) => (String::new(), Some(crate::scm::said(e.clone()))),
+        };
+        let (args, ms) = (args.join(" "), took.as_millis());
+        let command = format!("> git {args} [{ms} ms{code}]");
+        ran.push(Ran { command, error });
+    });
+}
+
 /// What git prints for `args`, if it succeeds. Blocks: not for the UI thread.
 pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec<u8>, GitError> {
     ask(repo, args, input, limit)?.answer()
@@ -593,7 +662,10 @@ pub fn run(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Vec
 
 fn ask(repo: &Repo, args: &[&str], input: &[u8], limit: Limit) -> Result<Ended, GitError> {
     local_only(repo)?;
-    start(repo, args, input, limit)
+    let began = Instant::now();
+    let got = start(repo, args, input, limit);
+    note(args, began.elapsed(), &got);
+    got
 }
 
 /// Only for `ask` and `settings`: this does not look at what the repository names.
@@ -2305,5 +2377,69 @@ mod tests {
             assert_eq!(discard(&repo, || paths), refused);
             assert_eq!(fs::read(file("other")).unwrap(), b"2");
         }
+    }
+
+    #[test]
+    fn what_is_noted_of_a_git() {
+        let ended = |code, out: &str, said: &str| {
+            let (out, said) = (out.as_bytes().to_vec(), said.as_bytes().to_vec());
+            let last = said.clone();
+            Ok(Ended {
+                code,
+                out,
+                said,
+                last,
+            })
+        };
+        let noted = |args: &[&str], got: Result<Ended, GitError>| {
+            let ((), mut ran) = noted(|| note(args, Duration::ZERO, &got));
+            let Ran { command, error } = ran.remove(0);
+            (command, error)
+        };
+        // An answer, not a failure.
+        for args in [
+            ["symbolic-ref", "-q", "HEAD"],
+            ["rev-parse", "-q", "--verify"],
+        ] {
+            let (command, error) = noted(&args, ended(Some(1), "", ""));
+            assert!(command.ends_with(" [0 ms]") && error.is_none(), "{command}");
+            let (command, _) = noted(&args, ended(Some(128), "", "bad"));
+            assert!(command.ends_with("exit code 128]"));
+        }
+        // One that says nothing has failed all the same.
+        let (command, _) = noted(&["commit"], ended(Some(1), "", ""));
+        assert!(command.ends_with(" [0 ms, exit code 1]"));
+        let (command, error) = noted(&["status"], ended(None, "", ""));
+        assert!(command.ends_with(" [0 ms, no exit code]"));
+        assert_eq!(error.unwrap(), "git was ended by another program.");
+        // One long line: its start.
+        for end in ["", "\n"] {
+            let long = format!("fatal: https://me:pw@h {}{end}", "x".repeat(5_000));
+            for (out, said) in [("", &*long), (&*long, "")] {
+                let (_, error) = noted(&["commit"], ended(Some(1), out, said));
+                let error = error.unwrap();
+                assert!(error.starts_with("fatal: https://h x"), "{error}");
+                assert!(error.ends_with('\u{2026}') && error.len() < 1_000);
+            }
+        }
+        // Of many lines the last ones, whole.
+        let many = format!("{}why", "a line\n".repeat(1_000));
+        let (_, error) = noted(&["commit"], ended(Some(1), "", &many));
+        let error = error.unwrap();
+        assert!(error.starts_with("a line\n") && error.ends_with("why"));
+    }
+
+    #[test]
+    fn an_error_holds_no_login() {
+        let said = "see https://me:se/cret@host/x";
+        for e in [failed(said), failed_last(said)] {
+            assert_eq!(e, GitError::Failed("see https://host/x".into()));
+        }
+        // Cut inside it.
+        let said = format!("{} https://me:secret@host/x", "x".repeat(MAX_ERROR - 14));
+        let GitError::Failed(shown) = failed(&said) else {
+            panic!()
+        };
+        assert!(!shown.contains("me:"), "{shown}");
     }
 }

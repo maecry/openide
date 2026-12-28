@@ -17,6 +17,7 @@ use rune_theme_opencode::icons;
 use crate::agent_panel::visible;
 use crate::app::{EDITOR, Effect, FIELDS, Ide, Panel, run_command};
 use crate::editor::leaves_keyboard;
+use crate::output;
 use crate::problems;
 use crate::terminal::{
     Color, Paste, Run, Terminal, Theme, check_paste, encode_key, encode_paste, mark_agreed_paste,
@@ -58,17 +59,20 @@ impl Ide {
     pub fn toggle_panel(&mut self) {
         if self.panel_open {
             self.close_panel();
-        } else if self.panel == Panel::Problems {
-            self.show_problems();
         } else {
-            self.show_terminals();
+            match self.panel {
+                Panel::Problems => self.show_problems(),
+                Panel::Output => self.show_output(None),
+                Panel::Terminal => self.show_terminals(),
+            }
         }
     }
 
     pub fn close_panel(&mut self) {
         self.panel_open = false;
         // Elsewhere it stays, with a name being typed in the tree.
-        if [VIEW, EDITOR, problems::TREE, problems::NONE].contains(&self.keyboard)
+        let ours = [VIEW, problems::TREE, problems::NONE, output::VIEW];
+        if (ours.contains(&self.keyboard) || self.keyboard == EDITOR)
             && !FIELDS.contains(&self.back)
         {
             self.focus_editor();
@@ -343,7 +347,7 @@ fn key_bytes(ev: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 /// The panel, with the view that it shows. `strip_width` is what `terminal/tabs` measured last frame.
-pub fn view(s: &Ide, strip_width: Option<f32>, k: &'static Kit) -> El {
+pub fn view(s: &Ide, strip_width: Option<f32>, k: &'static Kit, layer: &mut Vec<El>) -> El {
     let palette = AnsiPalette::from_kit(k);
     let theme = theme(&palette);
     for t in &s.terminals {
@@ -354,6 +358,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &'static Kit) -> El {
     }
     let body = match s.panel {
         Panel::Problems => vec![problems::view(s, k)],
+        Panel::Output => vec![output::view(s, k)],
         Panel::Terminal => match s.terminals.get(s.active_terminal) {
             Some(terminal) => terminal_body(s, terminal, &palette, k),
             None => return el(),
@@ -367,7 +372,7 @@ pub fn view(s: &Ide, strip_width: Option<f32>, k: &'static Kit) -> El {
         // The header needs more room than a narrow window has for it.
         .clip_x()
         .fill(k.c.bg_base)
-        .child(header(s, strip_width, k))
+        .child(header(s, strip_width, k, layer))
         .children(body)
 }
 
@@ -527,7 +532,7 @@ fn theme(palette: &AnsiPalette) -> Theme {
 }
 
 /// The panel's tabs, and what its view needs.
-fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
+fn header(s: &Ide, width: Option<f32>, k: &'static Kit, layer: &mut Vec<El>) -> El {
     let button = |icon, key, id: &'static str, label: &'static str| {
         IconButton::new(icon)
             .variant(IconButtonVariant::GhostMuted)
@@ -584,6 +589,12 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
             "openide.panel.problems",
         ),
         (
+            Panel::Output,
+            "panel/tab-output",
+            "OUTPUT",
+            "openide.panel.output",
+        ),
+        (
             Panel::Terminal,
             "panel/tab-terminal",
             "TERMINAL",
@@ -629,6 +640,10 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
             button(&icons::TRASH, "terminal/kill", KILL, "Kill Terminal"),
         ]
     });
+    let output = (s.panel == Panel::Output).then(|| {
+        let clear = button(&icons::TRASH, "output/clear", output::CLEAR, "Clear Output");
+        [output::picker(s, k, layer), clear]
+    });
     row()
         .w_full()
         .h(35.0)
@@ -638,6 +653,7 @@ fn header(s: &Ide, width: Option<f32>, k: &'static Kit) -> El {
         .children(views)
         .child(row().grow(1.0).min_w(0.0).clip_x().children(strip))
         .children(buttons.into_iter().flatten())
+        .children(output.into_iter().flatten())
         .child(button(
             &icons::XMARK_SMALL,
             "panel/close",
