@@ -187,19 +187,23 @@ impl Ide {
                     detail: String::new(),
                     keys: self.commands.keys_for(listed[i].id).map(str::to_owned),
                 });
-                // Always below ours: a title may look like one of them.
+                let typed = p.input.text.trim().to_lowercase();
+                let is_loose = |title: &str| !title.to_lowercase().contains(&typed);
                 let more: Vec<_> = self.extension_rows().collect();
                 let titles: Vec<_> = more.iter().map(|c| c.title.clone()).collect();
-                let more = fuzzy_rank(&p.input.text, &titles)
-                    .into_iter()
-                    .take(MAX_ROWS)
-                    .map(|i| Row {
-                        id: format!("{ROW}{}", more[i].id),
-                        label: more[i].title.clone(),
-                        detail: more[i].from.clone(),
-                        keys: None,
-                    });
-                own.chain(more).collect()
+                let mut ranked = fuzzy_rank(&p.input.text, &titles);
+                ranked.sort_by_cached_key(|i| is_loose(&titles[*i]));
+                let more = ranked.into_iter().take(MAX_ROWS).map(|i| Row {
+                    id: format!("{ROW}{}", more[i].id),
+                    label: more[i].title.clone(),
+                    detail: more[i].from.clone(),
+                    keys: None,
+                });
+                // Those with the words as typed come first, whosever they are. Of the same kind ours are always above:
+                // a title may look like one of them.
+                let mut rows: Vec<_> = own.chain(more).collect();
+                rows.sort_by_cached_key(|r| is_loose(&r.label));
+                rows
             }
             Overlay::GoToLine(p) => parse_place(&p.input.text)
                 .filter(|_| self.active.is_some())

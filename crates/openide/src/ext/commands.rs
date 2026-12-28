@@ -538,7 +538,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rows_of_extensions_come_last_and_say_whose_they_are() {
+    fn rows_of_extensions_come_after_ours_and_say_whose_they_are() {
         let mut f = Fixture::new(&[]);
         let all = &[("first.save", "Save"), ("first.go", "Go")];
         running(
@@ -547,8 +547,84 @@ pub(super) mod tests {
         );
         let found = rows(&mut f.ide, "save");
         let at = found.iter().position(|r| r.id == "ext:first.save").unwrap();
-        assert_eq!((at, &*found[at].detail), (found.len() - 1, "First"));
+        assert_eq!(found[at].detail, "First");
         assert!(at > 1 && found[..at].iter().all(|r| r.detail.is_empty()));
+        let has_it = |r: &Row| r.label.to_lowercase().contains("save");
+        assert!(found[..at].iter().all(has_it) && !found[at + 1..].iter().any(has_it));
+    }
+
+    #[test]
+    fn a_command_is_found_by_its_name() {
+        let mut f = Fixture::new(&[]);
+        let all = &[
+            ("hello.ping", "Hello: Ping"),
+            ("x.fake", "Open Settings"),
+            ("x.other", "Open Settings!"),
+        ];
+        let all = vec![extension("me.first", "First", all, json!({}))];
+        running(&mut f.ide, all);
+        let mut find = |typed: &str| -> Vec<String> {
+            let found = rows(&mut f.ide, typed);
+            found.into_iter().map(|r| r.id).collect()
+        };
+        let at = |all: &[String], id: &str| all.iter().position(|r| r == id).unwrap();
+        for typed in ["ping", " PING "] {
+            let found = find(typed);
+            assert_eq!(found[0], "ext:hello.ping");
+            assert!(at(&found, SETTINGS) < at(&found, "ext:x.fake"));
+        }
+        // Whatever finds both.
+        for typed in [
+            "",
+            "open settings",
+            "Open Settings",
+            "settings",
+            "opse",
+            "o",
+            "opensettings",
+        ] {
+            let found = find(typed);
+            let ours = at(&found, SETTINGS);
+            for id in ["ext:x.fake", "ext:x.other"] {
+                assert!(ours < at(&found, id), "{typed}: {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_rows_are_found_fast() {
+        let mut f = Fixture::new(&[]);
+        let all: Vec<_> = (0..5)
+            .map(|e| {
+                let mut one = extension(&format!("me.e{e}"), "Many", &[], json!({}));
+                one.commands = (0..1000)
+                    .map(|c| Contributed {
+                        id: format!("e{e}.c{c}"),
+                        title: format!("Many {e}: Open the settings of number {c}"),
+                    })
+                    .collect();
+                one
+            })
+            .collect();
+        running(&mut f.ide, all);
+        for typed in [
+            "",
+            "ping",
+            "o",
+            "settings",
+            "4: open the settings of number 999",
+        ] {
+            let start = Instant::now();
+            let found = rows(&mut f.ide, typed);
+            let took = start.elapsed();
+            println!("{typed:?}: {} rows in {took:?}", found.len());
+            assert!(took < Duration::from_secs(1), "{typed}: {took:?}");
+            assert!(found.iter().filter(|r| r.id.starts_with(ROW)).count() <= 200);
+        }
+        assert_eq!(
+            rows(&mut f.ide, "4: open the settings of number 999")[0].id,
+            "ext:e4.c999"
+        );
     }
 
     #[test]
@@ -706,7 +782,7 @@ pub(super) mod tests {
             }
         };
         until(&mut f.ide, &|s| s.ext.state == State::Running);
-        let found = rows(&mut f.ide, "hello: ping");
+        let found = rows(&mut f.ide, "ping");
         assert_eq!(found[0].label, "Hello: Ping");
         pick(&mut f.ide, &found[0].id);
         until(&mut f.ide, &|s| !s.ext.messages.is_empty());
