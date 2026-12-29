@@ -94,7 +94,9 @@ The same in `%APPDATA%\openide\config.json`, where a key never goes. `key_env` c
 
 ## Build and run
 
-There is no installer yet, so build it from source. You need Windows, and Rust 1.100 or newer with the MSVC tools. In the folder of this repository:
+Download the zip from [the latest release](https://github.com/maecry/openide/releases/latest), unpack it and start `openide.exe`. There is no installer yet, and the download comes without the runtime for VS Code extensions.
+
+To build it yourself you need Windows, and Rust 1.100 or newer with the MSVC tools. In the folder of this repository:
 
 ```sh
 cargo run --release -p openide

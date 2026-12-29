@@ -146,9 +146,9 @@ Extensions need a folder that is not part of the repository: `python -I tools/ex
 
 ## Releasing
 
-Nothing is released yet. A release with support for extensions needs `exthost` beside `openide.exe`, made with `python -I tools/exthost.py --build --out target/release/exthost`. That needs Python 3.12 or newer and Git for Windows, and builds the extension host from VS Code's sources. The folder that the script makes without `--build` comes out of RSCode's release, for developers only: do not pass it on.
+Each push to `v1` that passes all checks on GitHub becomes a release, `v1.<number of commits>`, unless it changes only documents. `tools/licenses.py` writes the licences of all crates in it. These releases come without the runtime for extensions. One with it needs `exthost` beside `openide.exe`, made with `python -I tools/exthost.py --build --out target/release/exthost`. That needs Python 3.12 or newer and Git for Windows, and builds the extension host from VS Code's sources. The folder that the script makes without `--build` comes out of RSCode's release, for developers only: do not pass it on.
 
-Open: Bun contains JavaScriptCore and other parts under the LGPL. The script puts Bun's licence text into `exthost/licenses`; what else a release has to add for the LGPL is not settled, and has to be before the first one.
+Open: Bun contains JavaScriptCore and other parts under the LGPL. The script puts Bun's licence text into `exthost/licenses`; what else a release has to add for the LGPL is not settled, and has to be before the first release with that folder.
 
 ## Adding a provider
 

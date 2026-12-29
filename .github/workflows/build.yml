@@ -56,6 +56,9 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release -p openide
+        env:
+          # Else it needs vcruntime140.dll, which not every Windows has.
+          RUSTFLAGS: -C target-feature=+crt-static
 
       # The notices name the licenses by these paths.
       - name: Put the licenses beside it
@@ -63,6 +66,7 @@ jobs:
         run: |
           mkdir -p dist/vendor/rscode
           cp target/release/openide.exe LICENSE THIRD_PARTY_NOTICES.md dist
+          python -I tools/licenses.py dist/LICENSES.txt
           mkdir -p dist/vendor/rscode/upstream dist/vendor/rscode/native/crates/files/src dist/crates/openide/assets/material-icons
           cp vendor/rscode/LICENSE.txt vendor/rscode/NOTICE.txt vendor/rscode/README.md dist/vendor/rscode
           cp vendor/rscode/upstream/LICENSE.txt dist/vendor/rscode/upstream
@@ -75,3 +79,31 @@ jobs:
           name: openide-windows-x86_64
           path: dist
           if-no-files-found: error
+
+  # Each push to v1 that passes is a release: v1.<number of commits>.
+  release:
+    name: Release
+    needs: [check, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/v1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: openide-windows-x86_64
+          path: dist
+      - name: Publish
+        run: |
+          version="v1.$(git rev-list --count HEAD)"
+          if gh release view "$version" > /dev/null 2>&1; then echo "$version is there already"; exit 0; fi
+          zip="openide-$version-windows-x86_64.zip"
+          (cd dist && zip -qr "../$zip" .)
+          sha256sum "$zip" | tee "$zip.sha256"
+          gh release create "$version" "$zip" "$zip.sha256" --target "$GITHUB_SHA" --title "OpenIDE $version" \
+            --notes-file .github/release-notes.md --generate-notes
