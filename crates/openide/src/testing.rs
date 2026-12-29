@@ -154,6 +154,16 @@ pub(crate) fn poll_for(ide: &mut Ide, seconds: u64, done: impl Fn(&Ide) -> bool)
     }
 }
 
+/// Moves a folder of the test's own, for up to 10 seconds: Windows refuses now and then while something else looks
+/// into it. Seen on GitHub with error 87, for a reason not found.
+pub(crate) fn move_folder(from: &Path, to: &Path) {
+    let start = Instant::now();
+    while let Err(e) = fs::rename(from, to) {
+        assert!(start.elapsed().as_secs() < 10, "not moved: {e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Polls as the window does, follow mode too, until `done` or 30 seconds have passed. `in_editor`:
 /// the keyboard is in the middle of the window.
 pub(crate) fn until(ide: &mut Ide, in_editor: bool, done: impl Fn(&Ide) -> bool) {

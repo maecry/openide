@@ -2745,11 +2745,11 @@ mod tests {
         f.open("a.txt");
         f.ide.shut_down();
         let away = f.dir.path().join("away");
-        fs::rename(f.path(""), &away).unwrap();
+        crate::testing::move_folder(&f.path(""), &away);
         let mut ide = start(&f, None);
         assert!(ide.docs.is_empty() && ide.notice.is_none());
         ide.shut_down();
-        fs::rename(&away, f.path("")).unwrap();
+        crate::testing::move_folder(&away, &f.path(""));
         assert_eq!(tabs(&start(&f, None)), ["a.txt"]);
     }
 

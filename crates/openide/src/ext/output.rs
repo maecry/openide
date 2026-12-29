@@ -1483,7 +1483,7 @@ mod tests {
         let mut f = Fixture::new(&["a.rs"]);
         let host = running(&mut f.ide);
         let (logs, away) = (f.ide.extension_logs(), f.dir.path().join("away"));
-        fs::rename(&logs, &away).unwrap();
+        crate::testing::move_folder(&logs, &away);
         let mut make = std::process::Command::new("cmd");
         let make = make.args(["/c", "mklink", "/J"]).arg(&logs).arg(&away);
         assert!(make.output().unwrap().status.success());
@@ -1494,7 +1494,7 @@ mod tests {
         // Swapped after the look at the links: the open file tells.
         assert!(is_real(&logs, &file, &File::open(&file).unwrap()).is_err());
         fs::remove_dir(&logs).unwrap();
-        fs::rename(&away, &logs).unwrap();
+        crate::testing::move_folder(&away, &logs);
         assert!(is_real(&logs, &file, &File::open(&file).unwrap()).is_ok());
     }
 
